@@ -7,6 +7,27 @@ pub struct PeerIdentity {
     pub exe_path: Option<String>,
 }
 
+pub fn inspect_current_process_identity() -> PeerIdentity {
+    let pid = std::process::id();
+    let exe_path = resolve_process_exe(pid);
+    PeerIdentity {
+        uid: current_uid(),
+        pid: Some(pid),
+        exe_path,
+    }
+}
+
+pub fn verify_same_user(peer: &PeerIdentity) -> Result<(), IpcError> {
+    let my_uid = current_uid();
+    if peer.uid != my_uid {
+        return Err(IpcError::PeerRejected(format!(
+            "peer uid {} does not match daemon uid {}",
+            peer.uid, my_uid
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn inspect_unix_peer(stream: &tokio::net::UnixStream) -> Result<PeerIdentity, IpcError> {
     let cred = stream.peer_cred()?;
@@ -20,21 +41,14 @@ pub fn inspect_unix_peer(stream: &tokio::net::UnixStream) -> Result<PeerIdentity
 }
 
 #[cfg(unix)]
-pub fn verify_same_user(peer: &PeerIdentity) -> Result<(), IpcError> {
-    let my_uid = current_uid();
-    if peer.uid != my_uid {
-        return Err(IpcError::PeerRejected(format!(
-            "peer uid {} does not match daemon uid {}",
-            peer.uid, my_uid
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 #[allow(unsafe_code)]
 fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
 }
 
 #[cfg(target_os = "linux")]
@@ -57,5 +71,7 @@ fn resolve_process_exe(pid: u32) -> Option<String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn resolve_process_exe(_pid: u32) -> Option<String> {
-    None
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
