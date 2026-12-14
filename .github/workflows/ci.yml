@@ -28,12 +28,14 @@ jobs:
         run: cargo test --workspace
 
   web-and-e2e:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Install Linux HID and udev headers
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libhidapi-dev pkg-config
       - uses: actions/setup-node@v4
         with:
           node-version: 24

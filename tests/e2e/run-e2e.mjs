@@ -161,7 +161,11 @@ let targetApiServer = null;
 
 try {
   await scenario('Build workspace binaries', async () => {
-    execFileSync('cargo', ['build', '--workspace', '--offline'], {
+    const cargoArgs =
+      process.env.CI === 'true'
+        ? ['build', '--workspace']
+        : ['build', '--workspace', '--offline'];
+    execFileSync('cargo', cargoArgs, {
       cwd: ROOT,
       stdio: 'inherit'
     });
