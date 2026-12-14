@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "wire-pass",
+  "version": "0.1.0",
+  "description": "Zero-trust origin-scoped autofill extension for wire-pass",
+  "permissions": ["activeTab", "nativeMessaging", "storage"],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "wire-pass@k0ngk0ng.dev",
+      "strict_min_version": "121.0"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "wire-pass"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

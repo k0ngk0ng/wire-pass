@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>wire-pass</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="bar">
+        <span class="brand">wire-pass</span>
+        <div class="meta">
+          <span id="sas-badge" class="pill" aria-label="Session verification code"></span>
+          <span id="vault-state" class="pill state" data-state="locked">LOCKED</span>
+          <button id="lock-btn" class="icon-btn" type="button" aria-label="Lock vault">Lock</button>
+        </div>
+      </header>
+      <div id="active-origin" class="origin-strip"></div>
+      <section id="candidate-list" class="list" aria-label="Matching credentials"></section>
+    </main>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

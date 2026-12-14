@@ -1,0 +1,36 @@
+[package]
+name = "wire-pass-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wire-pass"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+wire-pass-bio = { path = "../wire-pass-bio" }
+wire-pass-core = { path = "../wire-pass-core" }
+wire-pass-daemon = { path = "../wire-pass-daemon" }
+wire-pass-ipc = { path = "../wire-pass-ipc" }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

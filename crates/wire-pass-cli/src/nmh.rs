@@ -1,0 +1,84 @@
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+
+const MAX_NMH_LEN: usize = 1024 * 1024;
+pub const NMH_HOST_NAME: &str = "com.k0ngk0ng.wire_pass";
+
+pub fn encode_native_message(value: &Value) -> Result<Vec<u8>, String> {
+    let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let len = u32::try_from(body.len()).map_err(|_| "message too large".to_string())?;
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn decode_native_message<R: Read>(reader: &mut R) -> Result<Value, String> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_NMH_LEN {
+        return Err(format!("native message exceeds limit: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+}
+
+pub fn build_nmh_manifest(
+    browser: &str,
+    binary_path: &str,
+    extension_id: &str,
+) -> Result<Value, String> {
+    match browser.to_ascii_lowercase().as_str() {
+        "chrome" | "edge" | "chromium" => Ok(json!({
+            "name": NMH_HOST_NAME,
+            "description": "wire-pass zero-trust browser native messaging bridge",
+            "path": binary_path,
+            "type": "stdio",
+            "allowed_origins": [format!("chrome-extension://{extension_id}/")]
+        })),
+        "firefox" => Ok(json!({
+            "name": NMH_HOST_NAME,
+            "description": "wire-pass zero-trust browser native messaging bridge",
+            "path": binary_path,
+            "type": "stdio",
+            "allowed_extensions": [extension_id]
+        })),
+        other => Err(format!("unsupported browser target: {other}")),
+    }
+}
+
+pub async fn run_nmh_loop(daemon_url: &str, bearer_token: &str) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let endpoint = format!("{}/v1/browser", daemon_url.trim_end_matches('/'));
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+
+    while let Ok(req_val) = decode_native_message(&mut reader) {
+        let resp_val = match client
+            .post(&endpoint)
+            .bearer_auth(bearer_token)
+            .json(&req_val)
+            .send()
+            .await
+        {
+            Ok(resp) => resp.json::<Value>().await.unwrap_or_else(
+                |e| json!({ "status": "error", "code": "bad_response", "message": e.to_string() }),
+            ),
+            Err(err) => {
+                json!({ "status": "error", "code": "daemon_unreachable", "message": err.to_string() })
+            }
+        };
+        let frame = encode_native_message(&resp_val)?;
+        writer.write_all(&frame).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

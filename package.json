@@ -1,0 +1,25 @@
+{
+  "name": "wire-pass",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/desktop",
+    "apps/browser-extension"
+  ],
+  "scripts": {
+    "lint": "node scripts/lint-all.mjs",
+    "lint:js": "eslint .",
+    "build:ext": "npm --workspace=apps/browser-extension run build",
+    "build:desktop": "npm --workspace=apps/desktop run build",
+    "test:e2e": "node tests/e2e/run-e2e.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.18.0",
+    "esbuild": "^0.24.2",
+    "eslint": "^9.18.0",
+    "globals": "^15.14.0",
+    "typescript": "5.7.3",
+    "typescript-eslint": "8.20.0"
+  }
+}
