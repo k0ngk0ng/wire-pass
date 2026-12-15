@@ -10,6 +10,7 @@ const ALLOWED_TOP_LEVEL_DIRS = new Set([
   '.github',
   'apps',
   'crates',
+  'dist',
   'docs',
   'node_modules',
   'scripts',

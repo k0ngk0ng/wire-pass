@@ -1,32 +1,345 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use serde::Serialize;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use wire_pass_core::crypto::SecretKey;
+use wire_pass_core::device::EmergencyKit;
+use wire_pass_core::schema::KdfParams;
+use wire_pass_core::storage::VaultStore;
+use wire_pass_daemon::hitl::NativeOsHitlApprover;
+use wire_pass_daemon::server::{build_router, AppState};
+use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
 
-#[derive(Serialize)]
-struct LocalDaemonConfig {
-    daemon_url: String,
-    token: String,
+const DAEMON_BIND: &str = "127.0.0.1:47891";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopPrefs {
+    vault_dir: String,
 }
 
-#[tauri::command]
-fn read_local_daemon_config() -> Result<LocalDaemonConfig, String> {
-    let token_path = dirs::runtime_dir()
+#[derive(Default)]
+struct EmbeddedDaemonHolder {
+    running_url: Option<String>,
+    bearer_token: Option<String>,
+    vault_dir: Option<String>,
+}
+
+struct ManagedDesktopState {
+    holder: StdMutex<EmbeddedDaemonHolder>,
+}
+
+#[derive(Serialize)]
+struct BootstrapResponse {
+    mode: String,
+    daemon_url: String,
+    token: String,
+    vault_dir: String,
+    default_vault_dir: String,
+    secret_key_path: String,
+    has_local_secret_key: bool,
+}
+
+#[derive(Serialize)]
+struct InitVaultResponse {
+    daemon_url: String,
+    token: String,
+    vault_dir: String,
+    secret_key_path: String,
+    emergency_kit: EmergencyKit,
+}
+
+fn config_dir() -> PathBuf {
+    dirs::config_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
         .join("wire-pass")
-        .join("daemon.token");
-    let token = fs::read_to_string(&token_path)
-        .map(|s| s.trim().to_string())
-        .map_err(|e| format!("unable to read {}: {e}", token_path.display()))?;
-    Ok(LocalDaemonConfig {
-        daemon_url: "http://127.0.0.1:47891".to_string(),
-        token,
+}
+
+fn prefs_path() -> PathBuf {
+    config_dir().join("desktop.json")
+}
+
+fn local_secret_key_path() -> PathBuf {
+    config_dir().join("local-secret.key")
+}
+
+fn daemon_token_path() -> PathBuf {
+    dirs::runtime_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wire-pass")
+        .join("daemon.token")
+}
+
+fn suggest_default_vault_dir() -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        let onedrive = home.join("OneDrive");
+        if onedrive.exists() {
+            return onedrive.join("wire-pass-vault");
+        }
+        let cloud_onedrive = home.join("Library/CloudStorage");
+        if let Ok(entries) = fs::read_dir(&cloud_onedrive) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("OneDrive") {
+                    return entry.path().join("wire-pass-vault");
+                }
+            }
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wire-pass")
+        .join("vault")
+}
+
+fn write_restricted(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, content).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn save_prefs(vault_dir: &str) -> Result<(), String> {
+    let prefs = DesktopPrefs {
+        vault_dir: vault_dir.to_string(),
+    };
+    let text = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
+    write_restricted(&prefs_path(), &text)
+}
+
+fn load_prefs() -> Option<DesktopPrefs> {
+    let raw = fs::read_to_string(prefs_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn start_embedded_daemon(
+    state: &ManagedDesktopState,
+    vault_dir: PathBuf,
+    initial_unlock: Option<(String, SecretKey)>,
+) -> Result<(String, String), String> {
+    let mut guard = state
+        .holder
+        .lock()
+        .map_err(|_| "state lock poisoned".to_string())?;
+    if let (Some(url), Some(tok)) = (&guard.running_url, &guard.bearer_token) {
+        if guard.vault_dir.as_deref() == Some(vault_dir.to_string_lossy().as_ref()) {
+            return Ok((url.clone(), tok.clone()));
+        }
+    }
+
+    let mut core = DaemonCore::new(
+        vault_dir.clone(),
+        DaemonConfig::default(),
+        Arc::new(NativeOsHitlApprover),
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some((pw, sk)) = initial_unlock {
+        core.unlock_warm(&pw, &sk, None).map_err(|e| e.to_string())?;
+    }
+
+    let mut token_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut token_bytes);
+    let bearer_token = hex::encode(token_bytes);
+    write_restricted(&daemon_token_path(), &bearer_token)?;
+
+    let daemon_arc = Arc::new(Mutex::new(core));
+    let sweep_arc = Arc::clone(&daemon_arc);
+    let app_state = AppState {
+        daemon: daemon_arc,
+        bearer_token: Arc::new(bearer_token.clone()),
+    };
+    let router = build_router(app_state);
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Runtime::new() else {
+            let _ = tx.send(Err("failed to create tokio runtime".to_string()));
+            return;
+        };
+        rt.block_on(async move {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    ticker.tick().await;
+                    let mut d = sweep_arc.lock().await;
+                    d.check_idle_timeout();
+                }
+            });
+
+            let listener = match tokio::net::TcpListener::bind(DAEMON_BIND).await {
+                Ok(l) => l,
+                Err(_) => match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                },
+            };
+            let local_addr = match listener.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            let _ = tx.send(Ok(local_addr));
+            let _ = axum::serve(listener, router).await;
+        });
+    });
+
+    let addr = rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "embedded daemon startup timed out".to_string())??;
+    let url = format!("http://{addr}");
+    guard.running_url = Some(url.clone());
+    guard.bearer_token = Some(bearer_token.clone());
+    guard.vault_dir = Some(vault_dir.to_string_lossy().into_owned());
+    Ok((url, bearer_token))
+}
+
+#[tauri::command]
+fn bootstrap_desktop(state: tauri::State<'_, ManagedDesktopState>) -> Result<BootstrapResponse, String> {
+    let default_dir = suggest_default_vault_dir();
+    let sk_path = local_secret_key_path();
+    let has_local_secret_key = sk_path.exists();
+
+    if let Some(prefs) = load_prefs() {
+        let path = PathBuf::from(&prefs.vault_dir);
+        if path.join("manifest.json").exists() {
+            let (daemon_url, token) = start_embedded_daemon(&state, path, None)?;
+            return Ok(BootstrapResponse {
+                mode: "ready".to_string(),
+                daemon_url,
+                token,
+                vault_dir: prefs.vault_dir,
+                default_vault_dir: default_dir.to_string_lossy().into_owned(),
+                secret_key_path: sk_path.to_string_lossy().into_owned(),
+                has_local_secret_key,
+            });
+        }
+    }
+
+    if let Ok(existing_tok) = fs::read_to_string(daemon_token_path()) {
+        let trimmed = existing_tok.trim().to_string();
+        if !trimmed.is_empty() && std::net::TcpStream::connect(DAEMON_BIND).is_ok() {
+            return Ok(BootstrapResponse {
+                mode: "ready".to_string(),
+                daemon_url: format!("http://{DAEMON_BIND}"),
+                token: trimmed,
+                vault_dir: default_dir.to_string_lossy().into_owned(),
+                default_vault_dir: default_dir.to_string_lossy().into_owned(),
+                secret_key_path: sk_path.to_string_lossy().into_owned(),
+                has_local_secret_key,
+            });
+        }
+    }
+
+    Ok(BootstrapResponse {
+        mode: "needs_setup".to_string(),
+        daemon_url: format!("http://{DAEMON_BIND}"),
+        token: String::new(),
+        vault_dir: default_dir.to_string_lossy().into_owned(),
+        default_vault_dir: default_dir.to_string_lossy().into_owned(),
+        secret_key_path: sk_path.to_string_lossy().into_owned(),
+        has_local_secret_key,
     })
+}
+
+#[tauri::command]
+fn init_and_start_vault(
+    state: tauri::State<'_, ManagedDesktopState>,
+    vault_dir: String,
+    master_password: String,
+    device_label: String,
+) -> Result<InitVaultResponse, String> {
+    if master_password.len() < 8 {
+        return Err("master password must be at least 8 characters".to_string());
+    }
+    let path = PathBuf::from(vault_dir.trim());
+    let (_store, _session, kit) = VaultStore::init(
+        &path,
+        &master_password,
+        if device_label.trim().is_empty() {
+            "desktop"
+        } else {
+            device_label.trim()
+        },
+        KdfParams::standard(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let sk_path = local_secret_key_path();
+    write_restricted(&sk_path, &kit.secret_key_formatted)?;
+    save_prefs(&path.to_string_lossy())?;
+
+    let sk = SecretKey::parse_formatted(&kit.secret_key_formatted).map_err(|e| e.to_string())?;
+    let (daemon_url, token) = start_embedded_daemon(&state, path.clone(), Some((master_password, sk)))?;
+
+    Ok(InitVaultResponse {
+        daemon_url,
+        token,
+        vault_dir: path.to_string_lossy().into_owned(),
+        secret_key_path: sk_path.to_string_lossy().into_owned(),
+        emergency_kit: kit,
+    })
+}
+
+#[tauri::command]
+fn open_and_start_vault(
+    state: tauri::State<'_, ManagedDesktopState>,
+    vault_dir: String,
+) -> Result<BootstrapResponse, String> {
+    let path = PathBuf::from(vault_dir.trim());
+    if !path.join("manifest.json").exists() {
+        return Err(format!("no wire-pass manifest.json found in {}", path.display()));
+    }
+    save_prefs(&path.to_string_lossy())?;
+    let (daemon_url, token) = start_embedded_daemon(&state, path.clone(), None)?;
+    let sk_path = local_secret_key_path();
+    Ok(BootstrapResponse {
+        mode: "ready".to_string(),
+        daemon_url,
+        token,
+        vault_dir: path.to_string_lossy().into_owned(),
+        default_vault_dir: path.to_string_lossy().into_owned(),
+        secret_key_path: sk_path.to_string_lossy().into_owned(),
+        has_local_secret_key: sk_path.exists(),
+    })
+}
+
+#[tauri::command]
+fn read_local_secret_key() -> Result<String, String> {
+    fs::read_to_string(local_secret_key_path())
+        .map(|s| s.trim().to_string())
+        .map_err(|e| e.to_string())
 }
 
 fn main() {
     let _ = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![read_local_daemon_config])
+        .manage(ManagedDesktopState {
+            holder: StdMutex::new(EmbeddedDaemonHolder::default()),
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap_desktop,
+            init_and_start_vault,
+            open_and_start_vault,
+            read_local_secret_key
+        ])
         .run(tauri::generate_context!());
 }

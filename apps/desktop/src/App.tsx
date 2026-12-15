@@ -21,6 +21,30 @@ interface TauriInvokeWindow {
   };
 }
 
+interface BootstrapResponse {
+  mode: 'ready' | 'needs_setup';
+  daemon_url: string;
+  token: string;
+  vault_dir: string;
+  default_vault_dir: string;
+  secret_key_path: string;
+  has_local_secret_key: boolean;
+}
+
+interface EmergencyKitDto {
+  vault_id: string;
+  secret_key_formatted: string;
+  qr_svg: string;
+}
+
+interface InitVaultResponse {
+  daemon_url: string;
+  token: string;
+  vault_dir: string;
+  secret_key_path: string;
+  emergency_kit: EmergencyKitDto;
+}
+
 function readInitialConnection(): { url: string; token: string } {
   const params = new URLSearchParams(window.location.search);
   return {
@@ -75,17 +99,31 @@ export function App() {
   const [kdbxB64, setKdbxB64] = useState('');
   const [kdbxTarget, setKdbxTarget] = useState<CompartmentId>('daily');
 
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupVaultDir, setSetupVaultDir] = useState('');
+  const [setupDeviceLabel, setSetupDeviceLabel] = useState('my-mac');
+  const [setupMasterPass, setSetupMasterPass] = useState('');
+  const [createdKit, setCreatedKit] = useState<EmergencyKitDto | null>(null);
+
   useEffect(() => {
     const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
     if (!token && tauri) {
       void tauri
-        .invoke<{ daemon_url: string; token: string }>('read_local_daemon_config')
-        .then((cfg) => {
-          if (cfg.daemon_url) {
-            setDaemonUrl(cfg.daemon_url);
-          }
-          if (cfg.token) {
-            setToken(cfg.token);
+        .invoke<BootstrapResponse>('bootstrap_desktop')
+        .then((boot) => {
+          setSetupVaultDir(boot.default_vault_dir);
+          if (boot.mode === 'ready' && boot.token) {
+            setDaemonUrl(boot.daemon_url);
+            setToken(boot.token);
+            setNeedsSetup(false);
+            if (boot.has_local_secret_key) {
+              void tauri
+                .invoke<string>('read_local_secret_key')
+                .then((sk) => setSecretKey(sk))
+                .catch(() => {});
+            }
+          } else {
+            setNeedsSetup(true);
           }
         })
         .catch(() => {});
@@ -342,6 +380,47 @@ export function App() {
     }
   }
 
+  async function handleCreateDesktopVault() {
+    const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
+    if (!tauri) {
+      return;
+    }
+    try {
+      setErrorMsg(null);
+      const res = await tauri.invoke<InitVaultResponse>('init_and_start_vault', {
+        vaultDir: setupVaultDir,
+        masterPassword: setupMasterPass,
+        deviceLabel: setupDeviceLabel
+      });
+      setDaemonUrl(res.daemon_url);
+      setToken(res.token);
+      setSecretKey(res.emergency_kit.secret_key_formatted);
+      setCreatedKit(res.emergency_kit);
+      setSetupMasterPass('');
+      setNeedsSetup(false);
+    } catch (err) {
+      setErrorMsg(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Init failed');
+    }
+  }
+
+  async function handleOpenDesktopVault() {
+    const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
+    if (!tauri) {
+      return;
+    }
+    try {
+      setErrorMsg(null);
+      const res = await tauri.invoke<BootstrapResponse>('open_and_start_vault', {
+        vaultDir: setupVaultDir
+      });
+      setDaemonUrl(res.daemon_url);
+      setToken(res.token);
+      setNeedsSetup(false);
+    } catch (err) {
+      setErrorMsg(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Open failed');
+    }
+  }
+
   return (
     <div className="app-frame">
       <aside className="rail" aria-label="Primary navigation">
@@ -408,6 +487,75 @@ export function App() {
           <div className="alert" role="alert">
             {errorMsg}
           </div>
+        )}
+
+        {needsSetup && (
+          <section className="unlock-card" aria-label="Vault Setup">
+            <h2>Initialize OneDrive Vault</h2>
+            <div className="form-grid">
+              <input
+                className="input mono"
+                placeholder="OneDrive Vault Directory"
+                value={setupVaultDir}
+                onChange={(e) => setSetupVaultDir(e.target.value)}
+                aria-label="OneDrive vault directory"
+              />
+              <input
+                className="input"
+                placeholder="Device Name"
+                value={setupDeviceLabel}
+                onChange={(e) => setSetupDeviceLabel(e.target.value)}
+                aria-label="Device name"
+              />
+              <input
+                className="input"
+                type="password"
+                placeholder="Master Password (min 8 chars)"
+                value={setupMasterPass}
+                onChange={(e) => setSetupMasterPass(e.target.value)}
+                aria-label="New master password"
+              />
+              <div className="pill-row">
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void handleCreateDesktopVault()}
+                >
+                  Create Vault
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void handleOpenDesktopVault()}
+                >
+                  Open Existing
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {createdKit && (
+          <section className="panel" aria-label="Emergency Kit">
+            <div className="detail-head">
+              <h2>Emergency Kit</h2>
+              <button type="button" className="btn ghost" onClick={() => setCreatedKit(null)}>
+                Dismiss
+              </button>
+            </div>
+            <div className="kv-grid">
+              <span className="kv-k">Vault ID</span>
+              <span className="mono">{createdKit.vault_id}</span>
+              <span className="kv-k">Secret Key</span>
+              <span className="mono secret-pill">{createdKit.secret_key_formatted}</span>
+            </div>
+            <img
+              alt="Emergency Kit QR"
+              width={180}
+              height={180}
+              src={`data:image/svg+xml;utf8,${encodeURIComponent(createdKit.qr_svg)}`}
+            />
+          </section>
         )}
 
         {quickPickOpen && (

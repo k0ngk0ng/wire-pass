@@ -12,20 +12,28 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "wire-pass",
-        "width": 1060,
-        "height": 720,
-        "minWidth": 820,
-        "minHeight": 560,
+        "width": 1100,
+        "height": 740,
+        "minWidth": 840,
+        "minHeight": 580,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["dmg", "nsis", "appimage", "deb"]
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

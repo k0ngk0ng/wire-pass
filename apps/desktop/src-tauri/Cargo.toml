@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "wire-pass-desktop"
 version = "0.1.0"
@@ -7,7 +9,13 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+axum = "0.8"
 dirs = "5"
+hex = "0.4"
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+tokio = { version = "1.42", features = ["full"] }
+wire-pass-core = { path = "../../../crates/wire-pass-core" }
+wire-pass-daemon = { path = "../../../crates/wire-pass-daemon" }

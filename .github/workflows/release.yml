@@ -49,6 +49,44 @@ jobs:
           name: binaries-${{ matrix.target }}
           path: wire-pass-${{ matrix.target }}.tar.gz
 
+  build-desktop-installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            bundles: dmg
+          - os: windows-latest
+            target: windows-x64
+            bundles: nsis,msi
+          - os: ubuntu-latest
+            target: linux-x64
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Linux Tauri and HID dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libudev-dev libhidapi-dev pkg-config
+      - run: npm install --no-audit --no-fund
+      - name: Build Tauri desktop installers
+        run: npm --workspace=apps/desktop run tauri -- build --bundles ${{ matrix.bundles }}
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir -p desktop-installers
+          find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.msi" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} desktop-installers/ \;
+          ls -la desktop-installers
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: desktop-installers/*
+
   build-web-and-extensions:
     runs-on: ubuntu-latest
     steps:
@@ -73,7 +111,7 @@ jobs:
             wire-pass-desktop-web.zip
 
   publish:
-    needs: [build-binaries, build-web-and-extensions]
+    needs: [build-binaries, build-desktop-installers, build-web-and-extensions]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
