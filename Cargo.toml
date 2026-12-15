@@ -37,6 +37,7 @@ argon2 = "0.5"
 axum = "0.8"
 base64 = "0.22"
 cbc = "0.1"
+chacha20 = "0.9"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
@@ -50,6 +51,7 @@ hidapi = { version = "2.6", features = ["macos-shared-device"] }
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
+p256 = { version = "0.13", features = ["ecdh"] }
 qrcode = "0.14"
 quick-xml = "0.37"
 rand = "0.8"

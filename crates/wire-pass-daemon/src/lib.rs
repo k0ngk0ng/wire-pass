@@ -1,7 +1,9 @@
 pub mod audit;
 pub mod broker;
+pub mod clipboard;
 pub mod error;
 pub mod hardening;
 pub mod hitl;
 pub mod server;
+pub mod ssh_agent;
 pub mod state;

@@ -4,7 +4,10 @@ use tempfile::TempDir;
 use wire_pass_core::crypto::{bucket_pad, bucket_unpad, SecretKey};
 use wire_pass_core::device::{generate_mobile_enrollment, EmergencyKit};
 use wire_pass_core::error::CoreError;
-use wire_pass_core::kdbx::{build_kdbx3_fixture, import_kdbx_bytes, ImportedKdbxEntry};
+use wire_pass_core::kdbx::{
+    build_kdbx3_fixture, build_kdbx4_fixture, import_kdbx_bytes, ImportedKdbxEntry,
+};
+use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
 use wire_pass_core::schema::{
     AiPolicy, CompartmentId, DeviceKind, EntryKind, EntryPayload, KdfParams, NewEntry, SecurityTier,
 };
@@ -417,6 +420,89 @@ fn kdbx_importer_decrypts_valid_database_and_rejects_wrong_password() {
     assert_eq!(imported[0].password, "kdbx-secret-password");
     assert_eq!(imported[0].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
     assert_eq!(imported[1].title, "Bank Root");
+}
+
+#[test]
+fn kdbx4_importer_decrypts_argon2id_chacha20_with_keyfile_and_detects_tamper() {
+    let fixture_entries = vec![
+        ImportedKdbxEntry {
+            title: "KeePassXC Cloud".to_string(),
+            username: "jason@wirepass.dev".to_string(),
+            password: "kdbx4-chacha20-password!".to_string(),
+            url: "https://cloud.example.com".to_string(),
+            notes: "kdbx4 inner header test".to_string(),
+            group: "Daily".to_string(),
+            totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_string()),
+        },
+        ImportedKdbxEntry {
+            title: "Prod Root SSH".to_string(),
+            username: "root".to_string(),
+            password: "kdbx4-second-protected-value".to_string(),
+            url: "ssh://prod.internal".to_string(),
+            notes: "critical".to_string(),
+            group: "Critical".to_string(),
+            totp_secret: None,
+        },
+    ];
+    let keyfile = b"offline-local-keyfile-entropy-32b";
+    let bytes =
+        build_kdbx4_fixture(&fixture_entries, "keepassxc-v4-master", Some(keyfile)).unwrap();
+
+    assert!(import_kdbx_bytes(&bytes, "wrong-master", Some(keyfile)).is_err());
+    assert!(import_kdbx_bytes(&bytes, "keepassxc-v4-master", None).is_err());
+
+    let mut tampered = bytes.clone();
+    let last_idx = tampered.len() - 5;
+    tampered[last_idx] ^= 0xFF;
+    assert!(import_kdbx_bytes(&tampered, "keepassxc-v4-master", Some(keyfile)).is_err());
+
+    let imported = import_kdbx_bytes(&bytes, "keepassxc-v4-master", Some(keyfile)).unwrap();
+    assert_eq!(imported.len(), 2);
+    assert_eq!(imported[0].title, "KeePassXC Cloud");
+    assert_eq!(imported[0].password, "kdbx4-chacha20-password!");
+    assert_eq!(
+        imported[0].totp_secret.as_deref(),
+        Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    );
+    assert_eq!(imported[1].password, "kdbx4-second-protected-value");
+}
+
+#[test]
+fn password_and_passphrase_generators_enforce_policy_and_entropy() {
+    assert!(generate_password(&PasswordOptions {
+        length: 4,
+        ..PasswordOptions::default()
+    })
+    .is_err());
+    assert!(generate_password(&PasswordOptions {
+        length: 16,
+        uppercase: false,
+        lowercase: false,
+        digits: false,
+        symbols: false,
+        avoid_ambiguous: false,
+    })
+    .is_err());
+
+    let opts = PasswordOptions {
+        length: 24,
+        uppercase: true,
+        lowercase: true,
+        digits: true,
+        symbols: true,
+        avoid_ambiguous: true,
+    };
+    let pw = generate_password(&opts).unwrap();
+    assert_eq!(pw.len(), 24);
+    assert!(pw.chars().any(|c| c.is_ascii_uppercase()));
+    assert!(pw.chars().any(|c| c.is_ascii_lowercase()));
+    assert!(pw.chars().any(|c| c.is_ascii_digit()));
+    assert!(pw.chars().any(|c| !c.is_ascii_alphanumeric()));
+    assert!(!pw.chars().any(|c| matches!(c, '0' | 'O' | '1' | 'l' | 'I')));
+
+    assert!(generate_passphrase(2, "-").is_err());
+    let phrase = generate_passphrase(6, "-").unwrap();
+    assert_eq!(phrase.split('-').count(), 6);
 }
 
 #[test]

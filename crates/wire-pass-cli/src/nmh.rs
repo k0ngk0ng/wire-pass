@@ -1,8 +1,90 @@
 use serde_json::{json, Value};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 
 const MAX_NMH_LEN: usize = 1024 * 1024;
 pub const NMH_HOST_NAME: &str = "com.k0ngk0ng.wire_pass";
+
+pub fn default_nmh_manifest_path(browser: &str) -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or_else(|| "unable to resolve home directory".to_string())?;
+    let filename = format!("{NMH_HOST_NAME}.json");
+    match browser.to_ascii_lowercase().as_str() {
+        "chrome" | "chromium" => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(home
+                    .join("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+                    .join(filename))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                Ok(home
+                    .join(".config/google-chrome/NativeMessagingHosts")
+                    .join(filename))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Ok(dirs::data_local_dir()
+                    .unwrap_or(home)
+                    .join("wire-pass/nmh/chrome")
+                    .join(filename))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                Ok(home.join(".wire-pass/nmh/chrome").join(filename))
+            }
+        }
+        "edge" => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(home
+                    .join("Library/Application Support/Microsoft Edge/NativeMessagingHosts")
+                    .join(filename))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                Ok(home
+                    .join(".config/microsoft-edge/NativeMessagingHosts")
+                    .join(filename))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Ok(dirs::data_local_dir()
+                    .unwrap_or(home)
+                    .join("wire-pass/nmh/edge")
+                    .join(filename))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                Ok(home.join(".wire-pass/nmh/edge").join(filename))
+            }
+        }
+        "firefox" => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(home
+                    .join("Library/Application Support/Mozilla/NativeMessagingHosts")
+                    .join(filename))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                Ok(home.join(".mozilla/native-messaging-hosts").join(filename))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Ok(dirs::data_local_dir()
+                    .unwrap_or(home)
+                    .join("wire-pass/nmh/firefox")
+                    .join(filename))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                Ok(home.join(".wire-pass/nmh/firefox").join(filename))
+            }
+        }
+        other => Err(format!("unsupported browser target: {other}")),
+    }
+}
 
 pub fn encode_native_message(value: &Value) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;

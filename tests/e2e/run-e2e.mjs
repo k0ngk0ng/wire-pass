@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -155,6 +156,7 @@ const vaultDir = path.join(tmpDir, 'onedrive-vault');
 const secretKeyPath = path.join(tmpDir, 'local-secret.key');
 const emergencyKitPath = path.join(tmpDir, 'emergency-kit.json');
 const tokenFile = path.join(tmpDir, 'daemon.token');
+const sshAgentSock = path.join(tmpDir, 'ssh-agent.sock');
 
 let daemonProc = null;
 let targetApiServer = null;
@@ -214,6 +216,8 @@ try {
         `127.0.0.1:${daemonPort}`,
         '--token-file',
         tokenFile,
+        '--ssh-agent-socket',
+        sshAgentSock,
         '--hitl',
         'auto-approve'
       ],
@@ -585,6 +589,143 @@ try {
       uiServer.closeAllConnections?.();
       uiServer.close();
     }
+  });
+
+  await scenario('Hardware slot enrollment unlocks daemon without master password', async () => {
+    const skFormatted = fs.readFileSync(secretKeyPath, 'utf8').trim();
+    const hwSaltHex = crypto.randomBytes(32).toString('hex');
+    const hwSecretHex = crypto.randomBytes(32).toString('hex');
+
+    const enrollResp = await fetch(`${daemonUrl}/v1/bio/enroll`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        master_password: 'E2E-Master-Pass-2026!',
+        secret_key: skFormatted,
+        slot_id: 'e2e-external-fido2',
+        label: 'YubiKey Bio E2E',
+        provider: 'fido2_ctap_bio',
+        credential_id_b64: Buffer.from('cred-1').toString('base64'),
+        salt_hex: hwSaltHex,
+        hardware_secret_hex: hwSecretHex,
+        compartments: ['daily', 'agent']
+      })
+    });
+    assert.equal(enrollResp.status, 200);
+
+    await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'lock']);
+    const locked = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'status']);
+    assert.equal(locked.locked, true);
+
+    const hwUnlock = await fetch(`${daemonUrl}/v1/unlock/hardware`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        slot_id: 'e2e-external-fido2',
+        hardware_secret_hex: hwSecretHex
+      })
+    });
+    assert.equal(hwUnlock.status, 200);
+    const hwStatus = await hwUnlock.json();
+    assert.equal(hwStatus.locked, false);
+    assert.ok(hwStatus.unlocked_compartments.includes('daily'));
+    assert.ok(!hwStatus.unlocked_compartments.includes('critical'));
+
+    const gen = await runCli(['genpass', '--length', '28']);
+    assert.equal(gen.value.length, 28);
+    const phrase = await runCli(['genpass', '--passphrase', '--words', '6']);
+    assert.equal(phrase.value.split('-').length, 6);
+    return { hardwareUnlockSucceeded: true, genpassLen: gen.value.length };
+  });
+
+  await scenario('Live OpenSSH Ed25519 SSH Agent socket lists & signs verified challenges', async () => {
+    if (process.platform === 'win32') {
+      return { skippedOnWindows: true };
+    }
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+    const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' });
+    const seed32 = pkcs8.subarray(pkcs8.length - 32);
+
+    await runCli(
+      [
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'entry',
+        'add',
+        '--compartment',
+        'agent',
+        '--title',
+        'E2E Deploy SSH',
+        '--handle',
+        'vault://agent/e2e-ssh',
+        '--ssh-key-env',
+        'SSH_SEED_B64'
+      ],
+      { SSH_SEED_B64: seed32.toString('base64') }
+    );
+
+    const writeSshStr = (buf) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(buf.length, 0);
+      return Buffer.concat([len, buf]);
+    };
+    const sendAgentReq = (payload) =>
+      new Promise((resolve, reject) => {
+        const sock = net.createConnection(sshAgentSock, () => {
+          const hdr = Buffer.alloc(4);
+          hdr.writeUInt32BE(payload.length, 0);
+          sock.write(Buffer.concat([hdr, payload]));
+        });
+        const chunks = [];
+        sock.on('data', (chunk) => {
+          chunks.push(chunk);
+          const all = Buffer.concat(chunks);
+          if (all.length >= 4) {
+            const need = all.readUInt32BE(0);
+            if (all.length >= 4 + need) {
+              sock.end();
+              resolve(all.subarray(4, 4 + need));
+            }
+          }
+        });
+        sock.on('error', reject);
+      });
+
+    const idAnswer = await sendAgentReq(Buffer.from([11]));
+    assert.equal(idAnswer[0], 12);
+    assert.equal(idAnswer.readUInt32BE(1), 1);
+    const blobLen = idAnswer.readUInt32BE(5);
+    const keyBlob = idAnswer.subarray(9, 9 + blobLen);
+
+    const challenge = Buffer.from('ssh-userauth-session-challenge-2026', 'utf8');
+    const signReq = Buffer.concat([
+      Buffer.from([13]),
+      writeSshStr(keyBlob),
+      writeSshStr(challenge),
+      Buffer.alloc(4)
+    ]);
+    const signResp = await sendAgentReq(signReq);
+    assert.equal(signResp[0], 14);
+    const sigBlobLen = signResp.readUInt32BE(1);
+    const sigBlob = signResp.subarray(5, 5 + sigBlobLen);
+    const algoLen = sigBlob.readUInt32BE(0);
+    const algo = sigBlob.subarray(4, 4 + algoLen).toString('utf8');
+    assert.equal(algo, 'ssh-ed25519');
+    const rawSigLen = sigBlob.readUInt32BE(4 + algoLen);
+    const rawSig = sigBlob.subarray(8 + algoLen, 8 + algoLen + rawSigLen);
+    assert.equal(rawSig.length, 64);
+
+    const verified = crypto.verify(null, challenge, publicKey, rawSig);
+    assert.equal(verified, true, 'Node crypto verified wire-passd Ed25519 SSH signature');
+    return { sshAgentSignedAndVerified: true };
   });
 } finally {
   if (targetApiServer) {

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildFillRequest,
   buildOriginQuery,
+  buildTotpRequest,
   createEphemeralKeyMaterial,
   extractSafeOrigin,
   findLoginInputs
@@ -28,6 +29,13 @@ test('buildFillRequest requires non-empty user gesture token and exact origin', 
 
   const q = buildOriginQuery('https://github.com/settings');
   assert.deepEqual(q, { op: 'query_origin', origin: 'https://github.com' });
+
+  const totp = buildTotpRequest('https://github.com/login', 'id-1');
+  assert.deepEqual(totp, {
+    op: 'get_totp',
+    origin: 'https://github.com',
+    entry_id: 'id-1'
+  });
 });
 
 test('createEphemeralKeyMaterial generates unique 32-byte base64 client keys in memory', async () => {

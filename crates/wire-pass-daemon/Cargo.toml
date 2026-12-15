@@ -17,6 +17,7 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 libc.workspace = true
 rand.workspace = true

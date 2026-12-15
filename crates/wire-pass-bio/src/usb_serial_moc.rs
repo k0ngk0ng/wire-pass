@@ -100,6 +100,8 @@ pub struct MocMatchResult {
 pub trait MocTransport: Send + Sync {
     fn is_connected(&self) -> bool;
     fn capture_and_search(&self) -> Result<MocMatchResult, BioError>;
+    fn enroll_template(&self, slot_id: u16) -> Result<(), BioError>;
+    fn delete_template(&self, slot_id: u16) -> Result<(), BioError>;
 }
 
 pub struct MockMocTransport {
@@ -131,6 +133,20 @@ impl MocTransport for MockMocTransport {
             BioError::VerificationFailed("external fingerprint did not match".to_string())
         })
     }
+
+    fn enroll_template(&self, _slot_id: u16) -> Result<(), BioError> {
+        if self.result.is_some() {
+            Ok(())
+        } else {
+            Err(BioError::VerificationFailed(
+                "external fingerprint enrollment scans did not match".to_string(),
+            ))
+        }
+    }
+
+    fn delete_template(&self, _slot_id: u16) -> Result<(), BioError> {
+        Ok(())
+    }
 }
 
 pub struct SerialMocTransport {
@@ -144,6 +160,36 @@ impl SerialMocTransport {
             port_path,
             baud_rate,
         }
+    }
+
+    fn open_verified(&self) -> Result<Box<dyn serialport::SerialPort>, BioError> {
+        let mut port = serialport::new(&self.port_path, self.baud_rate)
+            .timeout(Duration::from_secs(5))
+            .open()
+            .map_err(|err| BioError::DeviceNotFound(format!("serial open failed: {err}")))?;
+        let verify_pw = Self::send_cmd(port.as_mut(), &[0x13, 0x00, 0x00, 0x00, 0x00])?;
+        if verify_pw.payload.first().copied() != Some(MOC_ACK_OK) {
+            return Err(BioError::ProtocolError(
+                "sensor handshake rejected".to_string(),
+            ));
+        }
+        Ok(port)
+    }
+
+    fn wait_for_image(port: &mut dyn serialport::SerialPort) -> Result<(), BioError> {
+        for _ in 0..40 {
+            let img = Self::send_cmd(port, &[0x01])?;
+            match img.payload.first().copied() {
+                Some(MOC_ACK_OK) => return Ok(()),
+                Some(MOC_ACK_NO_FINGER) => std::thread::sleep(Duration::from_millis(150)),
+                other => {
+                    return Err(BioError::ProtocolError(format!(
+                        "capture error code {other:?}"
+                    )));
+                }
+            }
+        }
+        Err(BioError::UserCancelled)
     }
 
     fn send_cmd(
@@ -173,30 +219,8 @@ impl MocTransport for SerialMocTransport {
     }
 
     fn capture_and_search(&self) -> Result<MocMatchResult, BioError> {
-        let mut port = serialport::new(&self.port_path, self.baud_rate)
-            .timeout(Duration::from_secs(5))
-            .open()
-            .map_err(|err| BioError::DeviceNotFound(format!("serial open failed: {err}")))?;
-
-        let verify_pw = Self::send_cmd(port.as_mut(), &[0x13, 0x00, 0x00, 0x00, 0x00])?;
-        if verify_pw.payload.first().copied() != Some(MOC_ACK_OK) {
-            return Err(BioError::ProtocolError(
-                "sensor handshake rejected".to_string(),
-            ));
-        }
-
-        for _ in 0..30 {
-            let img = Self::send_cmd(port.as_mut(), &[0x01])?;
-            match img.payload.first().copied() {
-                Some(MOC_ACK_OK) => break,
-                Some(MOC_ACK_NO_FINGER) => std::thread::sleep(Duration::from_millis(150)),
-                other => {
-                    return Err(BioError::ProtocolError(format!(
-                        "capture error code {other:?}"
-                    )));
-                }
-            }
-        }
+        let mut port = self.open_verified()?;
+        Self::wait_for_image(port.as_mut())?;
 
         let tz = Self::send_cmd(port.as_mut(), &[0x02, 0x01])?;
         if tz.payload.first().copied() != Some(MOC_ACK_OK) {
@@ -223,6 +247,51 @@ impl MocTransport for SerialMocTransport {
             ))),
         }
     }
+
+    fn enroll_template(&self, slot_id: u16) -> Result<(), BioError> {
+        let mut port = self.open_verified()?;
+        Self::wait_for_image(port.as_mut())?;
+        let tz1 = Self::send_cmd(port.as_mut(), &[0x02, 0x01])?;
+        if tz1.payload.first().copied() != Some(MOC_ACK_OK) {
+            return Err(BioError::VerificationFailed(
+                "first scan extraction failed".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        Self::wait_for_image(port.as_mut())?;
+        let tz2 = Self::send_cmd(port.as_mut(), &[0x02, 0x02])?;
+        if tz2.payload.first().copied() != Some(MOC_ACK_OK) {
+            return Err(BioError::VerificationFailed(
+                "second scan extraction failed".to_string(),
+            ));
+        }
+        let reg = Self::send_cmd(port.as_mut(), &[0x05])?;
+        if reg.payload.first().copied() != Some(MOC_ACK_OK) {
+            return Err(BioError::VerificationFailed(
+                "two scans did not match".to_string(),
+            ));
+        }
+        let [hi, lo] = slot_id.to_be_bytes();
+        let store = Self::send_cmd(port.as_mut(), &[0x06, 0x01, hi, lo])?;
+        if store.payload.first().copied() != Some(MOC_ACK_OK) {
+            return Err(BioError::ProtocolError(
+                "failed to store template in flash".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn delete_template(&self, slot_id: u16) -> Result<(), BioError> {
+        let mut port = self.open_verified()?;
+        let [hi, lo] = slot_id.to_be_bytes();
+        let del = Self::send_cmd(port.as_mut(), &[0x0C, hi, lo, 0x00, 0x01])?;
+        if del.payload.first().copied() != Some(MOC_ACK_OK) {
+            return Err(BioError::ProtocolError(
+                "failed to delete template".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct UsbSerialMocProvider<T: MocTransport> {
@@ -233,6 +302,14 @@ pub struct UsbSerialMocProvider<T: MocTransport> {
 impl<T: MocTransport> UsbSerialMocProvider<T> {
     pub fn with_transport(config: MocConfig, transport: T) -> Self {
         Self { config, transport }
+    }
+
+    pub fn enroll_slot(&self, slot_id: u16) -> Result<(), BioError> {
+        self.transport.enroll_template(slot_id)
+    }
+
+    pub fn delete_slot(&self, slot_id: u16) -> Result<(), BioError> {
+        self.transport.delete_template(slot_id)
     }
 }
 

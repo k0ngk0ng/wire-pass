@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+            ext: ""
+            lib: "libwire_pass_ffi.so"
+          - os: macos-latest
+            target: macos-arm64
+            ext: ""
+            lib: "libwire_pass_ffi.dylib"
+          - os: windows-latest
+            target: windows-x64
+            ext: ".exe"
+            lib: "wire_pass_ffi.dll"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux HID headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libhidapi-dev pkg-config
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Package release archive
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          cp target/release/wire-pass${{ matrix.ext }} dist-release/
+          cp target/release/wire-passd${{ matrix.ext }} dist-release/
+          cp target/release/${{ matrix.lib }} dist-release/
+          cp crates/wire-pass-ffi/include/wire_pass_ffi.h dist-release/
+          tar -czf wire-pass-${{ matrix.target }}.tar.gz -C dist-release .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: wire-pass-${{ matrix.target }}.tar.gz
+
+  build-web-and-extensions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-audit --no-fund
+      - run: npm run build:ext
+      - run: npm run build:desktop
+      - name: Package browser extensions and desktop bundle
+        run: |
+          for b in chrome edge firefox safari; do
+            (cd apps/browser-extension/dist/$b && zip -r ../../../../wire-pass-ext-$b.zip .)
+          done
+          (cd apps/desktop/dist && zip -r ../../../wire-pass-desktop-web.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-and-extensions
+          path: |
+            wire-pass-ext-*.zip
+            wire-pass-desktop-web.zip
+
+  publish:
+    needs: [build-binaries, build-web-and-extensions]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

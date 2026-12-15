@@ -12,6 +12,15 @@
     "default_popup": "popup.html",
     "default_title": "wire-pass"
   },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+L",
+        "mac": "Command+Shift+L"
+      },
+      "description": "Open wire-pass quick autofill"
+    }
+  },
   "content_scripts": [
     {
       "matches": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],

@@ -302,3 +302,25 @@ body {
   overflow-x: auto;
   font-size: 12px;
 }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 13, 0.72);
+  display: grid;
+  place-items: start center;
+  padding-top: 96px;
+  z-index: 40;
+}
+
+.quick-pick {
+  width: min(560px, 92vw);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+}

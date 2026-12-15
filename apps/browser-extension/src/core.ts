@@ -10,6 +10,12 @@ export interface FillEntryPayload {
   user_gesture_token: string;
 }
 
+export interface TotpRequestPayload {
+  op: 'get_totp';
+  origin: string;
+  entry_id: string;
+}
+
 export interface LoginInputDescriptor {
   type: string;
   name: string;
@@ -69,6 +75,18 @@ export function buildFillRequest(
     origin,
     entry_id: entryId,
     user_gesture_token: token
+  };
+}
+
+export function buildTotpRequest(rawUrl: string, entryId: string): TotpRequestPayload {
+  const origin = extractSafeOrigin(rawUrl);
+  if (!origin) {
+    throw new Error('Unsafe or unsupported origin');
+  }
+  return {
+    op: 'get_totp',
+    origin,
+    entry_id: entryId
   };
 }
 

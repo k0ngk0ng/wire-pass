@@ -1,6 +1,8 @@
 use serde_json::json;
 use wire_pass_cli::mcp::{handle_mcp_message, McpToolCatalog};
-use wire_pass_cli::nmh::{build_nmh_manifest, decode_native_message, encode_native_message};
+use wire_pass_cli::nmh::{
+    build_nmh_manifest, decode_native_message, default_nmh_manifest_path, encode_native_message,
+};
 
 #[test]
 fn native_messaging_framing_roundtrip_and_manifest_generation() {
@@ -32,6 +34,20 @@ fn native_messaging_framing_roundtrip_and_manifest_generation() {
         ff_manifest["allowed_extensions"][0],
         "wire-pass@k0ngk0ng.dev"
     );
+
+    let chrome_path = default_nmh_manifest_path("chrome").unwrap();
+    assert!(chrome_path
+        .to_string_lossy()
+        .ends_with("com.k0ngk0ng.wire_pass.json"));
+    let edge_path = default_nmh_manifest_path("edge").unwrap();
+    assert!(edge_path
+        .to_string_lossy()
+        .ends_with("com.k0ngk0ng.wire_pass.json"));
+    let ff_path = default_nmh_manifest_path("firefox").unwrap();
+    assert!(ff_path
+        .to_string_lossy()
+        .ends_with("com.k0ngk0ng.wire_pass.json"));
+    assert!(default_nmh_manifest_path("unknown-browser").is_err());
 }
 
 #[tokio::test]

@@ -7,11 +7,19 @@ import {
   DaemonClient,
   DaemonStatus,
   DetectedBiometricDevice,
+  DeviceKeySlot,
   EntryMeta,
-  EntryPayload
+  EntryPayload,
+  HardwareFactorSlot
 } from './api';
 
-type NavTab = 'vault' | 'biometrics' | 'ai' | 'mobile' | 'audit';
+type NavTab = 'vault' | 'biometrics' | 'ai' | 'mobile' | 'import' | 'audit';
+
+interface TauriInvokeWindow {
+  __TAURI_INTERNALS__?: {
+    invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+}
 
 function readInitialConnection(): { url: string; token: string } {
   const params = new URLSearchParams(window.location.search);
@@ -19,6 +27,15 @@ function readInitialConnection(): { url: string; token: string } {
     url: params.get('daemon') ?? 'http://127.0.0.1:47891',
     token: params.get('token') ?? ''
   };
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
 }
 
 export function App() {
@@ -29,12 +46,18 @@ export function App() {
   const [compartment, setCompartment] = useState<CompartmentId>('daily');
   const [status, setStatus] = useState<DaemonStatus | null>(null);
   const [entries, setEntries] = useState<EntryMeta[]>([]);
+  const [quickPickEntries, setQuickPickEntries] = useState<EntryMeta[]>([]);
+  const [quickPickOpen, setQuickPickOpen] = useState(false);
+  const [quickPickQuery, setQuickPickQuery] = useState('');
   const [selected, setSelected] = useState<[EntryMeta, EntryPayload] | null>(null);
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
+  const [deviceSlots, setDeviceSlots] = useState<DeviceKeySlot[]>([]);
+  const [hardwareSlots, setHardwareSlots] = useState<HardwareFactorSlot[]>([]);
   const [handles, setHandles] = useState<AgentHandleSummary[]>([]);
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
   const [search, setSearch] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [masterPass, setMasterPass] = useState('');
@@ -48,7 +71,39 @@ export function App() {
   const [newAllowedHost, setNewAllowedHost] = useState('');
 
   const [mobileJson, setMobileJson] = useState('');
-  const [mobileResult, setMobileResult] = useState<string | null>(null);
+  const [kdbxPass, setKdbxPass] = useState('');
+  const [kdbxB64, setKdbxB64] = useState('');
+  const [kdbxTarget, setKdbxTarget] = useState<CompartmentId>('daily');
+
+  useEffect(() => {
+    const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
+    if (!token && tauri) {
+      void tauri
+        .invoke<{ daemon_url: string; token: string }>('read_local_daemon_config')
+        .then((cfg) => {
+          if (cfg.daemon_url) {
+            setDaemonUrl(cfg.daemon_url);
+          }
+          if (cfg.token) {
+            setToken(cfg.token);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [token]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickPickOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setQuickPickOpen(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const client = useMemo(() => new DaemonClient(daemonUrl, token), [daemonUrl, token]);
 
@@ -60,20 +115,33 @@ export function App() {
       setErrorMsg(null);
       const st = await client.status();
       setStatus(st);
-      const [bios, events] = await Promise.all([client.biometricDevices(), client.auditEvents()]);
+      const [bios, slots, events] = await Promise.all([
+        client.biometricDevices(),
+        client.registeredSlots(),
+        client.auditEvents()
+      ]);
       setBioDevices(bios);
+      setDeviceSlots(slots.device_slots);
+      setHardwareSlots(slots.hardware_slots);
       setAudit(events);
       if (!st.locked) {
-        const [itemList, agentList, leaseList] = await Promise.all([
-          compartment === 'critical' ? Promise.resolve([]) : client.listEntries(compartment),
+        const [dailyItems, agentItems, agentList, leaseList] = await Promise.all([
+          client.listEntries('daily'),
+          client.listEntries('agent'),
           client.agentHandles(),
           client.agentLeases()
         ]);
-        setEntries(itemList);
+        setQuickPickEntries([...dailyItems, ...agentItems]);
+        if (compartment === 'daily') {
+          setEntries(dailyItems);
+        } else if (compartment === 'agent') {
+          setEntries(agentItems);
+        }
         setHandles(agentList);
         setLeases(leaseList);
       } else {
         setEntries([]);
+        setQuickPickEntries([]);
         setSelected(null);
         setHandles([]);
         setLeases([]);
@@ -97,11 +165,20 @@ export function App() {
     );
   }, [entries, search]);
 
+  const quickPickMatches = useMemo(() => {
+    const q = quickPickQuery.trim().toLowerCase();
+    if (!q) {
+      return quickPickEntries.slice(0, 8);
+    }
+    return quickPickEntries
+      .filter((e) => e.title.toLowerCase().includes(q) || e.handle.toLowerCase().includes(q))
+      .slice(0, 8);
+  }, [quickPickEntries, quickPickQuery]);
+
   async function handleUnlock() {
     try {
       setErrorMsg(null);
       await client.unlock(masterPass, secretKey);
-      setMasterPass('');
       await refreshAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unlock failed');
@@ -112,19 +189,64 @@ export function App() {
     try {
       await client.lock();
       setSelected(null);
+      setMasterPass('');
       await refreshAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Lock failed');
     }
   }
 
+  async function handleLoadCriticalIndex() {
+    try {
+      setErrorMsg(null);
+      const list = await client.listCriticalJit(masterPass, secretKey);
+      setEntries(list);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Critical auth failed');
+    }
+  }
+
   async function handleSelectEntry(meta: EntryMeta) {
     try {
       setErrorMsg(null);
-      const detail = await client.getEntry(meta.compartment, meta.id);
+      const detail =
+        meta.compartment === 'critical'
+          ? await client.getCriticalJit(meta.id, masterPass, secretKey)
+          : await client.getEntry(meta.compartment, meta.id);
       setSelected(detail);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Decrypt failed');
+    }
+  }
+
+  async function handleCopySecret(secret: string | null) {
+    if (!secret) {
+      return;
+    }
+    try {
+      await client.copyConcealed(secret, 20);
+      setNotice('Copied · auto-clears in 20s');
+      setTimeout(() => setNotice(null), 3000);
+    } catch {
+      await navigator.clipboard.writeText(secret);
+      setNotice('Copied');
+      setTimeout(() => setNotice(null), 2000);
+    }
+  }
+
+  async function handleQuickPickCopy(meta: EntryMeta) {
+    const [, payload] = await client.getEntry(meta.compartment, meta.id);
+    await handleCopySecret(payload.password);
+    setQuickPickOpen(false);
+    setQuickPickQuery('');
+  }
+
+  async function handleGenPass(mode: 'password' | 'passphrase') {
+    try {
+      const res = await client.generatePassword(mode);
+      setNewPass(res.value);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Generator failed');
     }
   }
 
@@ -167,15 +289,56 @@ export function App() {
     }
   }
 
+  async function handleDeleteSelected() {
+    if (!selected) {
+      return;
+    }
+    try {
+      await client.deleteEntry(selected[0].compartment, selected[0].id);
+      setSelected(null);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Delete failed');
+    }
+  }
+
   async function handleEnrollMobile() {
     try {
       setErrorMsg(null);
       const parsed = JSON.parse(mobileJson) as Record<string, unknown>;
-      const res = await client.enrollMobile(masterPass, secretKey, parsed);
-      setMobileResult(JSON.stringify(res, null, 2));
+      await client.enrollMobile(masterPass, secretKey, parsed);
+      setMobileJson('');
+      setNotice('Mobile device enrolled (Daily only)');
       await refreshAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Enrollment failed');
+    }
+  }
+
+  async function handleRevokeMobile(deviceId: string) {
+    try {
+      setErrorMsg(null);
+      await client.revokeMobile(deviceId, masterPass, secretKey);
+      setNotice('Device revoked · Daily keys rotated');
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Revoke failed');
+    }
+  }
+
+  async function handleImportKdbx() {
+    if (!kdbxB64 || !kdbxPass) {
+      return;
+    }
+    try {
+      setErrorMsg(null);
+      const res = await client.importKdbx(kdbxB64, kdbxPass, kdbxTarget);
+      setNotice(`Imported ${res.imported} entries into ${kdbxTarget}`);
+      setKdbxPass('');
+      setKdbxB64('');
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'KDBX import failed');
     }
   }
 
@@ -184,7 +347,7 @@ export function App() {
       <aside className="rail" aria-label="Primary navigation">
         <div className="brand-mark">WP</div>
         <nav className="rail-nav">
-          {(['vault', 'biometrics', 'ai', 'mobile', 'audit'] as const).map((item) => (
+          {(['vault', 'biometrics', 'ai', 'mobile', 'import', 'audit'] as const).map((item) => (
             <button
               key={item}
               type="button"
@@ -218,8 +381,17 @@ export function App() {
             <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
               Sync
             </button>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => setQuickPickOpen(true)}
+              aria-label="Open Quick Pick"
+            >
+              ⌘K
+            </button>
           </div>
           <div className="status-group">
+            {notice && <span className="badge ok">{notice}</span>}
             <span className={`badge ${status && !status.locked ? 'ok' : 'locked'}`}>
               {status ? (status.locked ? 'LOCKED' : 'WARM') : 'OFFLINE'}
             </span>
@@ -235,6 +407,39 @@ export function App() {
         {errorMsg && (
           <div className="alert" role="alert">
             {errorMsg}
+          </div>
+        )}
+
+        {quickPickOpen && (
+          <div className="modal-backdrop" onClick={() => setQuickPickOpen(false)}>
+            <div className="quick-pick" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Quick Pick">
+              <input
+                autoFocus
+                className="input mono"
+                placeholder="Quick Pick · Enter to copy concealed"
+                value={quickPickQuery}
+                onChange={(e) => setQuickPickQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  const first = quickPickMatches[0];
+                  if (e.key === 'Enter' && first) {
+                    void handleQuickPickCopy(first);
+                  }
+                }}
+              />
+              <div className="entry-list">
+                {quickPickMatches.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="entry-row"
+                    onClick={() => void handleQuickPickCopy(item)}
+                  >
+                    <span className="entry-title">{item.title}</span>
+                    <span className="entry-handle mono">{item.handle}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         )}
 
@@ -279,12 +484,26 @@ export function App() {
                     onClick={() => {
                       setCompartment(c);
                       setSelected(null);
+                      if (c === 'critical') {
+                        setEntries([]);
+                      }
                     }}
                   >
                     {c.toUpperCase()}
                   </button>
                 ))}
               </div>
+              {compartment === 'critical' && (
+                <div className="pill-row">
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() => void handleLoadCriticalIndex()}
+                  >
+                    JIT Verify Critical
+                  </button>
+                </div>
+              )}
               <input
                 className="input"
                 placeholder="Filter entries..."
@@ -312,7 +531,23 @@ export function App() {
                 <div className="detail-card">
                   <div className="detail-head">
                     <h3>{selected[0].title}</h3>
-                    <span className="badge ok">{selected[0].tier}</span>
+                    <div className="pill-row">
+                      <span className="badge ok">{selected[0].tier}</span>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() => void handleCopySecret(selected[1].password)}
+                      >
+                        Copy 20s
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger-ghost"
+                        onClick={() => void handleDeleteSelected()}
+                      >
+                        Delete
+                      </button>
+                    </div>
                   </div>
                   <div className="kv-grid">
                     <span className="kv-k">Handle</span>
@@ -351,14 +586,30 @@ export function App() {
                     onChange={(e) => setNewUser(e.target.value)}
                     aria-label="Username"
                   />
-                  <input
-                    className="input"
-                    type="password"
-                    placeholder="Password / Token"
-                    value={newPass}
-                    onChange={(e) => setNewPass(e.target.value)}
-                    aria-label="Password or token"
-                  />
+                  <div className="pill-row">
+                    <input
+                      className="input mono"
+                      type="password"
+                      placeholder="Password / Token"
+                      value={newPass}
+                      onChange={(e) => setNewPass(e.target.value)}
+                      aria-label="Password or token"
+                    />
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => void handleGenPass('password')}
+                    >
+                      Rand
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => void handleGenPass('passphrase')}
+                    >
+                      Words
+                    </button>
+                  </div>
                   <input
                     className="input mono"
                     placeholder="https://example.com"
@@ -389,31 +640,50 @@ export function App() {
         )}
 
         {tab === 'biometrics' && (
-          <section className="panel" aria-label="Biometric hardware">
-            <div className="detail-head">
-              <h2>Biometric & External Fingerprint Devices</h2>
-              <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
-                Rescan USB / HID
-              </button>
-            </div>
-            <div className="card-list">
-              {bioDevices.map((dev) => (
-                <div key={dev.id} className="device-card">
-                  <div>
-                    <div className="entry-title">{dev.name}</div>
-                    <div className="entry-handle mono">
-                      {dev.driver} · {dev.path}
+          <section className="vault-layout" aria-label="Biometric hardware">
+            <div className="panel">
+              <div className="detail-head">
+                <h2>Detected Hardware</h2>
+                <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
+                  Rescan USB / HID
+                </button>
+              </div>
+              <div className="card-list">
+                {bioDevices.map((dev) => (
+                  <div key={dev.id} className="device-card">
+                    <div>
+                      <div className="entry-title">{dev.name}</div>
+                      <div className="entry-handle mono">
+                        {dev.driver} · {dev.path}
+                      </div>
+                    </div>
+                    <div className="pill-row">
+                      <span className="badge ok">
+                        {dev.trust_boundary === 'hardware_crypto_bound' ? 'CRYPTO' : 'GATE'}
+                      </span>
+                      {dev.supports_hmac_secret && <span className="badge">HMAC-SECRET</span>}
+                      {dev.supports_on_chip_enroll && <span className="badge">ON-CHIP</span>}
                     </div>
                   </div>
-                  <div className="pill-row">
-                    <span className="badge ok">
-                      {dev.trust_boundary === 'hardware_crypto_bound' ? 'CRYPTO' : 'GATE'}
-                    </span>
-                    {dev.supports_hmac_secret && <span className="badge">HMAC-SECRET</span>}
-                    {dev.supports_on_chip_enroll && <span className="badge">ON-CHIP</span>}
+                ))}
+              </div>
+            </div>
+
+            <div className="panel">
+              <h2>Enrolled Hardware Slots</h2>
+              <div className="card-list">
+                {hardwareSlots.map((slot) => (
+                  <div key={slot.slot_id} className="device-card">
+                    <div>
+                      <div className="entry-title">{slot.label}</div>
+                      <div className="entry-handle mono">
+                        {slot.slot_id} · {slot.provider}
+                      </div>
+                    </div>
+                    <span className="badge ok">ACTIVE</span>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </section>
         )}
@@ -463,35 +733,106 @@ export function App() {
         )}
 
         {tab === 'mobile' && (
-          <section className="panel form-grid" aria-label="Zero-masterpass mobile enrollment">
-            <h2>Enroll Mobile Device (Daily Only)</h2>
+          <section className="vault-layout" aria-label="Zero-masterpass mobile enrollment">
+            <div className="panel form-grid">
+              <h2>Enroll Mobile (Daily Only)</h2>
+              <input
+                className="input"
+                type="password"
+                placeholder="Master Password"
+                value={masterPass}
+                onChange={(e) => setMasterPass(e.target.value)}
+                aria-label="Master Password for enrollment"
+              />
+              <input
+                className="input mono"
+                type="password"
+                placeholder="Local Secret Key"
+                value={secretKey}
+                onChange={(e) => setSecretKey(e.target.value)}
+                aria-label="Secret Key for enrollment"
+              />
+              <textarea
+                className="input mono area"
+                placeholder="MobileEnrollmentRequest QR JSON"
+                value={mobileJson}
+                onChange={(e) => setMobileJson(e.target.value)}
+                aria-label="Mobile enrollment payload"
+              />
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void handleEnrollMobile()}
+              >
+                Authorize Daily Slot
+              </button>
+            </div>
+            <div className="panel">
+              <h2>Enrolled Devices</h2>
+              <div className="card-list">
+                {deviceSlots.map((slot) => (
+                  <div key={slot.device_id} className="device-card">
+                    <div>
+                      <div className="entry-title">{slot.label}</div>
+                      <div className="entry-handle mono">
+                        {slot.kind} · {slot.allowed_compartments.join(',')}
+                      </div>
+                    </div>
+                    {slot.revoked ? (
+                      <span className="badge danger">REVOKED</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn danger-ghost"
+                        onClick={() => void handleRevokeMobile(slot.device_id)}
+                      >
+                        Revoke & Rotate
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {tab === 'import' && (
+          <section className="panel form-grid" aria-label="Import KeePassXC KDBX">
+            <h2>Import KeePassXC (.kdbx 3.1 / 4.0)</h2>
+            <input
+              type="file"
+              accept=".kdbx"
+              aria-label="Select KDBX file"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  void file.arrayBuffer().then((buf) => setKdbxB64(arrayBufferToBase64(buf)));
+                }
+              }}
+            />
             <input
               className="input"
               type="password"
-              placeholder="Master Password"
-              value={masterPass}
-              onChange={(e) => setMasterPass(e.target.value)}
-              aria-label="Master Password for enrollment"
+              placeholder="KDBX Master Password"
+              value={kdbxPass}
+              onChange={(e) => setKdbxPass(e.target.value)}
+              aria-label="KDBX Master Password"
             />
-            <input
-              className="input mono"
-              type="password"
-              placeholder="Local Secret Key"
-              value={secretKey}
-              onChange={(e) => setSecretKey(e.target.value)}
-              aria-label="Secret Key for enrollment"
-            />
-            <textarea
-              className="input mono area"
-              placeholder="Paste MobileEnrollmentRequest QR JSON"
-              value={mobileJson}
-              onChange={(e) => setMobileJson(e.target.value)}
-              aria-label="Mobile enrollment payload"
-            />
-            <button type="button" className="btn primary" onClick={() => void handleEnrollMobile()}>
-              Authorize Daily Slot
+            <div className="compartment-bar">
+              {(['daily', 'agent', 'critical'] as const).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className={`seg-btn ${kdbxTarget === c ? 'active' : ''} comp-${c}`}
+                  onClick={() => setKdbxTarget(c)}
+                >
+                  {c.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <button type="button" className="btn primary" onClick={() => void handleImportKdbx()}>
+              Import KDBX
             </button>
-            {mobileResult && <pre className="code-box mono">{mobileResult}</pre>}
           </section>
         )}
 

@@ -2,6 +2,7 @@ use crate::audit::AuditEvent;
 use crate::broker::{
     execute_proxy_http_request, run_with_injected_secrets, BrokerExecResult, ProxyCallResult,
 };
+use crate::clipboard::copy_concealed_with_auto_clear;
 use crate::state::{AgentLease, DaemonCore, DaemonStatus};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -9,18 +10,23 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::crypto::SecretKey;
 use wire_pass_core::device::MobileEnrollmentRequest;
+use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
 use wire_pass_core::schema::{
-    AiPolicy, CompartmentId, DeviceKeySlot, EntryKind, EntryMeta, EntryPayload, NewEntry,
-    SecurityTier,
+    AiPolicy, CompartmentId, DeviceKeySlot, EntryKind, EntryMeta, EntryPayload, HardwareFactorSlot,
+    NewEntry, SecurityTier, SyncReport,
 };
+use wire_pass_core::storage::HardwareEnrollParams;
 use wire_pass_ipc::protocol::{AgentHandleSummary, BrowserRequest, BrowserResponse};
 
 #[derive(Clone)]
@@ -40,6 +46,19 @@ pub struct UnlockRequest {
 pub struct HardwareUnlockRequest {
     pub slot_id: String,
     pub hardware_secret_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrollHardwareApiRequest {
+    pub master_password: String,
+    pub secret_key: String,
+    pub slot_id: String,
+    pub label: String,
+    pub provider: String,
+    pub credential_id_b64: String,
+    pub salt_hex: String,
+    pub hardware_secret_hex: String,
+    pub compartments: Vec<CompartmentId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +114,51 @@ pub struct EnrollMobileApiRequest {
     pub enrollment: MobileEnrollmentRequest,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RootCredsRequest {
+    pub master_password: String,
+    pub secret_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GenPassApiRequest {
+    pub mode: Option<String>,
+    pub length: Option<usize>,
+    pub words: Option<usize>,
+    pub separator: Option<String>,
+    pub symbols: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GenPassApiResponse {
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClipboardApiRequest {
+    pub text: String,
+    pub clear_after_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportKdbxApiRequest {
+    pub kdbx_b64: String,
+    pub kdbx_password: String,
+    pub keyfile_b64: Option<String>,
+    pub compartment: CompartmentId,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SyncMergeApiRequest {
+    pub remote_dir: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisteredSlotsResponse {
+    pub device_slots: Vec<DeviceKeySlot>,
+    pub hardware_slots: Vec<HardwareFactorSlot>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ApiErrorBody {
     pub error: String,
@@ -148,7 +212,7 @@ async fn local_cors_middleware(req: Request, next: Next) -> Response {
                 );
                 resp.headers_mut().insert(
                     "access-control-allow-methods",
-                    HeaderValue::from_static("GET, POST, OPTIONS"),
+                    HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
                 );
             }
         }
@@ -175,7 +239,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/lock", post(handle_lock))
         .route("/v1/entries/{compartment}", get(handle_list_entries))
         .route("/v1/entries", post(handle_create_entry))
-        .route("/v1/entries/{compartment}/{id}", get(handle_get_entry))
+        .route(
+            "/v1/entries/{compartment}/{id}",
+            get(handle_get_entry).delete(handle_delete_entry),
+        )
+        .route("/v1/entries/critical/list", post(handle_list_critical_jit))
+        .route(
+            "/v1/entries/critical/{id}/jit",
+            post(handle_get_critical_jit),
+        )
         .route("/v1/browser", post(handle_browser))
         .route("/v1/agent/handles", get(handle_agent_handles))
         .route("/v1/agent/run", post(handle_agent_run))
@@ -185,8 +257,15 @@ pub fn build_router(state: AppState) -> Router {
             get(handle_list_leases).post(handle_grant_lease),
         )
         .route("/v1/agent/leases/{id}/revoke", post(handle_revoke_lease))
+        .route("/v1/devices", get(handle_list_devices))
         .route("/v1/devices/enroll", post(handle_enroll_mobile))
+        .route("/v1/devices/{id}/revoke", post(handle_revoke_mobile))
         .route("/v1/bio/devices", get(handle_bio_devices))
+        .route("/v1/bio/enroll", post(handle_enroll_hardware))
+        .route("/v1/tools/genpass", post(handle_genpass))
+        .route("/v1/tools/clipboard", post(handle_clipboard))
+        .route("/v1/import/kdbx", post(handle_import_kdbx))
+        .route("/v1/sync/merge", post(handle_sync_merge))
         .route("/v1/audit", get(handle_audit))
         .layer(middleware::from_fn(local_cors_middleware))
         .with_state(state)
@@ -305,6 +384,50 @@ async fn handle_get_entry(
     Ok(Json(entry))
 }
 
+async fn handle_delete_entry(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((compartment, id)): Path<(CompartmentId, Uuid)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    daemon
+        .delete_entry(compartment, id)
+        .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn handle_list_critical_jit(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RootCredsRequest>,
+) -> Result<Json<Vec<EntryMeta>>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let sk = SecretKey::parse_formatted(&req.secret_key)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut daemon = st.daemon.lock().await;
+    let items = daemon
+        .list_critical_index_jit(&req.master_password, &sk, None)
+        .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    Ok(Json(items))
+}
+
+async fn handle_get_critical_jit(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RootCredsRequest>,
+) -> Result<Json<(EntryMeta, EntryPayload)>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let sk = SecretKey::parse_formatted(&req.secret_key)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut daemon = st.daemon.lock().await;
+    let entry = daemon
+        .get_critical_entry_jit(&req.master_password, &sk, None, id)
+        .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(Json(entry))
+}
+
 async fn handle_browser(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -408,6 +531,21 @@ async fn handle_revoke_lease(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn handle_list_devices(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<RegisteredSlotsResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let daemon = st.daemon.lock().await;
+    let (device_slots, hardware_slots) = daemon
+        .list_registered_slots()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(RegisteredSlotsResponse {
+        device_slots,
+        hardware_slots,
+    }))
+}
+
 async fn handle_enroll_mobile(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -423,6 +561,22 @@ async fn handle_enroll_mobile(
     Ok(Json(slot))
 }
 
+async fn handle_revoke_mobile(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RootCredsRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let sk = SecretKey::parse_formatted(&req.secret_key)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut daemon = st.daemon.lock().await;
+    daemon
+        .revoke_mobile_device(&req.master_password, &sk, None, &id)
+        .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn handle_bio_devices(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -430,6 +584,108 @@ async fn handle_bio_devices(
     check_auth(&headers, &st.bearer_token)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.list_biometric_devices()))
+}
+
+async fn handle_enroll_hardware(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EnrollHardwareApiRequest>,
+) -> Result<Json<HardwareFactorSlot>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let sk = SecretKey::parse_formatted(&req.secret_key)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let salt =
+        hex::decode(&req.salt_hex).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let hw_secret = hex::decode(&req.hardware_secret_hex)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut daemon = st.daemon.lock().await;
+    let slot = daemon
+        .enroll_hardware_slot(
+            &req.master_password,
+            &sk,
+            None,
+            &HardwareEnrollParams {
+                slot_id: &req.slot_id,
+                label: &req.label,
+                provider: &req.provider,
+                credential_id_b64: &req.credential_id_b64,
+                salt: &salt,
+                hardware_secret: &hw_secret,
+                compartments: &req.compartments,
+            },
+        )
+        .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    Ok(Json(slot))
+}
+
+async fn handle_genpass(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GenPassApiRequest>,
+) -> Result<Json<GenPassApiResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let value = if req.mode.as_deref() == Some("passphrase") {
+        generate_passphrase(
+            req.words.unwrap_or(6),
+            req.separator.as_deref().unwrap_or("-"),
+        )
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        generate_password(&PasswordOptions {
+            length: req.length.unwrap_or(24),
+            symbols: req.symbols.unwrap_or(true),
+            ..PasswordOptions::default()
+        })
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    Ok(Json(GenPassApiResponse { value }))
+}
+
+async fn handle_clipboard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClipboardApiRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    copy_concealed_with_auto_clear(&req.text, req.clear_after_secs.unwrap_or(20))
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn handle_import_kdbx(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportKdbxApiRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let raw = B64
+        .decode(req.kdbx_b64.trim())
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let kf = match req.keyfile_b64 {
+        Some(k) if !k.trim().is_empty() => Some(
+            B64.decode(k.trim())
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        _ => None,
+    };
+    let mut daemon = st.daemon.lock().await;
+    let count = daemon
+        .import_kdbx(&raw, &req.kdbx_password, kf.as_deref(), req.compartment)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "imported": count })))
+}
+
+async fn handle_sync_merge(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SyncMergeApiRequest>,
+) -> Result<Json<SyncReport>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let report = daemon
+        .merge_sync_dir(&req.remote_dir)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(report))
 }
 
 async fn handle_audit(

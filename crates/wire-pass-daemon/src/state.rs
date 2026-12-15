@@ -13,10 +13,12 @@ use wire_pass_bio::platform::discover_all_biometric_devices;
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::crypto::SecretKey;
 use wire_pass_core::device::MobileEnrollmentRequest;
+use wire_pass_core::kdbx::import_kdbx_bytes;
 use wire_pass_core::schema::{
-    CompartmentId, DeviceKeySlot, EntryMeta, EntryPayload, NewEntry, SecurityTier,
+    AiPolicy, CompartmentId, DeviceKeySlot, EntryKind, EntryMeta, EntryPayload, HardwareFactorSlot,
+    NewEntry, SecurityTier, SyncReport,
 };
-use wire_pass_core::storage::{VaultSession, VaultStore};
+use wire_pass_core::storage::{HardwareEnrollParams, VaultSession, VaultStore};
 use wire_pass_core::totp::{generate_totp, TotpAlgorithm};
 use wire_pass_ipc::error::IpcError;
 use wire_pass_ipc::limiter::DomainRateLimiter;
@@ -284,6 +286,220 @@ impl DaemonCore {
         self.lock("device_revoked_key_rotated");
         self.audit.record("admin", "revoke_mobile", device_id, "ok");
         Ok(())
+    }
+
+    pub fn enroll_hardware_slot(
+        &mut self,
+        master_password: &str,
+        secret_key: &SecretKey,
+        hardware_secret: Option<&[u8]>,
+        params: &HardwareEnrollParams<'_>,
+    ) -> Result<HardwareFactorSlot, DaemonError> {
+        let root_session =
+            self.store
+                .unlock_with_root(master_password, secret_key, hardware_secret)?;
+        let slot = self.store.enroll_hardware_slot(&root_session, params)?;
+        self.audit
+            .record("admin", "enroll_hardware_slot", &slot.slot_id, "ok");
+        Ok(slot)
+    }
+
+    pub fn delete_entry(
+        &mut self,
+        compartment: CompartmentId,
+        id: Uuid,
+    ) -> Result<(), DaemonError> {
+        self.check_idle_timeout();
+        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
+        self.store.delete_entry(session, compartment, id)?;
+        self.last_activity = Some(Instant::now());
+        self.audit
+            .record("admin", "delete_entry", &id.to_string(), "ok");
+        Ok(())
+    }
+
+    pub fn list_critical_index_jit(
+        &mut self,
+        master_password: &str,
+        secret_key: &SecretKey,
+        hardware_secret: Option<&[u8]>,
+    ) -> Result<Vec<EntryMeta>, DaemonError> {
+        let temp_session =
+            self.store
+                .unlock_with_root(master_password, secret_key, hardware_secret)?;
+        let items = self
+            .store
+            .list_index(&temp_session, CompartmentId::Critical)?;
+        drop(temp_session);
+        self.audit
+            .record("desktop", "list_critical_jit", "critical", "ok");
+        Ok(items)
+    }
+
+    pub fn list_registered_slots(
+        &self,
+    ) -> Result<(Vec<DeviceKeySlot>, Vec<HardwareFactorSlot>), DaemonError> {
+        let manifest = self.store.verify_integrity(None)?;
+        Ok((
+            manifest.device_slots.clone(),
+            manifest.hardware_slots.clone(),
+        ))
+    }
+
+    pub fn import_kdbx(
+        &mut self,
+        kdbx_bytes: &[u8],
+        kdbx_password: &str,
+        keyfile: Option<&[u8]>,
+        compartment: CompartmentId,
+    ) -> Result<usize, DaemonError> {
+        self.check_idle_timeout();
+        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let imported = import_kdbx_bytes(kdbx_bytes, kdbx_password, keyfile)?;
+        let mut count = 0usize;
+        for item in imported {
+            let slug: String = item
+                .title
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            self.store.put_entry(
+                session,
+                NewEntry {
+                    id: None,
+                    compartment,
+                    kind: EntryKind::Login,
+                    title: item.title,
+                    handle: format!("vault://{}/{slug}-{count}", compartment.as_str()),
+                    tags: if item.group.is_empty() {
+                        vec!["kdbx-import".to_string()]
+                    } else {
+                        vec!["kdbx-import".to_string(), item.group]
+                    },
+                    tier: if compartment == CompartmentId::Critical {
+                        SecurityTier::HardwareOnly
+                    } else {
+                        SecurityTier::Standard
+                    },
+                    payload: EntryPayload {
+                        username: Some(item.username),
+                        password: Some(item.password),
+                        totp_secret: item.totp_secret,
+                        urls: if item.url.is_empty() {
+                            vec![]
+                        } else {
+                            vec![item.url]
+                        },
+                        notes: if item.notes.is_empty() {
+                            None
+                        } else {
+                            Some(item.notes)
+                        },
+                        custom_fields: BTreeMap::new(),
+                        ssh_private_key: None,
+                        ai_policy: AiPolicy::default(),
+                    },
+                },
+            )?;
+            count += 1;
+        }
+        self.audit
+            .record("admin", "import_kdbx", &format!("count={count}"), "ok");
+        Ok(count)
+    }
+
+    pub fn merge_sync_dir(
+        &mut self,
+        remote_dir: &std::path::Path,
+    ) -> Result<SyncReport, DaemonError> {
+        self.check_idle_timeout();
+        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let report = self.store.merge_sync_dir(session, remote_dir)?;
+        self.audit.record(
+            "admin",
+            "sync_merge",
+            &format!("merged={}", report.merged_entries),
+            "ok",
+        );
+        Ok(report)
+    }
+
+    pub fn list_ssh_identities(
+        &mut self,
+    ) -> Result<Vec<(ed25519_dalek::VerifyingKey, String)>, DaemonError> {
+        self.check_idle_timeout();
+        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let mut out = Vec::new();
+        for comp in [CompartmentId::Agent, CompartmentId::Daily] {
+            if !session.has_compartment(comp) {
+                continue;
+            }
+            for meta in self.store.list_index(session, comp)? {
+                if meta.kind != EntryKind::SshKey {
+                    continue;
+                }
+                let (_, payload) = self.store.get_entry_jit(session, comp, meta.id)?;
+                if let Some(seed) = payload.ssh_private_key.as_deref() {
+                    if let Ok(sk) = crate::ssh_agent::signing_key_from_seed_str(seed) {
+                        out.push((sk.verifying_key(), meta.handle));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn sign_ssh_challenge(
+        &mut self,
+        requested_blob: &[u8],
+        data: &[u8],
+    ) -> Result<[u8; 64], DaemonError> {
+        self.check_idle_timeout();
+        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
+        for comp in [CompartmentId::Agent, CompartmentId::Daily] {
+            if !session.has_compartment(comp) {
+                continue;
+            }
+            for meta in self.store.list_index(session, comp)? {
+                if meta.kind != EntryKind::SshKey {
+                    continue;
+                }
+                let (_, payload) = self.store.get_entry_jit(session, comp, meta.id)?;
+                if let Some(seed) = payload.ssh_private_key.as_deref() {
+                    if let Ok(sk) = crate::ssh_agent::signing_key_from_seed_str(seed) {
+                        let blob =
+                            crate::ssh_agent::openssh_ed25519_public_blob(&sk.verifying_key());
+                        if blob == requested_blob {
+                            let decision = self.approver.request_approval(&ApprovalRequest {
+                                caller: "ssh-agent".to_string(),
+                                action: "ssh_sign".to_string(),
+                                target: meta.handle.clone(),
+                                detail: format!("Sign SSH challenge ({} bytes)", data.len()),
+                            });
+                            if matches!(decision, ApprovalDecision::Deny) {
+                                self.audit
+                                    .record("ssh-agent", "ssh_sign", &meta.handle, "denied");
+                                return Err(DaemonError::ApprovalDenied);
+                            }
+                            let sig = crate::ssh_agent::sign_ed25519(&sk, data);
+                            self.last_activity = Some(Instant::now());
+                            self.audit
+                                .record("ssh-agent", "ssh_sign", &meta.handle, "ok");
+                            return Ok(sig);
+                        }
+                    }
+                }
+            }
+        }
+        Err(DaemonError::PolicyDenied(
+            "ssh identity not found".to_string(),
+        ))
     }
 
     pub fn list_biometric_devices(&self) -> Vec<DetectedBiometricDevice> {

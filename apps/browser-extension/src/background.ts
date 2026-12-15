@@ -1,6 +1,7 @@
 import {
   buildFillRequest,
   buildOriginQuery,
+  buildTotpRequest,
   createEphemeralKeyMaterial,
   extractSafeOrigin
 } from './core';
@@ -13,7 +14,7 @@ interface DaemonMessage {
 }
 
 interface PopupRequest {
-  type: 'status' | 'pair' | 'query_active' | 'fill_active' | 'lock';
+  type: 'status' | 'pair' | 'query_active' | 'fill_active' | 'totp_active' | 'lock';
   entryId?: string;
 }
 
@@ -80,6 +81,9 @@ async function handlePopupRequest(req: PopupRequest): Promise<Record<string, unk
   }
   if (req.type === 'query_active') {
     return sendNative(buildOriginQuery(origin) as unknown as DaemonMessage);
+  }
+  if (req.type === 'totp_active' && req.entryId) {
+    return sendNative(buildTotpRequest(origin, req.entryId) as unknown as DaemonMessage);
   }
   if (req.type === 'fill_active' && req.entryId) {
     const gestureToken = crypto.randomUUID();

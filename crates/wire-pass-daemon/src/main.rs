@@ -4,6 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use wire_pass_daemon::hardening::apply_process_hardening;
 use wire_pass_daemon::hitl::{HitlApprover, NativeOsHitlApprover, StaticHitlApprover};
@@ -19,6 +20,8 @@ struct Args {
     bind: SocketAddr,
     #[arg(long)]
     token_file: Option<PathBuf>,
+    #[arg(long)]
+    ssh_agent_socket: Option<PathBuf>,
     #[arg(long, default_value_t = 900)]
     warm_ttl_secs: u64,
     #[arg(long, default_value = "native")]
@@ -52,6 +55,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..DaemonConfig::default()
     };
     let core = DaemonCore::new(args.vault, config, approver)?;
+    let daemon_arc = Arc::new(Mutex::new(core));
+
+    let sweep_daemon = Arc::clone(&daemon_arc);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            let mut guard = sweep_daemon.lock().await;
+            guard.check_idle_timeout();
+        }
+    });
+
+    #[cfg(unix)]
+    if let Some(ssh_sock) = args.ssh_agent_socket {
+        let ssh_daemon = Arc::clone(&daemon_arc);
+        spawn_unix_ssh_agent(ssh_sock, ssh_daemon)?;
+    }
 
     let mut token_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut token_bytes);
@@ -70,13 +90,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_restricted_file(&token_path, &bearer_token)?;
 
     let app_state = AppState {
-        daemon: Arc::new(Mutex::new(core)),
+        daemon: daemon_arc,
         bearer_token: Arc::new(bearer_token),
     };
     let router = build_router(app_state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    tracing::info!(addr = %listener.local_addr()?, token_file = %token_path.display(), "wire-passd listening");
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        token_file = %token_path.display(),
+        "wire-passd listening"
+    );
     axum::serve(listener, router).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn spawn_unix_ssh_agent(
+    socket_path: PathBuf,
+    daemon: Arc<Mutex<DaemonCore>>,
+) -> Result<(), std::io::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+    }
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let daemon_conn = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                while stream.read_exact(&mut len_buf).await.is_ok() {
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len == 0 || len > 256 * 1024 {
+                        break;
+                    }
+                    let mut body = vec![0u8; len];
+                    if stream.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    let reply = {
+                        let mut guard = daemon_conn.lock().await;
+                        wire_pass_daemon::ssh_agent::handle_ssh_agent_message(&mut guard, &body)
+                            .unwrap_or_else(|_| {
+                                vec![wire_pass_daemon::ssh_agent::SSH_AGENT_FAILURE]
+                            })
+                    };
+                    let reply_len = (reply.len() as u32).to_be_bytes();
+                    if stream.write_all(&reply_len).await.is_err()
+                        || stream.write_all(&reply).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
     Ok(())
 }
 

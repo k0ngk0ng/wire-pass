@@ -9,6 +9,10 @@ use wire_pass_core::storage::VaultStore;
 use wire_pass_daemon::broker::{redact_secrets, run_with_injected_secrets, validate_proxy_target};
 use wire_pass_daemon::error::DaemonError;
 use wire_pass_daemon::hitl::{ApprovalDecision, StaticHitlApprover};
+use wire_pass_daemon::ssh_agent::{
+    build_identities_request, build_sign_request, handle_ssh_agent_message,
+    openssh_ed25519_public_blob, parse_identities_answer, parse_sign_response,
+};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
 use wire_pass_ipc::protocol::{BrowserRequest, BrowserResponse};
 
@@ -319,4 +323,113 @@ fn ai_hitl_denial_and_lease_revocation_are_enforced() {
         Err(DaemonError::ApprovalDenied)
     ));
     assert_eq!(ApprovalDecision::Deny, ApprovalDecision::Deny);
+}
+
+#[test]
+fn ssh_agent_lists_and_signs_ed25519_keys_with_hitl_enforcement() {
+    let (_dir, mut daemon, sk) = setup_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon.unlock_warm("daemon-master-pass", &sk, None).unwrap();
+
+    let key_seed = [0x42u8; 32];
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&key_seed);
+    let expected_blob = openssh_ed25519_public_blob(&signing_key.verifying_key());
+    let seed_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key_seed);
+
+    daemon
+        .put_entry(NewEntry {
+            id: None,
+            compartment: CompartmentId::Agent,
+            kind: EntryKind::SshKey,
+            title: "Prod Deploy Key".to_string(),
+            handle: "vault://agent/ssh-deploy".to_string(),
+            tags: vec!["ssh".to_string()],
+            tier: SecurityTier::Elevated,
+            payload: EntryPayload {
+                username: Some("deploy".to_string()),
+                password: None,
+                totp_secret: None,
+                urls: vec![],
+                notes: None,
+                custom_fields: BTreeMap::new(),
+                ssh_private_key: Some(seed_b64),
+                ai_policy: AiPolicy::default(),
+            },
+        })
+        .unwrap();
+
+    let list_reply = handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    let identities = parse_identities_answer(&list_reply).unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].0, expected_blob);
+
+    let challenge = b"openssh-session-transcript-bytes";
+    let sign_req = build_sign_request(&expected_blob, challenge);
+    let sign_reply = handle_ssh_agent_message(&mut daemon, &sign_req).unwrap();
+    let sig_bytes = parse_sign_response(&sign_reply).unwrap();
+    assert_eq!(sig_bytes.len(), 64);
+
+    let sig = ed25519_dalek::Signature::from_slice(&sig_bytes).unwrap();
+    use ed25519_dalek::Verifier;
+    assert!(signing_key.verifying_key().verify(challenge, &sig).is_ok());
+
+    let (_dir2, mut denying_daemon, sk2) =
+        setup_daemon(Arc::new(StaticHitlApprover::always_deny()));
+    denying_daemon
+        .unlock_warm("daemon-master-pass", &sk2, None)
+        .unwrap();
+    let seed2 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key_seed);
+    denying_daemon
+        .put_entry(NewEntry {
+            id: None,
+            compartment: CompartmentId::Agent,
+            kind: EntryKind::SshKey,
+            title: "Denied Key".to_string(),
+            handle: "vault://agent/ssh-denied".to_string(),
+            tags: vec![],
+            tier: SecurityTier::Elevated,
+            payload: EntryPayload {
+                username: None,
+                password: None,
+                totp_secret: None,
+                urls: vec![],
+                notes: None,
+                custom_fields: BTreeMap::new(),
+                ssh_private_key: Some(seed2),
+                ai_policy: AiPolicy::default(),
+            },
+        })
+        .unwrap();
+    let denied_reply = handle_ssh_agent_message(&mut denying_daemon, &sign_req).unwrap();
+    assert_eq!(denied_reply[0], 5);
+}
+
+#[test]
+fn hardware_slot_enrollment_unlocks_vault_without_master_password() {
+    let (_dir, mut daemon, sk) = setup_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    let hw_secret = [0x9Au8; 32];
+    let slot = daemon
+        .enroll_hardware_slot(
+            "daemon-master-pass",
+            &sk,
+            None,
+            &wire_pass_core::storage::HardwareEnrollParams {
+                slot_id: "ext-fido2-bio",
+                label: "YubiKey Bio USB",
+                provider: "fido2_ctap_bio",
+                credential_id_b64: "cred-id-b64",
+                salt: &[0x11u8; 32],
+                hardware_secret: &hw_secret,
+                compartments: &[CompartmentId::Daily, CompartmentId::Agent],
+            },
+        )
+        .unwrap();
+    assert_eq!(slot.slot_id, "ext-fido2-bio");
+    assert!(daemon.status().locked);
+
+    daemon
+        .unlock_with_hardware_slot("ext-fido2-bio", &hw_secret)
+        .unwrap();
+    assert!(daemon.is_compartment_warm(CompartmentId::Daily));
+    assert!(daemon.is_compartment_warm(CompartmentId::Agent));
+    assert!(!daemon.is_compartment_warm(CompartmentId::Critical));
 }

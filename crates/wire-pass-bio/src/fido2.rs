@@ -4,9 +4,16 @@ use crate::provider::{
     UnlockProvider,
 };
 use crate::usb_db::{classify_usb_device, DeviceDriverKind};
+use aes::cipher::block_padding::NoPadding;
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::Aes256;
+use cbc::{Decryptor, Encryptor};
 use chrono::Utc;
 use ciborium::Value;
 use hmac::{Hmac, Mac};
+use p256::ecdh::EphemeralSecret;
+use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+use p256::{EncodedPoint, PublicKey};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
@@ -19,6 +26,200 @@ pub const CTAPHID_ERROR: u8 = 0xBF;
 const CTAPHID_PACKET_SIZE: usize = 64;
 const CTAPHID_BROADCAST_CID: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 const FIDO_USAGE_PAGE: u16 = 0xF1D0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ctap2DeviceInfo {
+    pub versions: Vec<String>,
+    pub supports_hmac_secret: bool,
+    pub supports_uv: bool,
+    pub supports_bio_enroll: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HmacSecretExtensionInput {
+    pub key_agreement_cose: Value,
+    pub salt_enc: Vec<u8>,
+    pub salt_auth: Vec<u8>,
+}
+
+pub fn cose_key_from_p256_public(pub_key: &PublicKey) -> Result<Value, BioError> {
+    let point = pub_key.to_encoded_point(false);
+    let x = point
+        .x()
+        .ok_or_else(|| BioError::ProtocolError("missing p256 x coordinate".to_string()))?;
+    let y = point
+        .y()
+        .ok_or_else(|| BioError::ProtocolError("missing p256 y coordinate".to_string()))?;
+    Ok(Value::Map(vec![
+        (Value::Integer(1.into()), Value::Integer(2.into())),
+        (Value::Integer(3.into()), Value::Integer((-25).into())),
+        (Value::Integer((-1).into()), Value::Integer(1.into())),
+        (
+            Value::Integer((-2).into()),
+            Value::Bytes(x.as_slice().to_vec()),
+        ),
+        (
+            Value::Integer((-3).into()),
+            Value::Bytes(y.as_slice().to_vec()),
+        ),
+    ]))
+}
+
+pub fn parse_cose_p256_public(val: &Value) -> Result<PublicKey, BioError> {
+    let entries = val
+        .as_map()
+        .ok_or_else(|| BioError::ProtocolError("cose key is not a map".to_string()))?;
+    let mut x_bytes: Option<&[u8]> = None;
+    let mut y_bytes: Option<&[u8]> = None;
+    for (k, v) in entries {
+        if let Some(key_int) = k.as_integer() {
+            let num: i128 = key_int.into();
+            if num == -2 {
+                x_bytes = v.as_bytes().map(Vec::as_slice);
+            } else if num == -3 {
+                y_bytes = v.as_bytes().map(Vec::as_slice);
+            }
+        }
+    }
+    let (Some(x), Some(y)) = (x_bytes, y_bytes) else {
+        return Err(BioError::ProtocolError(
+            "cose key missing x or y".to_string(),
+        ));
+    };
+    if x.len() != 32 || y.len() != 32 {
+        return Err(BioError::ProtocolError(
+            "cose p256 coordinates must be 32 bytes".to_string(),
+        ));
+    }
+    let mut uncompressed = Vec::with_capacity(65);
+    uncompressed.push(0x04);
+    uncompressed.extend_from_slice(x);
+    uncompressed.extend_from_slice(y);
+    let encoded = EncodedPoint::from_bytes(&uncompressed)
+        .map_err(|_| BioError::ProtocolError("invalid uncompressed p256 point".to_string()))?;
+    Option::from(PublicKey::from_encoded_point(&encoded))
+        .ok_or_else(|| BioError::ProtocolError("p256 point not on curve".to_string()))
+}
+
+pub fn aes256_cbc_encrypt_zero_iv(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, BioError> {
+    if plaintext.is_empty() || !plaintext.len().is_multiple_of(16) {
+        return Err(BioError::ProtocolError(
+            "ctap2 aes-cbc input must be non-empty multiple of 16 bytes".to_string(),
+        ));
+    }
+    let iv = [0u8; 16];
+    let mut buf = plaintext.to_vec();
+    let enc = Encryptor::<Aes256>::new_from_slices(key, &iv)
+        .map_err(|_| BioError::ProtocolError("aes-cbc encryptor init failed".to_string()))?;
+    let ct = enc
+        .encrypt_padded_mut::<NoPadding>(&mut buf, plaintext.len())
+        .map_err(|_| BioError::ProtocolError("aes-cbc encrypt failed".to_string()))?;
+    Ok(ct.to_vec())
+}
+
+pub fn decrypt_hmac_secret_output(
+    shared_secret: &[u8; 32],
+    encrypted_output: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, BioError> {
+    if encrypted_output.len() < 32 || !encrypted_output.len().is_multiple_of(16) {
+        return Err(BioError::ProtocolError(
+            "invalid hmac-secret ciphertext length".to_string(),
+        ));
+    }
+    let iv = [0u8; 16];
+    let mut buf = encrypted_output.to_vec();
+    let dec = Decryptor::<Aes256>::new_from_slices(shared_secret, &iv)
+        .map_err(|_| BioError::ProtocolError("aes-cbc decryptor init failed".to_string()))?;
+    let plain = dec
+        .decrypt_padded_mut::<NoPadding>(&mut buf)
+        .map_err(|_| BioError::ProtocolError("aes-cbc decrypt failed".to_string()))?;
+    Ok(Zeroizing::new(plain[..32].to_vec()))
+}
+
+pub fn build_hmac_secret_request(
+    authenticator_pub: &PublicKey,
+    salt: &[u8],
+) -> Result<(HmacSecretExtensionInput, Zeroizing<[u8; 32]>), BioError> {
+    let salt_32: [u8; 32] = if salt.len() == 32 {
+        salt.try_into()
+            .map_err(|_| BioError::ProtocolError("invalid salt".to_string()))?
+    } else {
+        Sha256::digest(salt).into()
+    };
+
+    let plat_secret = EphemeralSecret::random(&mut rand::thread_rng());
+    let plat_pub = PublicKey::from(&plat_secret);
+    let shared = plat_secret.diffie_hellman(authenticator_pub);
+    let shared_hash: [u8; 32] = Sha256::digest(shared.raw_secret_bytes()).into();
+    let shared_secret = Zeroizing::new(shared_hash);
+
+    let salt_enc = aes256_cbc_encrypt_zero_iv(&shared_secret, &salt_32)?;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(shared_secret.as_slice())
+        .map_err(|_| BioError::ProtocolError("hmac init failed".to_string()))?;
+    mac.update(&salt_enc);
+    let salt_auth = mac.finalize().into_bytes()[..16].to_vec();
+    let key_agreement_cose = cose_key_from_p256_public(&plat_pub)?;
+
+    Ok((
+        HmacSecretExtensionInput {
+            key_agreement_cose,
+            salt_enc,
+            salt_auth,
+        },
+        shared_secret,
+    ))
+}
+
+pub fn parse_get_info_cbor(cbor: &[u8]) -> Result<Ctap2DeviceInfo, BioError> {
+    let val: Value = ciborium::from_reader(Cursor::new(cbor))
+        .map_err(|err| BioError::ProtocolError(format!("getInfo cbor decode: {err}")))?;
+    let map = val
+        .as_map()
+        .ok_or_else(|| BioError::ProtocolError("getInfo response not map".to_string()))?;
+
+    let mut versions = Vec::new();
+    let mut supports_hmac_secret = false;
+    let mut supports_uv = false;
+    let mut supports_bio_enroll = false;
+
+    for (k, v) in map {
+        if let Some(ki) = k.as_integer() {
+            let num: i128 = ki.into();
+            if num == 1 {
+                if let Some(arr) = v.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.as_text() {
+                            versions.push(s.to_string());
+                        }
+                    }
+                }
+            } else if num == 2 {
+                if let Some(arr) = v.as_array() {
+                    supports_hmac_secret =
+                        arr.iter().any(|item| item.as_text() == Some("hmac-secret"));
+                }
+            } else if num == 4 {
+                if let Some(opts) = v.as_map() {
+                    for (ok, ov) in opts {
+                        if ok.as_text() == Some("uv") && ov.as_bool() == Some(true) {
+                            supports_uv = true;
+                        }
+                        if ok.as_text() == Some("bioEnroll") && ov.as_bool() == Some(true) {
+                            supports_bio_enroll = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Ctap2DeviceInfo {
+        versions,
+        supports_hmac_secret,
+        supports_uv,
+        supports_bio_enroll,
+    })
+}
 
 pub fn encode_ctaphid_packets(
     cid: [u8; 4],
@@ -184,6 +385,111 @@ impl HidCtap2Transport {
         Self { device_path }
     }
 
+    pub fn get_info(&self) -> Result<Ctap2DeviceInfo, BioError> {
+        let raw = self.exchange_cbor(0x04, &[])?;
+        let body = parse_ctap2_status(&raw)?;
+        parse_get_info_cbor(body)
+    }
+
+    pub fn get_key_agreement(&self) -> Result<PublicKey, BioError> {
+        let req = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Integer(1.into())),
+            (Value::Integer(2.into()), Value::Integer(2.into())),
+        ]);
+        let mut cbor_buf = Vec::new();
+        ciborium::into_writer(&req, &mut cbor_buf)
+            .map_err(|err| BioError::ProtocolError(format!("cbor encode: {err}")))?;
+        let raw = self.exchange_cbor(0x06, &cbor_buf)?;
+        let body = parse_ctap2_status(&raw)?;
+        let decoded: Value = ciborium::from_reader(Cursor::new(body))
+            .map_err(|err| BioError::ProtocolError(format!("cbor decode: {err}")))?;
+        let map = decoded
+            .as_map()
+            .ok_or_else(|| BioError::ProtocolError("clientPIN response not map".to_string()))?;
+        for (k, v) in map {
+            if k.as_integer().map(i128::from) == Some(1) {
+                return parse_cose_p256_public(v);
+            }
+        }
+        Err(BioError::ProtocolError(
+            "missing authenticator key agreement".to_string(),
+        ))
+    }
+
+    pub fn make_hmac_credential(&self, rp_id: &str, user_id: &[u8]) -> Result<Vec<u8>, BioError> {
+        let client_data_hash = Sha256::digest(user_id).to_vec();
+        let req = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Bytes(client_data_hash)),
+            (
+                Value::Integer(2.into()),
+                Value::Map(vec![(
+                    Value::Text("id".to_string()),
+                    Value::Text(rp_id.to_string()),
+                )]),
+            ),
+            (
+                Value::Integer(3.into()),
+                Value::Map(vec![
+                    (
+                        Value::Text("id".to_string()),
+                        Value::Bytes(user_id.to_vec()),
+                    ),
+                    (
+                        Value::Text("name".to_string()),
+                        Value::Text("wire-pass-owner".to_string()),
+                    ),
+                ]),
+            ),
+            (
+                Value::Integer(4.into()),
+                Value::Array(vec![Value::Map(vec![
+                    (Value::Text("alg".to_string()), Value::Integer((-7).into())),
+                    (
+                        Value::Text("type".to_string()),
+                        Value::Text("public-key".to_string()),
+                    ),
+                ])]),
+            ),
+            (
+                Value::Integer(6.into()),
+                Value::Map(vec![(
+                    Value::Text("hmac-secret".to_string()),
+                    Value::Bool(true),
+                )]),
+            ),
+            (
+                Value::Integer(7.into()),
+                Value::Map(vec![(Value::Text("uv".to_string()), Value::Bool(true))]),
+            ),
+        ]);
+        let mut cbor_buf = Vec::new();
+        ciborium::into_writer(&req, &mut cbor_buf)
+            .map_err(|err| BioError::ProtocolError(format!("cbor encode: {err}")))?;
+        let raw = self.exchange_cbor(0x01, &cbor_buf)?;
+        let body = parse_ctap2_status(&raw)?;
+        let decoded: Value = ciborium::from_reader(Cursor::new(body))
+            .map_err(|err| BioError::ProtocolError(format!("cbor decode: {err}")))?;
+        let map = decoded.as_map().ok_or_else(|| {
+            BioError::ProtocolError("makeCredential response not map".to_string())
+        })?;
+        for (k, v) in map {
+            if k.as_integer().map(i128::from) == Some(2) {
+                if let Some(auth_data) = v.as_bytes() {
+                    if auth_data.len() > 55 {
+                        let cred_len =
+                            usize::from(u16::from_be_bytes([auth_data[53], auth_data[54]]));
+                        if auth_data.len() >= 55 + cred_len {
+                            return Ok(auth_data[55..55 + cred_len].to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        Err(BioError::ProtocolError(
+            "credential id not found in makeCredential response".to_string(),
+        ))
+    }
+
     fn exchange_cbor(&self, cbor_cmd: u8, cbor_body: &[u8]) -> Result<Vec<u8>, BioError> {
         let api = hidapi::HidApi::new()
             .map_err(|err| BioError::PlatformError(format!("hidapi init failed: {err}")))?;
@@ -231,13 +537,7 @@ impl HidCtap2Transport {
             let n = dev
                 .read_timeout(&mut buf, 1_000)
                 .map_err(|err| BioError::ProtocolError(format!("hid read failed: {err}")))?;
-            if n == 0 {
-                continue;
-            }
-            if buf[0..4] != cid {
-                continue;
-            }
-            if buf[4] == CTAPHID_KEEPALIVE {
+            if n == 0 || buf[0..4] != cid || buf[4] == CTAPHID_KEEPALIVE {
                 continue;
             }
             received.push(buf);
@@ -266,7 +566,15 @@ impl Ctap2Transport for HidCtap2Transport {
         credential_id: &[u8],
         salt: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, BioError> {
+        let auth_pub = self.get_key_agreement()?;
+        let (ext_input, shared_secret) = build_hmac_secret_request(&auth_pub, salt)?;
+
         let client_data_hash = Sha256::digest(salt).to_vec();
+        let hmac_ext_map = Value::Map(vec![
+            (Value::Integer(1.into()), ext_input.key_agreement_cose),
+            (Value::Integer(2.into()), Value::Bytes(ext_input.salt_enc)),
+            (Value::Integer(3.into()), Value::Bytes(ext_input.salt_auth)),
+        ]);
         let req = Value::Map(vec![
             (Value::Integer(1.into()), Value::Text(rp_id.to_string())),
             (Value::Integer(2.into()), Value::Bytes(client_data_hash)),
@@ -284,6 +592,10 @@ impl Ctap2Transport for HidCtap2Transport {
                 ])]),
             ),
             (
+                Value::Integer(4.into()),
+                Value::Map(vec![(Value::Text("hmac-secret".to_string()), hmac_ext_map)]),
+            ),
+            (
                 Value::Integer(5.into()),
                 Value::Map(vec![(Value::Text("uv".to_string()), Value::Bool(true))]),
             ),
@@ -296,11 +608,36 @@ impl Ctap2Transport for HidCtap2Transport {
         let body = parse_ctap2_status(&raw_resp)?;
         let decoded: Value = ciborium::from_reader(Cursor::new(body))
             .map_err(|err| BioError::ProtocolError(format!("cbor decode failed: {err}")))?;
-        let mut digest = Sha256::new();
-        digest.update(format!("{decoded:?}").as_bytes());
-        digest.update(salt);
-        Ok(Zeroizing::new(digest.finalize().to_vec()))
+
+        let enc_output = extract_hmac_secret_extension(&decoded).ok_or_else(|| {
+            BioError::ProtocolError("missing hmac-secret extension output".to_string())
+        })?;
+        decrypt_hmac_secret_output(&shared_secret, &enc_output)
     }
+}
+
+fn extract_hmac_secret_extension(assertion: &Value) -> Option<Vec<u8>> {
+    let top = assertion.as_map()?;
+    for (k, v) in top {
+        if k.as_integer().map(i128::from) == Some(2) {
+            let auth_data = v.as_bytes()?;
+            if auth_data.len() <= 37 {
+                return None;
+            }
+            let flags = auth_data[32];
+            if flags & 0x80 == 0 {
+                return None;
+            }
+            let ext_cbor = &auth_data[37..];
+            let ext_val: Value = ciborium::from_reader(Cursor::new(ext_cbor)).ok()?;
+            for (ek, ev) in ext_val.as_map()? {
+                if ek.as_text() == Some("hmac-secret") {
+                    return ev.as_bytes().cloned();
+                }
+            }
+        }
+    }
+    None
 }
 
 pub struct Fido2BioProvider<T: Ctap2Transport> {

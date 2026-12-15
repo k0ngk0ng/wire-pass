@@ -27,6 +27,7 @@ export interface EntryPayload {
   totp_secret: string | null;
   urls: string[];
   notes: string | null;
+  ssh_private_key: string | null;
   ai_policy: {
     allow_run_inject: boolean;
     allow_proxy_inject: boolean;
@@ -48,6 +49,27 @@ export interface DetectedBiometricDevice {
   platform: string;
   supports_hmac_secret: boolean;
   supports_on_chip_enroll: boolean;
+}
+
+export interface DeviceKeySlot {
+  device_id: string;
+  label: string;
+  kind: string;
+  allowed_compartments: CompartmentId[];
+  created_at: string;
+  revoked: boolean;
+}
+
+export interface HardwareFactorSlot {
+  slot_id: string;
+  label: string;
+  provider: string;
+  created_at: string;
+}
+
+export interface RegisteredSlotsResponse {
+  device_slots: DeviceKeySlot[];
+  hardware_slots: HardwareFactorSlot[];
 }
 
 export interface AgentHandleSummary {
@@ -127,8 +149,30 @@ export class DaemonClient {
     return this.request<EntryMeta[]>(`/v1/entries/${compartment}`);
   }
 
+  listCriticalJit(masterPassword: string, secretKey: string): Promise<EntryMeta[]> {
+    return this.request<EntryMeta[]>('/v1/entries/critical/list', {
+      method: 'POST',
+      body: JSON.stringify({ master_password: masterPassword, secret_key: secretKey })
+    });
+  }
+
   getEntry(compartment: CompartmentId, id: string): Promise<[EntryMeta, EntryPayload]> {
     return this.request<[EntryMeta, EntryPayload]>(`/v1/entries/${compartment}/${id}`);
+  }
+
+  getCriticalJit(
+    id: string,
+    masterPassword: string,
+    secretKey: string
+  ): Promise<[EntryMeta, EntryPayload]> {
+    return this.request<[EntryMeta, EntryPayload]>(`/v1/entries/critical/${id}/jit`, {
+      method: 'POST',
+      body: JSON.stringify({ master_password: masterPassword, secret_key: secretKey })
+    });
+  }
+
+  deleteEntry(compartment: CompartmentId, id: string): Promise<void> {
+    return this.request<void>(`/v1/entries/${compartment}/${id}`, { method: 'DELETE' });
   }
 
   createEntry(payload: Record<string, unknown>): Promise<EntryMeta> {
@@ -136,6 +180,41 @@ export class DaemonClient {
       method: 'POST',
       body: JSON.stringify(payload)
     });
+  }
+
+  generatePassword(mode: 'password' | 'passphrase'): Promise<{ value: string }> {
+    return this.request<{ value: string }>('/v1/tools/genpass', {
+      method: 'POST',
+      body: JSON.stringify(mode === 'passphrase' ? { mode, words: 6, separator: '-' } : { mode, length: 24 })
+    });
+  }
+
+  copyConcealed(text: string, clearAfterSecs = 20): Promise<void> {
+    return this.request<void>('/v1/tools/clipboard', {
+      method: 'POST',
+      body: JSON.stringify({ text, clear_after_secs: clearAfterSecs })
+    });
+  }
+
+  importKdbx(
+    kdbxB64: string,
+    kdbxPassword: string,
+    compartment: CompartmentId,
+    keyfileB64?: string
+  ): Promise<{ imported: number }> {
+    return this.request<{ imported: number }>('/v1/import/kdbx', {
+      method: 'POST',
+      body: JSON.stringify({
+        kdbx_b64: kdbxB64,
+        kdbx_password: kdbxPassword,
+        keyfile_b64: keyfileB64 ?? null,
+        compartment
+      })
+    });
+  }
+
+  registeredSlots(): Promise<RegisteredSlotsResponse> {
+    return this.request<RegisteredSlotsResponse>('/v1/devices');
   }
 
   biometricDevices(): Promise<DetectedBiometricDevice[]> {
@@ -160,14 +239,21 @@ export class DaemonClient {
     masterPassword: string,
     secretKey: string,
     enrollment: Record<string, unknown>
-  ): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>('/v1/devices/enroll', {
+  ): Promise<DeviceKeySlot> {
+    return this.request<DeviceKeySlot>('/v1/devices/enroll', {
       method: 'POST',
       body: JSON.stringify({
         master_password: masterPassword,
         secret_key: secretKey,
         enrollment
       })
+    });
+  }
+
+  revokeMobile(deviceId: string, masterPassword: string, secretKey: string): Promise<void> {
+    return this.request<void>(`/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ master_password: masterPassword, secret_key: secretKey })
     });
   }
 

@@ -12,8 +12,9 @@ interface BgResponse {
   origin?: string;
   candidates?: OriginCandidate[];
   sas_code?: string;
-  message?: string;
   code?: string;
+  remaining_secs?: number;
+  message?: string;
 }
 
 function sendBg(payload: Record<string, unknown>): Promise<BgResponse> {
@@ -60,6 +61,9 @@ async function refreshPopup(): Promise<void> {
       return;
     }
     for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'candidate-row';
+
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'candidate-btn';
@@ -83,7 +87,23 @@ async function refreshPopup(): Promise<void> {
           }
         });
       });
-      listEl.appendChild(btn);
+
+      const totpBtn = document.createElement('button');
+      totpBtn.type = 'button';
+      totpBtn.className = 'icon-btn';
+      totpBtn.textContent = 'OTP';
+      totpBtn.setAttribute('aria-label', `Copy TOTP for ${item.title}`);
+      totpBtn.addEventListener('click', () => {
+        void sendBg({ type: 'totp_active', entryId: item.entry_id }).then((res) => {
+          if (res.status === 'totp_code' && res.code) {
+            void navigator.clipboard.writeText(res.code);
+            totpBtn.textContent = `${res.code}`;
+          }
+        });
+      });
+
+      row.append(btn, totpBtn);
+      listEl.appendChild(row);
     }
   } else {
     originEl.textContent = query.message ?? query.code ?? 'Locked';

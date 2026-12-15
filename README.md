@@ -23,7 +23,8 @@ Zero-trust, cross-platform password manager for **Windows, macOS, Linux**, major
 - **Zero-MasterPass, Zero-Network Mobile Clients**:
   - Phone generates an X25519 keypair inside iOS Secure Enclave / Android StrongBox; desktop authorizes ONLY `daily` compartment via QR code. Master Password is never typed on the phone.
   - Android client declares **no `INTERNET` permission** and reads OneDrive via SAF `DocumentsProvider`.
-- **KeePassXC Migration**: Direct `.kdbx` importer (`wire-pass import-kdbx`).
+- **KeePassXC Migration**: Native KDBX 3.1 & **KDBX 4.0** (Argon2d/Argon2id + AES-256-CBC/ChaCha20 + HMAC-SHA256 blocks + Keyfile) importer (`wire-pass import-kdbx` & Desktop Import tab).
+- **OpenSSH Agent & Concealed Clipboard**: Native `SSH_AUTH_SOCK` Ed25519 agent (`wire-passd --ssh-agent-socket ...`) with HITL signing confirmation and audit trail; concealed clipboard copy with automatic 20-second clear.
 
 ## Quick Start
 
@@ -48,13 +49,19 @@ cargo run -p wire-pass-cli -- init \
   --emergency-kit-out "$HOME/.config/wire-pass/emergency-kit.json"
 ```
 
-### Run the Security Daemon & AI Secret Broker
+### Run the Security Daemon, External Fingerprint Unlock & AI Secret Broker
 
 ```bash
-cargo run -p wire-pass-daemon -- --vault "$HOME/OneDrive/wire-pass-vault"
+cargo run -p wire-pass-daemon -- \
+  --vault "$HOME/OneDrive/wire-pass-vault" \
+  --ssh-agent-socket "$HOME/.local/share/wire-pass/ssh-agent.sock"
 
-wire-pass unlock --secret-key-file "$HOME/.config/wire-pass/local-secret.key" --master-password-env WP_MASTER
 wire-pass bio list
+wire-pass bio enroll --vault "$HOME/OneDrive/wire-pass-vault" --slot-id ext-bio --label "External Fingerprint" --provider fido2-hid --device-path "<hid-path>" --device-secret-file "$HOME/.config/wire-pass/bio.key" --secret-key-file "$HOME/.config/wire-pass/local-secret.key" --master-password-env WP_MASTER
+wire-pass bio unlock --vault "$HOME/OneDrive/wire-pass-vault" --slot-id ext-bio --provider fido2-hid --device-path "<hid-path>" --device-secret-file "$HOME/.config/wire-pass/bio.key"
+wire-pass import-kdbx --vault "$HOME/OneDrive/wire-pass-vault" --kdbx "$HOME/OneDrive/passwords.kdbx" --secret-key-file "$HOME/.config/wire-pass/local-secret.key" --vault-password-env WP_MASTER --kdbx-password-env KDBX_PASS
+wire-pass install-nmh --browser chrome --extension-id "<extension-id>" --auto
+wire-pass genpass --passphrase --words 6
 wire-pass run --env DB_PASS=vault://agent/staging-db -- psql "postgres://app:$DB_PASS@staging/db"
 wire-pass proxy --handle vault://agent/github-api --method GET --url https://api.github.com/user
 wire-pass mcp
