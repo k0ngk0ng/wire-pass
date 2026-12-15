@@ -23,7 +23,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "wire-pass"
+            text = "WirePass"
             textSize = 24f
         }
         statusView = TextView(this).apply {

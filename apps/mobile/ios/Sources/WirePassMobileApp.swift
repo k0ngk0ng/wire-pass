@@ -61,7 +61,7 @@ struct WirePassMobileApp: App {
                         }
                     }
                 }
-                .navigationTitle("wire-pass")
+                .navigationTitle("WirePass")
                 .fileImporter(
                     isPresented: $pickingFolder,
                     allowedContentTypes: [.folder],

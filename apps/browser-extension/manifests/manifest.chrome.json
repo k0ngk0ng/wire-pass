@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "wire-pass",
-  "version": "0.1.0",
-  "description": "Zero-trust origin-scoped autofill extension for wire-pass",
+  "name": "WirePass",
+  "version": "0.1.1",
+  "description": "Zero-trust origin-scoped autofill extension for WirePass",
   "permissions": ["activeTab", "nativeMessaging", "storage"],
   "background": {
     "service_worker": "background.js",
@@ -10,7 +10,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "wire-pass"
+    "default_title": "WirePass"
   },
   "commands": {
     "_execute_action": {
@@ -18,7 +18,7 @@
         "default": "Alt+Shift+L",
         "mac": "Command+Shift+L"
       },
-      "description": "Open wire-pass quick autofill"
+      "description": "Open WirePass quick autofill"
     }
   },
   "content_scripts": [

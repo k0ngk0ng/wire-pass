@@ -50,7 +50,7 @@ pub struct NativeOsHitlApprover;
 impl HitlApprover for NativeOsHitlApprover {
     fn request_approval(&self, req: &ApprovalRequest) -> ApprovalDecision {
         let prompt = format!(
-            "wire-pass approval: {} wants {} on {} ({})",
+            "WirePass approval: {} wants {} on {} ({})",
             req.caller, req.action, req.target, req.detail
         );
         #[cfg(target_os = "macos")]
@@ -69,7 +69,7 @@ impl HitlApprover for NativeOsHitlApprover {
             }
             let escaped = prompt.replace('"', "\\\"");
             let osa = format!(
-                "display dialog \"{escaped}\" buttons {{\"Deny\", \"Approve Once\"}} default button \"Approve Once\" with title \"wire-pass\""
+                "display dialog \"{escaped}\" buttons {{\"Deny\", \"Approve Once\"}} default button \"Approve Once\" with title \"WirePass\""
             );
             let ok = Command::new("osascript")
                 .args(["-e", &osa])
@@ -90,7 +90,7 @@ impl HitlApprover for NativeOsHitlApprover {
             let ok = Command::new("zenity")
                 .args([
                     "--question",
-                    "--title=wire-pass",
+                    "--title=WirePass",
                     &format!("--text={prompt}"),
                 ])
                 .status()
@@ -105,7 +105,7 @@ impl HitlApprover for NativeOsHitlApprover {
         #[cfg(target_os = "windows")]
         {
             let ps = format!(
-                "Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show('{}', 'wire-pass', 'YesNo', 'Question'); if ($r -eq 'Yes') {{ exit 0 }} else {{ exit 1 }}",
+                "Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show('{}', 'WirePass', 'YesNo', 'Question'); if ($r -eq 'Yes') {{ exit 0 }} else {{ exit 1 }}",
                 prompt.replace('\'', "''")
             );
             let ok = Command::new("powershell")

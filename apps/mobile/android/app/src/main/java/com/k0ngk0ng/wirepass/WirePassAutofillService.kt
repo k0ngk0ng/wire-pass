@@ -54,7 +54,7 @@ class WirePassAutofillService : AutofillService() {
         }
 
         val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-            setTextViewText(android.R.id.text1, "wire-pass · $targetDomain")
+            setTextViewText(android.R.id.text1, "WirePass · $targetDomain")
         }
         val datasetBuilder = Dataset.Builder(presentation)
         usernameId?.let { datasetBuilder.setValue(it, AutofillValue.forText("")) }
