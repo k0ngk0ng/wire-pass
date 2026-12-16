@@ -579,10 +579,19 @@ try {
           ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', uiUrl],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(dom.includes('BIOMETRICS'), 'Desktop navigation rail rendered');
-        assert.ok(dom.includes('WARM'), 'Desktop UI received live WARM state from wire-passd');
+        assert.ok(dom.includes('指纹设备'), 'Desktop Chinese navigation rendered');
+        assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state from wire-passd');
         assert.ok(dom.includes('GitHub Web'), 'Desktop UI rendered decrypted Daily index entry');
-        return { corsVerified: true, headlessChromeDomVerified: true };
+
+        const wizardUrl = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&wizard=1`;
+        const { stdout: wizardDom } = await execFileAsync(
+          chromePath,
+          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', wizardUrl],
+          { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
+        );
+        assert.ok(wizardDom.includes('同步目录'), 'First-run setup wizard step 1 rendered');
+        assert.ok(wizardDom.includes('主密码与急救卡'), 'First-run setup wizard step 2 rendered');
+        return { corsVerified: true, headlessChromeDomVerified: true, setupWizardVerified: true };
       }
       return { corsVerified: true, headlessChromeDomVerified: false };
     } finally {

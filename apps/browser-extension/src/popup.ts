@@ -20,7 +20,7 @@ interface BgResponse {
 function sendBg(payload: Record<string, unknown>): Promise<BgResponse> {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage(payload, (resp: BgResponse) => {
-      resolve(resp ?? { status: 'error', message: 'No response' });
+      resolve(resp ?? { status: 'error', message: '未连接到 WirePass 桌面端' });
     });
   });
 }
@@ -40,11 +40,11 @@ async function refreshPopup(): Promise<void> {
 
   const pair = await sendBg({ type: 'pair' });
   if (pair.sas_code) {
-    sasEl.textContent = `SAS ${pair.sas_code}`;
+    sasEl.textContent = `核验 ${pair.sas_code}`;
   }
 
   const st = await sendBg({ type: 'status' });
-  statusEl.textContent = st.state === 'warm' ? 'WARM' : 'LOCKED';
+  statusEl.textContent = st.state === 'warm' ? '已解锁' : '已锁定';
   statusEl.dataset['state'] = st.state === 'warm' ? 'warm' : 'locked';
 
   const query = await sendBg({ type: 'query_active' });
@@ -56,7 +56,7 @@ async function refreshPopup(): Promise<void> {
     if (items.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-row';
-      empty.textContent = 'No credentials';
+      empty.textContent = '当前网站暂无保存密码';
       listEl.appendChild(empty);
       return;
     }
@@ -67,7 +67,7 @@ async function refreshPopup(): Promise<void> {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'candidate-btn';
-      btn.setAttribute('aria-label', `Fill ${item.title}`);
+      btn.setAttribute('aria-label', `填充 ${item.title}`);
 
       const title = document.createElement('span');
       title.className = 'candidate-title';
@@ -75,7 +75,7 @@ async function refreshPopup(): Promise<void> {
 
       const badge = document.createElement('span');
       badge.className = 'candidate-tier';
-      badge.textContent = item.requires_biometric ? 'BIO' : 'FILL';
+      badge.textContent = item.requires_biometric ? '需指纹' : '填充';
 
       btn.append(title, badge);
       btn.addEventListener('click', () => {
@@ -83,7 +83,7 @@ async function refreshPopup(): Promise<void> {
           if (res.status === 'fill_credential') {
             window.close();
           } else {
-            originEl.textContent = res.message ?? 'Blocked';
+            originEl.textContent = res.message ?? '已拦截';
           }
         });
       });
@@ -91,8 +91,8 @@ async function refreshPopup(): Promise<void> {
       const totpBtn = document.createElement('button');
       totpBtn.type = 'button';
       totpBtn.className = 'icon-btn';
-      totpBtn.textContent = 'OTP';
-      totpBtn.setAttribute('aria-label', `Copy TOTP for ${item.title}`);
+      totpBtn.textContent = '验证码';
+      totpBtn.setAttribute('aria-label', `复制 ${item.title} 的动态验证码`);
       totpBtn.addEventListener('click', () => {
         void sendBg({ type: 'totp_active', entryId: item.entry_id }).then((res) => {
           if (res.status === 'totp_code' && res.code) {
@@ -106,7 +106,7 @@ async function refreshPopup(): Promise<void> {
       listEl.appendChild(row);
     }
   } else {
-    originEl.textContent = query.message ?? query.code ?? 'Locked';
+    originEl.textContent = query.message ?? query.code ?? '保险库已锁定，请先在桌面端解锁';
   }
 }
 

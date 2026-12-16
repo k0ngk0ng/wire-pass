@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WirePass",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-trust origin-scoped autofill extension for WirePass",
   "permissions": ["activeTab", "nativeMessaging", "storage"],
   "browser_specific_settings": {

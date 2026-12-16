@@ -12,8 +12,30 @@ import {
   EntryPayload,
   HardwareFactorSlot
 } from './api';
+import {
+  BotIcon,
+  CompassIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FingerprintIcon,
+  GlobeIcon,
+  KeyIcon,
+  LayersIcon,
+  ListIcon,
+  LockIcon,
+  PhoneIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  SettingsIcon,
+  ShieldIcon,
+  TrashIcon,
+  UploadIcon
+} from './icons';
+import { EmergencyKitDto, SetupWizard } from './wizard';
 
-type NavTab = 'vault' | 'biometrics' | 'ai' | 'mobile' | 'import' | 'audit';
+type NavView = 'all' | 'daily' | 'agent' | 'critical' | 'biometrics' | 'mobile' | 'import' | 'audit';
 
 interface TauriInvokeWindow {
   __TAURI_INTERNALS__?: {
@@ -27,14 +49,10 @@ interface BootstrapResponse {
   token: string;
   vault_dir: string;
   default_vault_dir: string;
+  suggested_dirs: string[];
   secret_key_path: string;
   has_local_secret_key: boolean;
-}
-
-interface EmergencyKitDto {
-  vault_id: string;
-  secret_key_formatted: string;
-  qr_svg: string;
+  hostname: string;
 }
 
 interface InitVaultResponse {
@@ -45,11 +63,51 @@ interface InitVaultResponse {
   emergency_kit: EmergencyKitDto;
 }
 
-function readInitialConnection(): { url: string; token: string } {
+const COMPARTMENT_LABELS: Record<CompartmentId, string> = {
+  daily: '日常网站',
+  agent: 'AI 凭证',
+  critical: '核心保密'
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  unlock: '解锁保险库',
+  unlock_hardware: '指纹解锁',
+  lock: '锁定保险库',
+  entry_create: '新建条目',
+  entry_read: '查看条目',
+  entry_delete: '删除条目',
+  critical_jit: '核心保密临时读取',
+  browser_fill: '浏览器填充',
+  browser_totp: '浏览器验证码',
+  agent_run: 'AI 命令注入',
+  agent_proxy: 'AI 代理请求',
+  lease_grant: '签发 AI 租约',
+  lease_revoke: '吊销 AI 租约',
+  mobile_enroll: '授权手机设备',
+  mobile_revoke: '吊销手机设备',
+  bio_enroll: '绑定指纹设备',
+  kdbx_import: '导入 KeePassXC'
+};
+
+const MCP_SNIPPET = JSON.stringify(
+  {
+    mcpServers: {
+      wirepass: {
+        command: 'wire-pass',
+        args: ['mcp']
+      }
+    }
+  },
+  null,
+  2
+);
+
+function readInitialParams(): { url: string; token: string; forceWizard: boolean } {
   const params = new URLSearchParams(window.location.search);
   return {
     url: params.get('daemon') ?? 'http://127.0.0.1:47891',
-    token: params.get('token') ?? ''
+    token: params.get('token') ?? '',
+    forceWizard: params.get('wizard') === '1'
   };
 }
 
@@ -62,60 +120,127 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+function slugifyHandle(title: string): string {
+  const ascii = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return ascii || 'item';
+}
+
+function basenameOf(dir: string): string {
+  const parts = dir.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] ?? dir;
+}
+
+function formatDriverLabel(driver: string): string {
+  switch (driver) {
+    case 'macos_touch_id':
+      return 'Touch ID';
+    case 'fido2_ctap_bio':
+      return 'USB FIDO2 指纹';
+    case 'usb_serial_moc':
+      return 'USB 串口指纹';
+    case 'windows_hello':
+      return 'Windows Hello';
+    case 'linux_fprintd':
+      return 'Linux 指纹';
+    default:
+      return driver;
+  }
+}
+
+function isVaultView(view: NavView): boolean {
+  return view === 'all' || view === 'daily' || view === 'agent' || view === 'critical';
+}
+
 export function App() {
-  const initial = useMemo(() => readInitialConnection(), []);
+  const initial = useMemo(() => readInitialParams(), []);
+  const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
+
   const [daemonUrl, setDaemonUrl] = useState(initial.url);
   const [token, setToken] = useState(initial.token);
-  const [tab, setTab] = useState<NavTab>('vault');
-  const [compartment, setCompartment] = useState<CompartmentId>('daily');
+  const [nav, setNav] = useState<NavView>('all');
+  const [agentSubView, setAgentSubView] = useState<'entries' | 'broker'>('entries');
+
   const [status, setStatus] = useState<DaemonStatus | null>(null);
-  const [entries, setEntries] = useState<EntryMeta[]>([]);
-  const [quickPickEntries, setQuickPickEntries] = useState<EntryMeta[]>([]);
-  const [quickPickOpen, setQuickPickOpen] = useState(false);
-  const [quickPickQuery, setQuickPickQuery] = useState('');
+  const [dailyEntries, setDailyEntries] = useState<EntryMeta[]>([]);
+  const [agentEntries, setAgentEntries] = useState<EntryMeta[]>([]);
+  const [criticalEntries, setCriticalEntries] = useState<EntryMeta[]>([]);
+  const [criticalLoaded, setCriticalLoaded] = useState(false);
+
   const [selected, setSelected] = useState<[EntryMeta, EntryPayload] | null>(null);
+  const [revealSecret, setRevealSecret] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [creating, setCreating] = useState(false);
+
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
   const [deviceSlots, setDeviceSlots] = useState<DeviceKeySlot[]>([]);
   const [hardwareSlots, setHardwareSlots] = useState<HardwareFactorSlot[]>([]);
   const [handles, setHandles] = useState<AgentHandleSummary[]>([]);
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
+
   const [search, setSearch] = useState('');
+  const [quickPickOpen, setQuickPickOpen] = useState(false);
+  const [quickPickQuery, setQuickPickQuery] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [draftUrl, setDraftUrl] = useState(initial.url);
+  const [draftToken, setDraftToken] = useState(initial.token);
+
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [masterPass, setMasterPass] = useState('');
   const [secretKey, setSecretKey] = useState('');
+  const [hasLocalSecretKey, setHasLocalSecretKey] = useState(false);
+  const [showSecretKeyInput, setShowSecretKeyInput] = useState(false);
 
+  const [newComp, setNewComp] = useState<CompartmentId>('daily');
   const [newTitle, setNewTitle] = useState('');
   const [newHandle, setNewHandle] = useState('');
+  const [handleTouched, setHandleTouched] = useState(false);
   const [newUser, setNewUser] = useState('');
   const [newPass, setNewPass] = useState('');
+  const [showNewPass, setShowNewPass] = useState(false);
   const [newUrl, setNewUrl] = useState('');
   const [newAllowedHost, setNewAllowedHost] = useState('');
 
   const [mobileJson, setMobileJson] = useState('');
   const [kdbxPass, setKdbxPass] = useState('');
   const [kdbxB64, setKdbxB64] = useState('');
+  const [kdbxFileName, setKdbxFileName] = useState('');
+  const [keyfileB64, setKeyfileB64] = useState('');
+  const [keyfileName, setKeyfileName] = useState('');
   const [kdbxTarget, setKdbxTarget] = useState<CompartmentId>('daily');
 
-  const [needsSetup, setNeedsSetup] = useState(false);
-  const [setupVaultDir, setSetupVaultDir] = useState('');
-  const [setupDeviceLabel, setSetupDeviceLabel] = useState('my-mac');
-  const [setupMasterPass, setSetupMasterPass] = useState('');
-  const [createdKit, setCreatedKit] = useState<EmergencyKitDto | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(initial.forceWizard);
+  const [bootVaultDir, setBootVaultDir] = useState('');
+  const [suggestedDirs, setSuggestedDirs] = useState<string[]>([]);
+  const [defaultHostname, setDefaultHostname] = useState('my-mac');
+
+  const showToast = useCallback((msg: string) => {
+    setNotice(msg);
+    setTimeout(() => {
+      setNotice((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  }, []);
 
   useEffect(() => {
-    const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
     if (!token && tauri) {
       void tauri
         .invoke<BootstrapResponse>('bootstrap_desktop')
         .then((boot) => {
-          setSetupVaultDir(boot.default_vault_dir);
+          setBootVaultDir(boot.vault_dir || boot.default_vault_dir);
+          setSuggestedDirs(boot.suggested_dirs ?? []);
+          setHasLocalSecretKey(boot.has_local_secret_key);
+          setDefaultHostname(boot.hostname || 'my-mac');
           if (boot.mode === 'ready' && boot.token) {
             setDaemonUrl(boot.daemon_url);
             setToken(boot.token);
-            setNeedsSetup(false);
+            setDraftUrl(boot.daemon_url);
+            setDraftToken(boot.token);
+            setWizardOpen(false);
             if (boot.has_local_secret_key) {
               void tauri
                 .invoke<string>('read_local_secret_key')
@@ -123,12 +248,12 @@ export function App() {
                 .catch(() => {});
             }
           } else {
-            setNeedsSetup(true);
+            setWizardOpen(true);
           }
         })
         .catch(() => {});
     }
-  }, [token]);
+  }, [tauri, token]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -137,6 +262,7 @@ export function App() {
         setQuickPickOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
         setQuickPickOpen(false);
+        setSettingsOpen(false);
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -163,97 +289,83 @@ export function App() {
       setHardwareSlots(slots.hardware_slots);
       setAudit(events);
       if (!st.locked) {
-        const [dailyItems, agentItems, agentList, leaseList] = await Promise.all([
+        const [dailyList, agentList, handleList, leaseList] = await Promise.all([
           client.listEntries('daily'),
           client.listEntries('agent'),
           client.agentHandles(),
           client.agentLeases()
         ]);
-        setQuickPickEntries([...dailyItems, ...agentItems]);
-        if (compartment === 'daily') {
-          setEntries(dailyItems);
-        } else if (compartment === 'agent') {
-          setEntries(agentItems);
-        }
-        setHandles(agentList);
+        setDailyEntries(dailyList);
+        setAgentEntries(agentList);
+        setHandles(handleList);
         setLeases(leaseList);
       } else {
-        setEntries([]);
-        setQuickPickEntries([]);
+        setDailyEntries([]);
+        setAgentEntries([]);
+        setCriticalEntries([]);
+        setCriticalLoaded(false);
         setSelected(null);
         setHandles([]);
         setLeases([]);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Connection error');
+      setErrorMsg(err instanceof Error ? err.message : '无法连接本地安全服务');
     }
-  }, [client, compartment, token]);
+  }, [client, token]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
-  const filteredEntries = useMemo(() => {
+  const allQuickEntries = useMemo(
+    () => [...dailyEntries, ...agentEntries],
+    [dailyEntries, agentEntries]
+  );
+
+  const visibleEntries = useMemo(() => {
+    let base: EntryMeta[] = [];
+    if (nav === 'all') {
+      base = allQuickEntries;
+    } else if (nav === 'daily') {
+      base = dailyEntries;
+    } else if (nav === 'agent') {
+      base = agentEntries;
+    } else if (nav === 'critical') {
+      base = criticalEntries;
+    }
     const q = search.trim().toLowerCase();
     if (!q) {
-      return entries;
+      return base;
     }
-    return entries.filter(
+    return base.filter(
       (e) => e.title.toLowerCase().includes(q) || e.handle.toLowerCase().includes(q)
     );
-  }, [entries, search]);
+  }, [agentEntries, allQuickEntries, criticalEntries, dailyEntries, nav, search]);
 
   const quickPickMatches = useMemo(() => {
     const q = quickPickQuery.trim().toLowerCase();
     if (!q) {
-      return quickPickEntries.slice(0, 8);
+      return allQuickEntries.slice(0, 8);
     }
-    return quickPickEntries
+    return allQuickEntries
       .filter((e) => e.title.toLowerCase().includes(q) || e.handle.toLowerCase().includes(q))
       .slice(0, 8);
-  }, [quickPickEntries, quickPickQuery]);
+  }, [allQuickEntries, quickPickQuery]);
 
-  async function handleUnlock() {
-    try {
-      setErrorMsg(null);
-      await client.unlock(masterPass, secretKey);
-      await refreshAll();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unlock failed');
+  const activeMobileCount = useMemo(
+    () => deviceSlots.filter((d) => !d.revoked).length,
+    [deviceSlots]
+  );
+
+  async function handleCopyPlain(text: string | null, label = '已复制') {
+    if (!text) {
+      return;
     }
-  }
-
-  async function handleLock() {
     try {
-      await client.lock();
-      setSelected(null);
-      setMasterPass('');
-      await refreshAll();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lock failed');
-    }
-  }
-
-  async function handleLoadCriticalIndex() {
-    try {
-      setErrorMsg(null);
-      const list = await client.listCriticalJit(masterPass, secretKey);
-      setEntries(list);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Critical auth failed');
-    }
-  }
-
-  async function handleSelectEntry(meta: EntryMeta) {
-    try {
-      setErrorMsg(null);
-      const detail =
-        meta.compartment === 'critical'
-          ? await client.getCriticalJit(meta.id, masterPass, secretKey)
-          : await client.getEntry(meta.compartment, meta.id);
-      setSelected(detail);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Decrypt failed');
+      await navigator.clipboard.writeText(text);
+      showToast(label);
+    } catch {
+      setErrorMsg('复制失败');
     }
   }
 
@@ -263,67 +375,149 @@ export function App() {
     }
     try {
       await client.copyConcealed(secret, 20);
-      setNotice('Copied · auto-clears in 20s');
-      setTimeout(() => setNotice(null), 3000);
+      showToast('已复制密码 · 20 秒后自动清除');
     } catch {
       await navigator.clipboard.writeText(secret);
-      setNotice('Copied');
-      setTimeout(() => setNotice(null), 2000);
+      showToast('已复制密码');
     }
   }
 
-  async function handleQuickPickCopy(meta: EntryMeta) {
-    const [, payload] = await client.getEntry(meta.compartment, meta.id);
-    await handleCopySecret(payload.password);
-    setQuickPickOpen(false);
-    setQuickPickQuery('');
+  async function handleUnlock() {
+    if (!masterPass) {
+      setErrorMsg('请输入主密码');
+      return;
+    }
+    if (!secretKey.trim()) {
+      setShowSecretKeyInput(true);
+      setErrorMsg('请输入离线安全密钥 (WP-...)');
+      return;
+    }
+    try {
+      setErrorMsg(null);
+      await client.unlock(masterPass, secretKey.trim());
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '解锁失败，请检查主密码或离线密钥');
+    }
+  }
+
+  async function handleLock() {
+    try {
+      await client.lock();
+      setSelected(null);
+      setCreating(false);
+      setRevealSecret(false);
+      setConfirmDelete(false);
+      setMasterPass('');
+      setCriticalEntries([]);
+      setCriticalLoaded(false);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '锁定失败');
+    }
+  }
+
+  async function handleLoadCriticalIndex() {
+    if (!masterPass) {
+      setErrorMsg('请输入主密码以验证核心保密区');
+      return;
+    }
+    try {
+      setErrorMsg(null);
+      const list = await client.listCriticalJit(masterPass, secretKey.trim());
+      setCriticalEntries(list);
+      setCriticalLoaded(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '核心保密区验证失败');
+    }
+  }
+
+  async function handleSelectEntry(meta: EntryMeta) {
+    try {
+      setErrorMsg(null);
+      setCreating(false);
+      setRevealSecret(false);
+      setConfirmDelete(false);
+      const detail =
+        meta.compartment === 'critical'
+          ? await client.getCriticalJit(meta.id, masterPass, secretKey.trim())
+          : await client.getEntry(meta.compartment, meta.id);
+      setSelected(detail);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '读取条目失败');
+    }
+  }
+
+  function startCreateEntry(preferred?: CompartmentId) {
+    const target: CompartmentId =
+      preferred ?? (nav === 'agent' ? 'agent' : nav === 'critical' ? 'critical' : 'daily');
+    setNewComp(target);
+    setNewTitle('');
+    setNewHandle('');
+    setHandleTouched(false);
+    setNewUser('');
+    setNewPass('');
+    setShowNewPass(false);
+    setNewUrl('');
+    setNewAllowedHost('');
+    setSelected(null);
+    setConfirmDelete(false);
+    setCreating(true);
+    if (!isVaultView(nav)) {
+      setNav(target);
+    } else if (nav === 'agent') {
+      setAgentSubView('entries');
+    }
   }
 
   async function handleGenPass(mode: 'password' | 'passphrase') {
     try {
       const res = await client.generatePassword(mode);
       setNewPass(res.value);
+      setShowNewPass(true);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Generator failed');
+      setErrorMsg(err instanceof Error ? err.message : '密码生成失败');
     }
   }
 
   async function handleAddEntry() {
-    if (!newTitle.trim() || !newHandle.trim()) {
+    if (!newTitle.trim()) {
+      setErrorMsg('请填写条目标题');
       return;
     }
+    const finalHandle =
+      newHandle.trim() || `vault://${newComp}/${slugifyHandle(newTitle.trim())}`;
     try {
       setErrorMsg(null);
-      await client.createEntry({
-        compartment,
-        kind: compartment === 'agent' ? 'api_token' : 'login',
+      const created = await client.createEntry({
+        compartment: newComp,
+        kind: newComp === 'agent' ? 'api_token' : 'login',
         title: newTitle.trim(),
-        handle: newHandle.trim(),
+        handle: finalHandle,
         tags: [],
-        tier: compartment === 'critical' ? 'hardware_only' : 'standard',
+        tier: newComp === 'critical' ? 'hardware_only' : 'standard',
         username: newUser.trim() || null,
         password: newPass || null,
         totp_secret: null,
         urls: newUrl.trim() ? [newUrl.trim()] : [],
         notes: null,
         ai_policy: {
-          allow_run_inject: compartment === 'agent',
-          allow_proxy_inject: compartment === 'agent' && newAllowedHost.trim().length > 0,
+          allow_run_inject: newComp === 'agent',
+          allow_proxy_inject: newComp === 'agent' && newAllowedHost.trim().length > 0,
           allow_plaintext_read: false,
           allowed_hosts: newAllowedHost.trim() ? [newAllowedHost.trim()] : [],
           inject_header: newAllowedHost.trim() ? 'Authorization: Bearer {{secret}}' : null,
           allowed_commands: []
         }
       });
-      setNewTitle('');
-      setNewHandle('');
-      setNewUser('');
-      setNewPass('');
-      setNewUrl('');
-      setNewAllowedHost('');
+      setCreating(false);
+      showToast(`已保存「${created.title}」`);
       await refreshAll();
+      if (newComp !== 'critical') {
+        await handleSelectEntry(created);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Create failed');
+      setErrorMsg(err instanceof Error ? err.message : '保存失败');
     }
   }
 
@@ -332,239 +526,1290 @@ export function App() {
       return;
     }
     try {
+      const title = selected[0].title;
       await client.deleteEntry(selected[0].compartment, selected[0].id);
       setSelected(null);
+      setConfirmDelete(false);
+      showToast(`已删除「${title}」`);
       await refreshAll();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Delete failed');
+      setErrorMsg(err instanceof Error ? err.message : '删除失败');
+    }
+  }
+
+  async function handleQuickPickCopy(meta: EntryMeta) {
+    try {
+      const [, payload] = await client.getEntry(meta.compartment, meta.id);
+      await handleCopySecret(payload.password);
+      setQuickPickOpen(false);
+      setQuickPickQuery('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '复制失败');
     }
   }
 
   async function handleEnrollMobile() {
+    if (!mobileJson.trim()) {
+      setErrorMsg('请粘贴手机配对二维码 JSON');
+      return;
+    }
     try {
       setErrorMsg(null);
       const parsed = JSON.parse(mobileJson) as Record<string, unknown>;
-      await client.enrollMobile(masterPass, secretKey, parsed);
+      await client.enrollMobile(masterPass, secretKey.trim(), parsed);
       setMobileJson('');
-      setNotice('Mobile device enrolled (Daily only)');
+      showToast('已授权手机设备（仅日常网站区）');
       await refreshAll();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Enrollment failed');
+      setErrorMsg(err instanceof Error ? err.message : '手机授权失败');
     }
   }
 
   async function handleRevokeMobile(deviceId: string) {
     try {
       setErrorMsg(null);
-      await client.revokeMobile(deviceId, masterPass, secretKey);
-      setNotice('Device revoked · Daily keys rotated');
+      await client.revokeMobile(deviceId, masterPass, secretKey.trim());
+      showToast('已吊销设备并轮换日常区密钥');
       await refreshAll();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Revoke failed');
+      setErrorMsg(err instanceof Error ? err.message : '吊销失败');
     }
   }
 
   async function handleImportKdbx() {
     if (!kdbxB64 || !kdbxPass) {
+      setErrorMsg('请选择 .kdbx 文件并输入密码');
       return;
     }
     try {
       setErrorMsg(null);
-      const res = await client.importKdbx(kdbxB64, kdbxPass, kdbxTarget);
-      setNotice(`Imported ${res.imported} entries into ${kdbxTarget}`);
+      const res = await client.importKdbx(
+        kdbxB64,
+        kdbxPass,
+        kdbxTarget,
+        keyfileB64 || undefined
+      );
+      showToast(`已导入 ${res.imported} 条密码至${COMPARTMENT_LABELS[kdbxTarget]}`);
       setKdbxPass('');
       setKdbxB64('');
+      setKdbxFileName('');
+      setKeyfileB64('');
+      setKeyfileName('');
       await refreshAll();
+      setNav(kdbxTarget);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'KDBX import failed');
+      setErrorMsg(err instanceof Error ? err.message : 'KeePassXC 导入失败');
     }
   }
 
-  async function handleCreateDesktopVault() {
-    const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
+  async function handlePickDirectory(): Promise<string | null> {
     if (!tauri) {
-      return;
+      return null;
     }
     try {
-      setErrorMsg(null);
-      const res = await tauri.invoke<InitVaultResponse>('init_and_start_vault', {
-        vaultDir: setupVaultDir,
-        masterPassword: setupMasterPass,
-        deviceLabel: setupDeviceLabel
-      });
-      setDaemonUrl(res.daemon_url);
-      setToken(res.token);
-      setSecretKey(res.emergency_kit.secret_key_formatted);
-      setCreatedKit(res.emergency_kit);
-      setSetupMasterPass('');
-      setNeedsSetup(false);
-    } catch (err) {
-      setErrorMsg(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Init failed');
+      return await tauri.invoke<string | null>('pick_directory');
+    } catch {
+      return null;
     }
   }
 
-  async function handleOpenDesktopVault() {
-    const tauri = (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__;
+  async function handleWizardCreateVault(
+    vaultDir: string,
+    pw: string,
+    deviceLabel: string
+  ): Promise<EmergencyKitDto> {
     if (!tauri) {
-      return;
+      throw new Error('请在 WirePass 桌面应用中创建保险库');
     }
-    try {
-      setErrorMsg(null);
-      const res = await tauri.invoke<BootstrapResponse>('open_and_start_vault', {
-        vaultDir: setupVaultDir
-      });
-      setDaemonUrl(res.daemon_url);
-      setToken(res.token);
-      setNeedsSetup(false);
-    } catch (err) {
-      setErrorMsg(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Open failed');
+    const res = await tauri.invoke<InitVaultResponse>('init_and_start_vault', {
+      vaultDir,
+      masterPassword: pw,
+      deviceLabel
+    });
+    setDaemonUrl(res.daemon_url);
+    setToken(res.token);
+    setDraftUrl(res.daemon_url);
+    setDraftToken(res.token);
+    setBootVaultDir(res.vault_dir);
+    setSecretKey(res.emergency_kit.secret_key_formatted);
+    setHasLocalSecretKey(true);
+    return res.emergency_kit;
+  }
+
+  async function handleWizardOpenVault(vaultDir: string, sk: string): Promise<void> {
+    if (!tauri) {
+      throw new Error('请在 WirePass 桌面应用中打开保险库');
     }
+    const res = await tauri.invoke<BootstrapResponse>('open_and_start_vault', {
+      vaultDir,
+      secretKey: sk || null
+    });
+    setDaemonUrl(res.daemon_url);
+    setToken(res.token);
+    setDraftUrl(res.daemon_url);
+    setDraftToken(res.token);
+    setBootVaultDir(res.vault_dir);
+    setHasLocalSecretKey(res.has_local_secret_key);
+    if (sk) {
+      setSecretKey(sk);
+    } else if (res.has_local_secret_key) {
+      const localSk = await tauri.invoke<string>('read_local_secret_key').catch(() => '');
+      if (localSk) {
+        setSecretKey(localSk);
+      }
+    }
+  }
+
+  function handleSelectNav(next: NavView) {
+    setNav(next);
+    setErrorMsg(null);
+    if (next !== 'critical') {
+      setCriticalEntries([]);
+      setCriticalLoaded(false);
+    }
+    if (next === 'agent') {
+      setAgentSubView('entries');
+    }
+    setCreating(false);
+    setConfirmDelete(false);
+    if (!isVaultView(next)) {
+      setSelected(null);
+    }
+  }
+
+  const vaultName = basenameOf(status?.vault_dir || bootVaultDir || 'WirePass');
+
+  if (wizardOpen) {
+    return (
+      <>
+        <SetupWizard
+          canDismiss={Boolean(token)}
+          hasLocalSecretKey={hasLocalSecretKey}
+          initialVaultDir={status?.vault_dir || bootVaultDir || suggestedDirs[0] || ''}
+          suggestedDirs={suggestedDirs}
+          defaultDeviceLabel={defaultHostname}
+          bioDevices={bioDevices}
+          isTauri={Boolean(tauri)}
+          onPickDirectory={handlePickDirectory}
+          onCreateVault={handleWizardCreateVault}
+          onOpenVault={handleWizardOpenVault}
+          onRescanBio={refreshAll}
+          onCopyText={handleCopyPlain}
+          onFinish={(openImport) => {
+            setWizardOpen(false);
+            if (openImport) {
+              setNav('import');
+            }
+            void refreshAll();
+          }}
+        />
+        {notice && (
+          <div className="toast" role="status">
+            {notice}
+          </div>
+        )}
+      </>
+    );
   }
 
   return (
-    <div className="app-frame">
-      <aside className="rail" aria-label="Primary navigation">
-        <div className="brand-mark">WP</div>
-        <nav className="rail-nav">
-          {(['vault', 'biometrics', 'ai', 'mobile', 'import', 'audit'] as const).map((item) => (
+    <div className="app-shell">
+      <aside className="sidebar" aria-label="主导航">
+        <div className="sidebar-brand">
+          <span className="brand-badge">
+            <ShieldIcon size={17} />
+          </span>
+          <div className="brand-copy">
+            <span className="brand-name">WirePass</span>
+            <span className={`state-line ${status && !status.locked ? 'ok' : 'locked'}`}>
+              <span className="state-dot" />
+              {status ? (status.locked ? '已锁定' : '已解锁') : '未连接'}
+            </span>
+          </div>
+        </div>
+
+        <nav className="nav-groups">
+          <div className="nav-group" aria-label="保险库分类">
             <button
-              key={item}
               type="button"
-              className={`rail-btn ${tab === item ? 'active' : ''}`}
-              onClick={() => setTab(item)}
-              aria-current={tab === item ? 'page' : undefined}
+              className={`nav-item ${nav === 'all' ? 'active' : ''}`}
+              aria-current={nav === 'all' ? 'page' : undefined}
+              onClick={() => handleSelectNav('all')}
             >
-              {item.toUpperCase()}
+              <LayersIcon size={15} />
+              <span className="nav-label">全部密码</span>
+              {!status?.locked && <span className="nav-count">{allQuickEntries.length}</span>}
             </button>
-          ))}
+            <button
+              type="button"
+              className={`nav-item ${nav === 'daily' ? 'active' : ''}`}
+              aria-current={nav === 'daily' ? 'page' : undefined}
+              onClick={() => handleSelectNav('daily')}
+            >
+              <GlobeIcon size={15} className="tint-daily" />
+              <span className="nav-label">日常网站</span>
+              {!status?.locked && <span className="nav-count">{dailyEntries.length}</span>}
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${nav === 'agent' ? 'active' : ''}`}
+              aria-current={nav === 'agent' ? 'page' : undefined}
+              onClick={() => handleSelectNav('agent')}
+            >
+              <BotIcon size={15} className="tint-agent" />
+              <span className="nav-label">AI 凭证</span>
+              {!status?.locked && <span className="nav-count">{agentEntries.length}</span>}
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${nav === 'critical' ? 'active' : ''}`}
+              aria-current={nav === 'critical' ? 'page' : undefined}
+              onClick={() => handleSelectNav('critical')}
+            >
+              <LockIcon size={15} className="tint-critical" />
+              <span className="nav-label">核心保密</span>
+            </button>
+          </div>
+
+          <div className="nav-divider" />
+
+          <div className="nav-group" aria-label="设备与工具">
+            <button
+              type="button"
+              className={`nav-item ${nav === 'biometrics' ? 'active' : ''}`}
+              aria-current={nav === 'biometrics' ? 'page' : undefined}
+              onClick={() => handleSelectNav('biometrics')}
+            >
+              <FingerprintIcon size={15} />
+              <span className="nav-label">指纹设备</span>
+              <span className="nav-count">{bioDevices.length}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${nav === 'mobile' ? 'active' : ''}`}
+              aria-current={nav === 'mobile' ? 'page' : undefined}
+              onClick={() => handleSelectNav('mobile')}
+            >
+              <PhoneIcon size={15} />
+              <span className="nav-label">手机配对</span>
+              <span className="nav-count">{activeMobileCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${nav === 'import' ? 'active' : ''}`}
+              aria-current={nav === 'import' ? 'page' : undefined}
+              onClick={() => handleSelectNav('import')}
+            >
+              <UploadIcon size={15} />
+              <span className="nav-label">迁移导入</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item ${nav === 'audit' ? 'active' : ''}`}
+              aria-current={nav === 'audit' ? 'page' : undefined}
+              onClick={() => handleSelectNav('audit')}
+            >
+              <ListIcon size={15} />
+              <span className="nav-label">安全日志</span>
+              <span className="nav-count">{audit.length}</span>
+            </button>
+          </div>
         </nav>
+
+        <footer className="sidebar-footer">
+          {status && !status.locked && (
+            <button
+              type="button"
+              className="foot-btn danger"
+              onClick={() => void handleLock()}
+              title="立即锁定保险库"
+            >
+              <LockIcon size={14} />
+              <span>锁定</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="foot-btn"
+            onClick={() => setWizardOpen(true)}
+            title="打开初始化向导"
+          >
+            <CompassIcon size={14} />
+            <span>向导</span>
+          </button>
+          <button
+            type="button"
+            className="foot-btn icon-only"
+            aria-label="连接设置"
+            title="连接设置"
+            onClick={() => {
+              setDraftUrl(daemonUrl);
+              setDraftToken(token);
+              setSettingsOpen(true);
+            }}
+          >
+            <SettingsIcon size={14} />
+          </button>
+        </footer>
       </aside>
 
-      <div className="workspace">
-        <header className="topbar">
-          <div className="conn-group">
-            <input
-              className="input mono compact"
-              value={daemonUrl}
-              onChange={(e) => setDaemonUrl(e.target.value)}
-              aria-label="Daemon URL"
-            />
-            <input
-              className="input mono compact"
-              type="password"
-              placeholder="Bearer token"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              aria-label="Daemon bearer token"
-            />
-            <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
-              Sync
-            </button>
-            <button
-              type="button"
-              className="btn ghost"
-              onClick={() => setQuickPickOpen(true)}
-              aria-label="Open Quick Pick"
-            >
-              ⌘K
-            </button>
+      <main className="main-stage">
+        {status?.circuit_tripped && (
+          <div className="banner danger" role="alert">
+            检测到异常批量查询，已自动触发熔断并锁定保险库
           </div>
-          <div className="status-group">
-            {notice && <span className="badge ok">{notice}</span>}
-            <span className={`badge ${status && !status.locked ? 'ok' : 'locked'}`}>
-              {status ? (status.locked ? 'LOCKED' : 'WARM') : 'OFFLINE'}
-            </span>
-            {status?.circuit_tripped && <span className="badge danger">CIRCUIT TRIPPED</span>}
-            {status && !status.locked && (
-              <button type="button" className="btn danger-ghost" onClick={() => void handleLock()}>
-                Lock
-              </button>
-            )}
-          </div>
-        </header>
-
+        )}
         {errorMsg && (
-          <div className="alert" role="alert">
-            {errorMsg}
+          <div className="banner alert" role="alert">
+            <span>{errorMsg}</span>
+            <button type="button" className="banner-close" onClick={() => setErrorMsg(null)}>
+              ×
+            </button>
           </div>
         )}
 
-        {needsSetup && (
-          <section className="unlock-card" aria-label="Vault Setup">
-            <h2>Initialize OneDrive Vault</h2>
-            <div className="form-grid">
-              <input
-                className="input mono"
-                placeholder="OneDrive Vault Directory"
-                value={setupVaultDir}
-                onChange={(e) => setSetupVaultDir(e.target.value)}
-                aria-label="OneDrive vault directory"
-              />
-              <input
-                className="input"
-                placeholder="Device Name"
-                value={setupDeviceLabel}
-                onChange={(e) => setSetupDeviceLabel(e.target.value)}
-                aria-label="Device name"
-              />
-              <input
-                className="input"
-                type="password"
-                placeholder="Master Password (min 8 chars)"
-                value={setupMasterPass}
-                onChange={(e) => setSetupMasterPass(e.target.value)}
-                aria-label="New master password"
-              />
+        {!token && (
+          <div className="center-stage">
+            <section className="unlock-box">
+              <div className="unlock-icon">
+                <ShieldIcon size={24} />
+              </div>
+              <h2>尚未连接保险库</h2>
               <div className="pill-row">
+                <button type="button" className="btn primary" onClick={() => setWizardOpen(true)}>
+                  打开设置向导
+                </button>
+                <button type="button" className="btn ghost" onClick={() => setSettingsOpen(true)}>
+                  手动连接
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {token && status?.locked && isVaultView(nav) && (
+          <div className="center-stage">
+            <section className="unlock-box" aria-label="解锁保险库">
+              <div className="unlock-icon">
+                <LockIcon size={22} />
+              </div>
+              <h2>解锁 {vaultName}</h2>
+              <div className="form-grid full">
+                <input
+                  className="input"
+                  type="password"
+                  autoFocus
+                  placeholder="输入主密码"
+                  value={masterPass}
+                  onChange={(e) => setMasterPass(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      void handleUnlock();
+                    }
+                  }}
+                  aria-label="主密码"
+                />
+                {(!hasLocalSecretKey || showSecretKeyInput) && (
+                  <input
+                    className="input mono"
+                    type="password"
+                    placeholder="离线安全密钥 (WP-XXXXX-...)"
+                    value={secretKey}
+                    onChange={(e) => setSecretKey(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        void handleUnlock();
+                      }
+                    }}
+                    aria-label="离线安全密钥"
+                  />
+                )}
+                {hasLocalSecretKey && !showSecretKeyInput && (
+                  <div className="secret-status-row">
+                    <span className="badge ok">已自动载入本机离线密钥</span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => setShowSecretKeyInput(true)}
+                    >
+                      更改密钥
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
-                  className="btn primary"
-                  onClick={() => void handleCreateDesktopVault()}
+                  className="btn primary full"
+                  onClick={() => void handleUnlock()}
                 >
-                  Create Vault
+                  解锁保险库
                 </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {token && status && !status.locked && isVaultView(nav) && (
+          <div className="vault-columns">
+            <section className="list-column" aria-label="密码列表">
+              <div className="list-toolbar">
+                <div className="search-wrap">
+                  <SearchIcon size={14} className="search-ico" />
+                  <input
+                    className="search-input"
+                    placeholder="搜索..."
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="搜索密码"
+                  />
+                  <button
+                    type="button"
+                    className="kbd-chip"
+                    onClick={() => setQuickPickOpen(true)}
+                    aria-label="快速复制"
+                  >
+                    ⌘K
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn primary icon-only"
+                  aria-label="新建密码"
+                  title="新建密码"
+                  onClick={() => startCreateEntry()}
+                >
+                  <PlusIcon size={16} />
+                </button>
+              </div>
+
+              {nav === 'agent' && (
+                <div className="sub-switch" role="tablist" aria-label="AI 视图切换">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={agentSubView === 'entries'}
+                    className={`sub-tab ${agentSubView === 'entries' ? 'active' : ''}`}
+                    onClick={() => setAgentSubView('entries')}
+                  >
+                    凭证 ({agentEntries.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={agentSubView === 'broker'}
+                    className={`sub-tab ${agentSubView === 'broker' ? 'active' : ''}`}
+                    onClick={() => setAgentSubView('broker')}
+                  >
+                    租约与 MCP ({leases.length})
+                  </button>
+                </div>
+              )}
+
+              {nav === 'critical' && !criticalLoaded && (
+                <div className="critical-gate">
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="主密码临时验证"
+                    value={masterPass}
+                    onChange={(e) => setMasterPass(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        void handleLoadCriticalIndex();
+                      }
+                    }}
+                    aria-label="验证核心保密区的主密码"
+                  />
+                  <button
+                    type="button"
+                    className="btn primary full"
+                    onClick={() => void handleLoadCriticalIndex()}
+                  >
+                    临时验证查看
+                  </button>
+                </div>
+              )}
+
+              {!(nav === 'agent' && agentSubView === 'broker') && (
+                <div className="entry-scroll">
+                  {visibleEntries.length === 0 ? (
+                    <div className="empty-list">
+                      <KeyIcon size={24} className="muted-ico" />
+                      <span>暂无密码条目</span>
+                      <div className="pill-row">
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => startCreateEntry()}
+                        >
+                          新建密码
+                        </button>
+                        {(nav === 'all' || nav === 'daily') && (
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            onClick={() => handleSelectNav('import')}
+                          >
+                            导入 KDBX
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    visibleEntries.map((item) => {
+                      const active = selected?.[0].id === item.id;
+                      const initialChar = item.title.slice(0, 1).toUpperCase();
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`entry-item ${active ? 'selected' : ''}`}
+                          onClick={() => void handleSelectEntry(item)}
+                        >
+                          <span className={`avatar comp-${item.compartment}`}>{initialChar}</span>
+                          <div className="entry-text">
+                            <span className="entry-title">{item.title}</span>
+                            <span className="entry-sub mono">{item.handle}</span>
+                          </div>
+                          {nav === 'all' && (
+                            <span className={`dot-tag comp-${item.compartment}`}>
+                              {item.compartment === 'agent' ? 'AI' : '日常'}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </section>
+
+            <section className="detail-column" aria-label="条目详情">
+              {nav === 'agent' && agentSubView === 'broker' ? (
+                <div className="broker-pane">
+                  <div className="section-head">
+                    <h2>AI 代理租约与 MCP 配置</h2>
+                    <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
+                      <RefreshIcon size={14} />
+                      <span>刷新</span>
+                    </button>
+                  </div>
+
+                  <div className="panel">
+                    <div className="section-head">
+                      <h3>活跃授权租约</h3>
+                      <span className="badge">{leases.length}</span>
+                    </div>
+                    <div className="card-list">
+                      {leases.length === 0 ? (
+                        <div className="empty-box">当前无活跃 AI 租约</div>
+                      ) : (
+                        leases.map((lease) => (
+                          <div key={lease.lease_id} className="device-card">
+                            <div>
+                              <div className="entry-title">{lease.caller}</div>
+                              <div className="entry-sub mono">
+                                {lease.allowed_handles.join(', ')} · 剩余 {lease.remaining_uses} 次
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn danger-ghost"
+                              onClick={() =>
+                                void client.revokeLease(lease.lease_id).then(refreshAll)
+                              }
+                            >
+                              吊销
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="panel">
+                    <div className="section-head">
+                      <h3>已暴露句柄</h3>
+                      <span className="badge">{handles.length}</span>
+                    </div>
+                    <div className="card-list">
+                      {handles.length === 0 ? (
+                        <div className="empty-box">尚未在「AI 凭证」中创建条目</div>
+                      ) : (
+                        handles.map((h) => (
+                          <div key={h.handle} className="device-card">
+                            <div>
+                              <div className="entry-title">{h.title}</div>
+                              <div className="entry-sub mono">{h.handle}</div>
+                            </div>
+                            <div className="pill-row">
+                              {h.allow_run_inject && <span className="badge">命令注入</span>}
+                              {h.allow_proxy_inject && <span className="badge ok">代理注入</span>}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="panel">
+                    <div className="section-head">
+                      <h3>MCP 客户端配置</h3>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() => void handleCopyPlain(MCP_SNIPPET, '已复制 MCP 配置')}
+                      >
+                        <CopyIcon size={14} />
+                        <span>复制</span>
+                      </button>
+                    </div>
+                    <pre className="code-box mono">{MCP_SNIPPET}</pre>
+                  </div>
+                </div>
+              ) : creating ? (
+                <div className="detail-scroll">
+                  <div className="detail-header">
+                    <h2>新建密码条目</h2>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => setCreating(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+
+                  <div className="comp-picker" role="radiogroup" aria-label="目标分区">
+                    {(['daily', 'agent', 'critical'] as const).map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`seg-btn ${newComp === c ? 'active' : ''} comp-${c}`}
+                        onClick={() => {
+                          setNewComp(c);
+                          if (!handleTouched && newTitle.trim()) {
+                            setNewHandle(`vault://${c}/${slugifyHandle(newTitle.trim())}`);
+                          }
+                        }}
+                      >
+                        {COMPARTMENT_LABELS[c]}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="form-grid">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="new-title">
+                        标题
+                      </label>
+                      <input
+                        id="new-title"
+                        className="input"
+                        autoFocus
+                        placeholder="如 GitHub、OpenAI API"
+                        value={newTitle}
+                        onChange={(e) => {
+                          const nextTitle = e.target.value;
+                          setNewTitle(nextTitle);
+                          if (!handleTouched) {
+                            setNewHandle(
+                              nextTitle.trim()
+                                ? `vault://${newComp}/${slugifyHandle(nextTitle)}`
+                                : ''
+                            );
+                          }
+                        }}
+                      />
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="new-user">
+                        账号 / 用户名
+                      </label>
+                      <input
+                        id="new-user"
+                        className="input"
+                        placeholder="邮箱或用户名"
+                        value={newUser}
+                        onChange={(e) => setNewUser(e.target.value)}
+                      />
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="new-pass">
+                        密码 / Token
+                      </label>
+                      <div className="input-row">
+                        <input
+                          id="new-pass"
+                          className="input mono"
+                          type={showNewPass ? 'text' : 'password'}
+                          placeholder="输入或点击右侧生成"
+                          value={newPass}
+                          onChange={(e) => setNewPass(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn ghost icon-only"
+                          aria-label={showNewPass ? '隐藏密码' : '显示密码'}
+                          onClick={() => setShowNewPass((v) => !v)}
+                        >
+                          {showNewPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          onClick={() => void handleGenPass('password')}
+                        >
+                          随机密码
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          onClick={() => void handleGenPass('passphrase')}
+                        >
+                          词组
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="new-url">
+                        网站地址
+                      </label>
+                      <input
+                        id="new-url"
+                        className="input mono"
+                        placeholder="https://example.com"
+                        value={newUrl}
+                        onChange={(e) => setNewUrl(e.target.value)}
+                      />
+                    </div>
+
+                    {newComp === 'agent' && (
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="new-host">
+                          AI 代理白名单域名
+                        </label>
+                        <input
+                          id="new-host"
+                          className="input mono"
+                          placeholder="如 api.github.com"
+                          value={newAllowedHost}
+                          onChange={(e) => setNewAllowedHost(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="new-handle">
+                        引用标识
+                      </label>
+                      <input
+                        id="new-handle"
+                        className="input mono"
+                        placeholder={`vault://${newComp}/name`}
+                        value={newHandle}
+                        onChange={(e) => {
+                          setHandleTouched(true);
+                          setNewHandle(e.target.value);
+                        }}
+                      />
+                    </div>
+
+                    <div className="form-actions">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => void handleAddEntry()}
+                      >
+                        保存条目
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : selected ? (
+                <div className="detail-scroll">
+                  <div className="detail-header">
+                    <div className="detail-title-group">
+                      <span className={`avatar lg comp-${selected[0].compartment}`}>
+                        {selected[0].title.slice(0, 1).toUpperCase()}
+                      </span>
+                      <div>
+                        <h2>{selected[0].title}</h2>
+                        <div className="pill-row">
+                          <span className={`badge comp-${selected[0].compartment}`}>
+                            {COMPARTMENT_LABELS[selected[0].compartment]}
+                          </span>
+                          {selected[0].tier === 'hardware_only' && (
+                            <span className="badge warn">硬件验证</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pill-row">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => void handleCopySecret(selected[1].password)}
+                      >
+                        <CopyIcon size={14} />
+                        <span>复制密码</span>
+                      </button>
+                      {confirmDelete ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn danger-solid"
+                            onClick={() => void handleDeleteSelected()}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            onClick={() => setConfirmDelete(false)}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn danger-ghost icon-only"
+                          aria-label="删除条目"
+                          title="删除条目"
+                          onClick={() => setConfirmDelete(true)}
+                        >
+                          <TrashIcon size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="field-card">
+                    <div className="field-row">
+                      <span className="kv-k">账号</span>
+                      <span className="mono field-val">{selected[1].username ?? '—'}</span>
+                      {selected[1].username && (
+                        <button
+                          type="button"
+                          className="btn ghost icon-only"
+                          aria-label="复制账号"
+                          onClick={() => void handleCopyPlain(selected[1].username, '已复制账号')}
+                        >
+                          <CopyIcon size={14} />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="field-row">
+                      <span className="kv-k">密码</span>
+                      <span className="mono field-val secret-pill">
+                        {selected[1].password
+                          ? revealSecret
+                            ? selected[1].password
+                            : '••••••••••••'
+                          : '—'}
+                      </span>
+                      {selected[1].password && (
+                        <div className="pill-row">
+                          <button
+                            type="button"
+                            className="btn ghost icon-only"
+                            aria-label={revealSecret ? '隐藏密码' : '显示密码'}
+                            onClick={() => setRevealSecret((v) => !v)}
+                          >
+                            {revealSecret ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost icon-only"
+                            aria-label="复制密码"
+                            onClick={() => void handleCopySecret(selected[1].password)}
+                          >
+                            <CopyIcon size={14} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {selected[1].totp_secret && (
+                      <div className="field-row">
+                        <span className="kv-k">动态码密钥</span>
+                        <span className="mono field-val secret-pill">
+                          {revealSecret ? selected[1].totp_secret : '••••••••'}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn ghost icon-only"
+                          aria-label="复制动态码密钥"
+                          onClick={() => void handleCopySecret(selected[1].totp_secret)}
+                        >
+                          <CopyIcon size={14} />
+                        </button>
+                      </div>
+                    )}
+
+                    {selected[1].urls.length > 0 && (
+                      <div className="field-row">
+                        <span className="kv-k">网址</span>
+                        <span className="mono field-val">{selected[1].urls.join(', ')}</span>
+                        <button
+                          type="button"
+                          className="btn ghost icon-only"
+                          aria-label="复制网址"
+                          onClick={() =>
+                            void handleCopyPlain(selected[1].urls[0] ?? null, '已复制网址')
+                          }
+                        >
+                          <CopyIcon size={14} />
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="field-row">
+                      <span className="kv-k">引用句柄</span>
+                      <span className="mono field-val">{selected[0].handle}</span>
+                      <button
+                        type="button"
+                        className="btn ghost icon-only"
+                        aria-label="复制引用句柄"
+                        onClick={() => void handleCopyPlain(selected[0].handle, '已复制句柄')}
+                      >
+                        <CopyIcon size={14} />
+                      </button>
+                    </div>
+
+                    {selected[0].compartment === 'agent' && (
+                      <div className="field-row">
+                        <span className="kv-k">AI 策略</span>
+                        <div className="pill-row field-val">
+                          {selected[1].ai_policy.allow_run_inject && (
+                            <span className="badge">命令注入</span>
+                          )}
+                          {selected[1].ai_policy.allow_proxy_inject && (
+                            <span className="badge ok">代理注入</span>
+                          )}
+                          {selected[1].ai_policy.allowed_hosts.map((host) => (
+                            <span key={host} className="badge mono">
+                              {host}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {selected[1].notes && (
+                      <div className="field-row">
+                        <span className="kv-k">备注</span>
+                        <span className="field-val">{selected[1].notes}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="meta-footer mono">
+                    <span>版本 r{selected[0].revision}</span>
+                    <span>更新于 {selected[0].updated_at}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="empty-detail">
+                  <ShieldIcon size={32} className="muted-ico" />
+                  <div className="pill-row">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => startCreateEntry()}
+                    >
+                      <PlusIcon size={15} />
+                      <span>新建密码</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => handleSelectNav('import')}
+                    >
+                      <UploadIcon size={14} />
+                      <span>导入 KeePassXC</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {token && nav === 'biometrics' && (
+          <section className="page-grid" aria-label="指纹与生物识别设备">
+            <div className="panel">
+              <div className="section-head">
+                <h2>已检测硬件</h2>
+                <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
+                  <RefreshIcon size={14} />
+                  <span>重新扫描</span>
+                </button>
+              </div>
+              <div className="card-list">
+                {bioDevices.length === 0 ? (
+                  <div className="empty-box">未检测到指纹硬件</div>
+                ) : (
+                  bioDevices.map((dev) => (
+                    <div key={dev.id} className="device-card">
+                      <div>
+                        <div className="entry-title">{dev.name}</div>
+                        <div className="entry-sub mono">
+                          {formatDriverLabel(dev.driver)} · {dev.path}
+                        </div>
+                      </div>
+                      <div className="pill-row">
+                        <span className="badge ok">
+                          {dev.trust_boundary === 'hardware_crypto_bound' ? '硬件加密' : '外置门禁'}
+                        </span>
+                        {dev.supports_hmac_secret && <span className="badge">HMAC-SECRET</span>}
+                        {dev.supports_on_chip_enroll && <span className="badge">芯片内录入</span>}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="panel">
+              <h2>已绑定指纹槽位</h2>
+              <div className="card-list">
+                {hardwareSlots.length === 0 ? (
+                  <div className="empty-box">尚未绑定外置指纹槽位</div>
+                ) : (
+                  hardwareSlots.map((slot) => (
+                    <div key={slot.slot_id} className="device-card">
+                      <div>
+                        <div className="entry-title">{slot.label}</div>
+                        <div className="entry-sub mono">
+                          {slot.slot_id} · {formatDriverLabel(slot.provider)}
+                        </div>
+                      </div>
+                      <span className="badge ok">已启用</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="cmd-bar">
+                <code className="mono">wire-pass bio enroll</code>
                 <button
                   type="button"
                   className="btn ghost"
-                  onClick={() => void handleOpenDesktopVault()}
+                  onClick={() => void handleCopyPlain('wire-pass bio enroll', '已复制绑定命令')}
                 >
-                  Open Existing
+                  <CopyIcon size={14} />
+                  <span>复制绑定命令</span>
                 </button>
               </div>
             </div>
           </section>
         )}
 
-        {createdKit && (
-          <section className="panel" aria-label="Emergency Kit">
-            <div className="detail-head">
-              <h2>Emergency Kit</h2>
-              <button type="button" className="btn ghost" onClick={() => setCreatedKit(null)}>
-                Dismiss
+        {token && nav === 'mobile' && (
+          <section className="page-grid" aria-label="手机零主密码配对">
+            <div className="panel form-grid">
+              <h2>授权新手机（仅日常网站区）</h2>
+              <input
+                className="input"
+                type="password"
+                placeholder="主密码"
+                value={masterPass}
+                onChange={(e) => setMasterPass(e.target.value)}
+                aria-label="授权手机的主密码"
+              />
+              {!hasLocalSecretKey && (
+                <input
+                  className="input mono"
+                  type="password"
+                  placeholder="离线安全密钥 (WP-...)"
+                  value={secretKey}
+                  onChange={(e) => setSecretKey(e.target.value)}
+                  aria-label="授权手机的离线密钥"
+                />
+              )}
+              <textarea
+                className="input mono area"
+                placeholder="粘贴手机端生成的配对二维码 JSON"
+                value={mobileJson}
+                onChange={(e) => setMobileJson(e.target.value)}
+                aria-label="手机配对请求 JSON"
+              />
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void handleEnrollMobile()}
+              >
+                授权手机访问日常区
               </button>
             </div>
-            <div className="kv-grid">
-              <span className="kv-k">Vault ID</span>
-              <span className="mono">{createdKit.vault_id}</span>
-              <span className="kv-k">Secret Key</span>
-              <span className="mono secret-pill">{createdKit.secret_key_formatted}</span>
+
+            <div className="panel">
+              <h2>已配对设备</h2>
+              <div className="card-list">
+                {deviceSlots.length === 0 ? (
+                  <div className="empty-box">暂无已配对手机</div>
+                ) : (
+                  deviceSlots.map((slot) => (
+                    <div key={slot.device_id} className="device-card">
+                      <div>
+                        <div className="entry-title">{slot.label}</div>
+                        <div className="entry-sub mono">
+                          {slot.kind} ·{' '}
+                          {slot.allowed_compartments
+                            .map((c) => COMPARTMENT_LABELS[c])
+                            .join('、')}
+                        </div>
+                      </div>
+                      {slot.revoked ? (
+                        <span className="badge danger">已吊销</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn danger-ghost"
+                          onClick={() => void handleRevokeMobile(slot.device_id)}
+                        >
+                          吊销并轮换密钥
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
-            <img
-              alt="Emergency Kit QR"
-              width={180}
-              height={180}
-              src={`data:image/svg+xml;utf8,${encodeURIComponent(createdKit.qr_svg)}`}
-            />
           </section>
         )}
 
-        {quickPickOpen && (
-          <div className="modal-backdrop" onClick={() => setQuickPickOpen(false)}>
-            <div className="quick-pick" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Quick Pick">
+        {token && nav === 'import' && (
+          <div className="center-stage top">
+            <section className="panel import-box" aria-label="从 KeePassXC 导入">
+              <h2>从 KeePassXC 导入 (.kdbx 3.1 / 4.0)</h2>
+              <div className="form-grid">
+                <label className="file-drop">
+                  <UploadIcon size={18} />
+                  <span>{kdbxFileName || '选择 .kdbx 数据库文件'}</span>
+                  <input
+                    type="file"
+                    accept=".kdbx"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        setKdbxFileName(file.name);
+                        void file
+                          .arrayBuffer()
+                          .then((buf) => setKdbxB64(arrayBufferToBase64(buf)));
+                      }
+                    }}
+                  />
+                </label>
+
+                <label className="file-drop subtle">
+                  <KeyIcon size={15} />
+                  <span>{keyfileName || '附加密钥文件（可选 .key / .keyx）'}</span>
+                  <input
+                    type="file"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        setKeyfileName(file.name);
+                        void file
+                          .arrayBuffer()
+                          .then((buf) => setKeyfileB64(arrayBufferToBase64(buf)));
+                      }
+                    }}
+                  />
+                </label>
+
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="KeePassXC 数据库主密码"
+                  value={kdbxPass}
+                  onChange={(e) => setKdbxPass(e.target.value)}
+                  aria-label="KeePassXC 主密码"
+                />
+
+                <div className="comp-picker">
+                  {(['daily', 'agent', 'critical'] as const).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`seg-btn ${kdbxTarget === c ? 'active' : ''} comp-${c}`}
+                      onClick={() => setKdbxTarget(c)}
+                    >
+                      {COMPARTMENT_LABELS[c]}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  className="btn primary full"
+                  onClick={() => void handleImportKdbx()}
+                >
+                  开始导入
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {token && nav === 'audit' && (
+          <section className="page-single" aria-label="防篡改安全日志">
+            <div className="panel">
+              <div className="section-head">
+                <h2>安全日志</h2>
+                <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
+                  <RefreshIcon size={14} />
+                  <span>刷新</span>
+                </button>
+              </div>
+              <div className="card-list">
+                {audit.length === 0 ? (
+                  <div className="empty-box">暂无安全事件</div>
+                ) : (
+                  audit.map((ev) => (
+                    <div key={ev.seq} className="device-card">
+                      <div>
+                        <div className="entry-title">
+                          #{ev.seq} {ACTION_LABELS[ev.action] ?? ev.action} · {ev.target}
+                        </div>
+                        <div className="entry-sub mono">
+                          {ev.actor} · {ev.timestamp} · {ev.entry_hash.slice(0, 14)}
+                        </div>
+                      </div>
+                      <span className={`badge ${ev.outcome === 'ok' ? 'ok' : 'danger'}`}>
+                        {ev.outcome === 'ok' ? '成功' : '拦截'}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
+
+      {quickPickOpen && (
+        <div className="modal-backdrop" onClick={() => setQuickPickOpen(false)}>
+          <div
+            className="modal-card quick-pick"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-label="快速复制密码"
+          >
+            <div className="search-wrap lg">
+              <SearchIcon size={16} className="search-ico" />
               <input
                 autoFocus
-                className="input mono"
-                placeholder="Quick Pick · Enter to copy concealed"
+                className="search-input"
+                placeholder="输入关键词，回车复制密码（20秒自动清除）..."
                 value={quickPickQuery}
                 onChange={(e) => setQuickPickQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -574,439 +1819,98 @@ export function App() {
                   }
                 }}
               />
-              <div className="entry-list">
-                {quickPickMatches.map((item) => (
+            </div>
+            <div className="card-list">
+              {quickPickMatches.length === 0 ? (
+                <div className="empty-box">无匹配条目</div>
+              ) : (
+                quickPickMatches.map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    className="entry-row"
+                    className="entry-item"
                     onClick={() => void handleQuickPickCopy(item)}
                   >
-                    <span className="entry-title">{item.title}</span>
-                    <span className="entry-handle mono">{item.handle}</span>
+                    <span className={`avatar comp-${item.compartment}`}>
+                      {item.title.slice(0, 1).toUpperCase()}
+                    </span>
+                    <div className="entry-text">
+                      <span className="entry-title">{item.title}</span>
+                      <span className="entry-sub mono">{item.handle}</span>
+                    </div>
                   </button>
-                ))}
-              </div>
+                ))
+              )}
             </div>
           </div>
-        )}
+        </div>
+      )}
 
-        {status?.locked && tab === 'vault' && (
-          <section className="unlock-card" aria-label="Unlock vault">
-            <h2>Unlock</h2>
-            <div className="form-grid">
-              <input
-                className="input"
-                type="password"
-                placeholder="Master Password"
-                value={masterPass}
-                onChange={(e) => setMasterPass(e.target.value)}
-                aria-label="Master Password"
-              />
-              <input
-                className="input mono"
-                type="password"
-                placeholder="WP-XXXXX-XXXXX..."
-                value={secretKey}
-                onChange={(e) => setSecretKey(e.target.value)}
-                aria-label="Local Secret Key"
-              />
-              <button type="button" className="btn primary" onClick={() => void handleUnlock()}>
-                Unlock Warm
+      {settingsOpen && (
+        <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
+          <div
+            className="modal-card"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-label="本地服务连接设置"
+          >
+            <div className="section-head">
+              <h2>连接设置</h2>
+              <button type="button" className="btn ghost" onClick={() => setSettingsOpen(false)}>
+                关闭
               </button>
             </div>
-          </section>
-        )}
-
-        {tab === 'vault' && status && !status.locked && (
-          <section className="vault-layout">
-            <div className="panel">
-              <div className="compartment-bar" role="tablist" aria-label="Compartments">
-                {(['daily', 'agent', 'critical'] as const).map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    role="tab"
-                    aria-selected={compartment === c}
-                    className={`seg-btn ${compartment === c ? 'active' : ''} comp-${c}`}
-                    onClick={() => {
-                      setCompartment(c);
-                      setSelected(null);
-                      if (c === 'critical') {
-                        setEntries([]);
-                      }
-                    }}
-                  >
-                    {c.toUpperCase()}
-                  </button>
-                ))}
+            <div className="form-grid">
+              <div className="field-group">
+                <label className="field-label" htmlFor="cfg-url">
+                  本地守护进程地址
+                </label>
+                <input
+                  id="cfg-url"
+                  className="input mono"
+                  value={draftUrl}
+                  onChange={(e) => setDraftUrl(e.target.value)}
+                />
               </div>
-              {compartment === 'critical' && (
-                <div className="pill-row">
-                  <button
-                    type="button"
-                    className="btn ghost"
-                    onClick={() => void handleLoadCriticalIndex()}
-                  >
-                    JIT Verify Critical
-                  </button>
+              <div className="field-group">
+                <label className="field-label" htmlFor="cfg-tok">
+                  会话令牌 (Bearer Token)
+                </label>
+                <input
+                  id="cfg-tok"
+                  className="input mono"
+                  type="password"
+                  value={draftToken}
+                  onChange={(e) => setDraftToken(e.target.value)}
+                />
+              </div>
+              {status?.vault_dir && (
+                <div className="field-group">
+                  <span className="field-label">当前保险库路径</span>
+                  <code className="code-box mono">{status.vault_dir}</code>
                 </div>
               )}
-              <input
-                className="input"
-                placeholder="Filter entries..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="Filter entries"
-              />
-              <div className="entry-list">
-                {filteredEntries.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`entry-row ${selected?.[0].id === item.id ? 'selected' : ''}`}
-                    onClick={() => void handleSelectEntry(item)}
-                  >
-                    <span className="entry-title">{item.title}</span>
-                    <span className="entry-handle mono">{item.handle}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="panel">
-              {selected ? (
-                <div className="detail-card">
-                  <div className="detail-head">
-                    <h3>{selected[0].title}</h3>
-                    <div className="pill-row">
-                      <span className="badge ok">{selected[0].tier}</span>
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        onClick={() => void handleCopySecret(selected[1].password)}
-                      >
-                        Copy 20s
-                      </button>
-                      <button
-                        type="button"
-                        className="btn danger-ghost"
-                        onClick={() => void handleDeleteSelected()}
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                  <div className="kv-grid">
-                    <span className="kv-k">Handle</span>
-                    <span className="mono">{selected[0].handle}</span>
-                    <span className="kv-k">User</span>
-                    <span className="mono">{selected[1].username ?? '-'}</span>
-                    <span className="kv-k">Secret</span>
-                    <span className="mono secret-pill">{selected[1].password ?? '-'}</span>
-                    <span className="kv-k">Hosts</span>
-                    <span className="mono">
-                      {selected[1].ai_policy.allowed_hosts.join(', ') || '-'}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <div className="form-grid">
-                  <h3>New Entry ({compartment})</h3>
-                  <input
-                    className="input"
-                    placeholder="Title"
-                    value={newTitle}
-                    onChange={(e) => setNewTitle(e.target.value)}
-                    aria-label="Entry title"
-                  />
-                  <input
-                    className="input mono"
-                    placeholder={`vault://${compartment}/name`}
-                    value={newHandle}
-                    onChange={(e) => setNewHandle(e.target.value)}
-                    aria-label="Entry handle"
-                  />
-                  <input
-                    className="input"
-                    placeholder="Username"
-                    value={newUser}
-                    onChange={(e) => setNewUser(e.target.value)}
-                    aria-label="Username"
-                  />
-                  <div className="pill-row">
-                    <input
-                      className="input mono"
-                      type="password"
-                      placeholder="Password / Token"
-                      value={newPass}
-                      onChange={(e) => setNewPass(e.target.value)}
-                      aria-label="Password or token"
-                    />
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      onClick={() => void handleGenPass('password')}
-                    >
-                      Rand
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      onClick={() => void handleGenPass('passphrase')}
-                    >
-                      Words
-                    </button>
-                  </div>
-                  <input
-                    className="input mono"
-                    placeholder="https://example.com"
-                    value={newUrl}
-                    onChange={(e) => setNewUrl(e.target.value)}
-                    aria-label="Origin URL"
-                  />
-                  {compartment === 'agent' && (
-                    <input
-                      className="input mono"
-                      placeholder="Allowed proxy host (e.g. api.github.com)"
-                      value={newAllowedHost}
-                      onChange={(e) => setNewAllowedHost(e.target.value)}
-                      aria-label="Allowed proxy host"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    className="btn primary"
-                    onClick={() => void handleAddEntry()}
-                  >
-                    Save
-                  </button>
-                </div>
-              )}
-            </div>
-          </section>
-        )}
-
-        {tab === 'biometrics' && (
-          <section className="vault-layout" aria-label="Biometric hardware">
-            <div className="panel">
-              <div className="detail-head">
-                <h2>Detected Hardware</h2>
-                <button type="button" className="btn ghost" onClick={() => void refreshAll()}>
-                  Rescan USB / HID
-                </button>
-              </div>
-              <div className="card-list">
-                {bioDevices.map((dev) => (
-                  <div key={dev.id} className="device-card">
-                    <div>
-                      <div className="entry-title">{dev.name}</div>
-                      <div className="entry-handle mono">
-                        {dev.driver} · {dev.path}
-                      </div>
-                    </div>
-                    <div className="pill-row">
-                      <span className="badge ok">
-                        {dev.trust_boundary === 'hardware_crypto_bound' ? 'CRYPTO' : 'GATE'}
-                      </span>
-                      {dev.supports_hmac_secret && <span className="badge">HMAC-SECRET</span>}
-                      {dev.supports_on_chip_enroll && <span className="badge">ON-CHIP</span>}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="panel">
-              <h2>Enrolled Hardware Slots</h2>
-              <div className="card-list">
-                {hardwareSlots.map((slot) => (
-                  <div key={slot.slot_id} className="device-card">
-                    <div>
-                      <div className="entry-title">{slot.label}</div>
-                      <div className="entry-handle mono">
-                        {slot.slot_id} · {slot.provider}
-                      </div>
-                    </div>
-                    <span className="badge ok">ACTIVE</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        )}
-
-        {tab === 'ai' && (
-          <section className="vault-layout" aria-label="AI Secret Broker">
-            <div className="panel">
-              <h2>Agent Handles</h2>
-              <div className="card-list">
-                {handles.map((h) => (
-                  <div key={h.handle} className="device-card">
-                    <div>
-                      <div className="entry-title">{h.title}</div>
-                      <div className="entry-handle mono">{h.handle}</div>
-                    </div>
-                    <div className="pill-row">
-                      {h.allow_run_inject && <span className="badge">RUN</span>}
-                      {h.allow_proxy_inject && <span className="badge ok">PROXY</span>}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div className="panel">
-              <h2>Active Leases</h2>
-              <div className="card-list">
-                {leases.map((lease) => (
-                  <div key={lease.lease_id} className="device-card">
-                    <div>
-                      <div className="entry-title">{lease.caller}</div>
-                      <div className="entry-handle mono">
-                        {lease.allowed_handles.join(', ')} · {lease.remaining_uses} left
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn danger-ghost"
-                      onClick={() => void client.revokeLease(lease.lease_id).then(refreshAll)}
-                    >
-                      Revoke
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        )}
-
-        {tab === 'mobile' && (
-          <section className="vault-layout" aria-label="Zero-masterpass mobile enrollment">
-            <div className="panel form-grid">
-              <h2>Enroll Mobile (Daily Only)</h2>
-              <input
-                className="input"
-                type="password"
-                placeholder="Master Password"
-                value={masterPass}
-                onChange={(e) => setMasterPass(e.target.value)}
-                aria-label="Master Password for enrollment"
-              />
-              <input
-                className="input mono"
-                type="password"
-                placeholder="Local Secret Key"
-                value={secretKey}
-                onChange={(e) => setSecretKey(e.target.value)}
-                aria-label="Secret Key for enrollment"
-              />
-              <textarea
-                className="input mono area"
-                placeholder="MobileEnrollmentRequest QR JSON"
-                value={mobileJson}
-                onChange={(e) => setMobileJson(e.target.value)}
-                aria-label="Mobile enrollment payload"
-              />
               <button
                 type="button"
                 className="btn primary"
-                onClick={() => void handleEnrollMobile()}
+                onClick={() => {
+                  setDaemonUrl(draftUrl.trim());
+                  setToken(draftToken.trim());
+                  setSettingsOpen(false);
+                }}
               >
-                Authorize Daily Slot
+                保存并重连
               </button>
             </div>
-            <div className="panel">
-              <h2>Enrolled Devices</h2>
-              <div className="card-list">
-                {deviceSlots.map((slot) => (
-                  <div key={slot.device_id} className="device-card">
-                    <div>
-                      <div className="entry-title">{slot.label}</div>
-                      <div className="entry-handle mono">
-                        {slot.kind} · {slot.allowed_compartments.join(',')}
-                      </div>
-                    </div>
-                    {slot.revoked ? (
-                      <span className="badge danger">REVOKED</span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn danger-ghost"
-                        onClick={() => void handleRevokeMobile(slot.device_id)}
-                      >
-                        Revoke & Rotate
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        )}
+          </div>
+        </div>
+      )}
 
-        {tab === 'import' && (
-          <section className="panel form-grid" aria-label="Import KeePassXC KDBX">
-            <h2>Import KeePassXC (.kdbx 3.1 / 4.0)</h2>
-            <input
-              type="file"
-              accept=".kdbx"
-              aria-label="Select KDBX file"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  void file.arrayBuffer().then((buf) => setKdbxB64(arrayBufferToBase64(buf)));
-                }
-              }}
-            />
-            <input
-              className="input"
-              type="password"
-              placeholder="KDBX Master Password"
-              value={kdbxPass}
-              onChange={(e) => setKdbxPass(e.target.value)}
-              aria-label="KDBX Master Password"
-            />
-            <div className="compartment-bar">
-              {(['daily', 'agent', 'critical'] as const).map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  className={`seg-btn ${kdbxTarget === c ? 'active' : ''} comp-${c}`}
-                  onClick={() => setKdbxTarget(c)}
-                >
-                  {c.toUpperCase()}
-                </button>
-              ))}
-            </div>
-            <button type="button" className="btn primary" onClick={() => void handleImportKdbx()}>
-              Import KDBX
-            </button>
-          </section>
-        )}
-
-        {tab === 'audit' && (
-          <section className="panel" aria-label="Hash-chained audit log">
-            <h2>Audit Trail</h2>
-            <div className="card-list">
-              {audit.map((ev) => (
-                <div key={ev.seq} className="device-card">
-                  <div>
-                    <div className="entry-title">
-                      #{ev.seq} {ev.action} · {ev.target}
-                    </div>
-                    <div className="entry-handle mono">
-                      {ev.actor} · {ev.timestamp} · {ev.entry_hash.slice(0, 16)}
-                    </div>
-                  </div>
-                  <span className={`badge ${ev.outcome === 'ok' ? 'ok' : 'danger'}`}>
-                    {ev.outcome.toUpperCase()}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-      </div>
+      {notice && (
+        <div className="toast" role="status">
+          {notice}
+        </div>
+      )}
     </div>
   );
 }
