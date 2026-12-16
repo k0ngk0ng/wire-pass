@@ -7,7 +7,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Mutex;
 use wire_pass_core::crypto::SecretKey;
 use wire_pass_core::device::EmergencyKit;
@@ -20,8 +24,56 @@ use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
 const DAEMON_BIND: &str = "127.0.0.1:47891";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct DesktopSettings {
+    global_summon_shortcut: String,
+    quick_pick_shortcut: String,
+    lock_shortcut: String,
+    new_entry_shortcut: String,
+    auto_lock_secs: u64,
+    clipboard_clear_secs: u64,
+    lock_on_screen_lock: bool,
+    lock_on_minimize: bool,
+    max_domains_per_5s: usize,
+    launch_at_login: bool,
+    minimize_to_tray_on_close: bool,
+    start_minimized: bool,
+    gen_password_length: usize,
+    gen_include_symbols: bool,
+    gen_passphrase_words: usize,
+    gen_passphrase_separator: String,
+    ssh_agent_enabled: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            global_summon_shortcut: "CommandOrControl+Shift+Space".to_string(),
+            quick_pick_shortcut: "CommandOrControl+K".to_string(),
+            lock_shortcut: "CommandOrControl+Shift+L".to_string(),
+            new_entry_shortcut: "CommandOrControl+N".to_string(),
+            auto_lock_secs: 900,
+            clipboard_clear_secs: 20,
+            lock_on_screen_lock: true,
+            lock_on_minimize: false,
+            max_domains_per_5s: 3,
+            launch_at_login: false,
+            minimize_to_tray_on_close: true,
+            start_minimized: false,
+            gen_password_length: 24,
+            gen_include_symbols: true,
+            gen_passphrase_words: 6,
+            gen_passphrase_separator: "-".to_string(),
+            ssh_agent_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct DesktopPrefs {
     vault_dir: String,
+    settings: DesktopSettings,
 }
 
 #[derive(Default)]
@@ -29,6 +81,8 @@ struct EmbeddedDaemonHolder {
     running_url: Option<String>,
     bearer_token: Option<String>,
     vault_dir: Option<String>,
+    ssh_agent_socket: Option<String>,
+    daemon: Option<Arc<Mutex<DaemonCore>>>,
 }
 
 struct ManagedDesktopState {
@@ -46,6 +100,8 @@ struct BootstrapResponse {
     secret_key_path: String,
     has_local_secret_key: bool,
     hostname: String,
+    ssh_agent_socket: String,
+    settings: DesktopSettings,
 }
 
 #[derive(Serialize)]
@@ -64,6 +120,13 @@ fn config_dir() -> PathBuf {
         .join("wire-pass")
 }
 
+fn runtime_dir() -> PathBuf {
+    dirs::runtime_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wire-pass")
+}
+
 fn prefs_path() -> PathBuf {
     config_dir().join("desktop.json")
 }
@@ -73,11 +136,11 @@ fn local_secret_key_path() -> PathBuf {
 }
 
 fn daemon_token_path() -> PathBuf {
-    dirs::runtime_dir()
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("wire-pass")
-        .join("daemon.token")
+    runtime_dir().join("daemon.token")
+}
+
+fn ssh_agent_socket_path() -> PathBuf {
+    runtime_dir().join("ssh-agent.sock")
 }
 
 fn detect_hostname() -> String {
@@ -132,40 +195,263 @@ fn write_restricted(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn save_prefs(vault_dir: &str) -> Result<(), String> {
-    let prefs = DesktopPrefs {
-        vault_dir: vault_dir.to_string(),
-    };
-    let text = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
+fn load_prefs() -> DesktopPrefs {
+    fs::read_to_string(prefs_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DesktopPrefs>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_prefs(prefs: &DesktopPrefs) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
     write_restricted(&prefs_path(), &text)
 }
 
-fn load_prefs() -> Option<DesktopPrefs> {
-    let raw = fs::read_to_string(prefs_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+fn save_vault_dir_pref(vault_dir: &str) -> Result<(), String> {
+    let mut prefs = load_prefs();
+    prefs.vault_dir = vault_dir.to_string();
+    write_prefs(&prefs)
+}
+
+fn dispatch_window_event(app: &tauri::AppHandle, event_name: &str, focus_window: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        if focus_window {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        let script = format!("window.dispatchEvent(new CustomEvent('{event_name}'));");
+        let _ = win.eval(&script);
+    }
+}
+
+fn lock_embedded_daemon(app: &tauri::AppHandle, reason: &str) {
+    let state = app.state::<ManagedDesktopState>();
+    let maybe_daemon = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.daemon.clone());
+    if let Some(daemon) = maybe_daemon {
+        if let Ok(mut d) = daemon.try_lock() {
+            d.lock(reason);
+        }
+        dispatch_window_event(app, "wirepass-state-changed", false);
+    }
+}
+
+fn apply_global_shortcut(app: &tauri::AppHandle, shortcut_str: &str) -> Result<(), String> {
+    let mgr = app.global_shortcut();
+    let _ = mgr.unregister_all();
+    let trimmed = shortcut_str.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: Shortcut = trimmed
+        .parse()
+        .map_err(|_| format!("快捷键格式无效：{trimmed}"))?;
+    mgr.register(parsed)
+        .map_err(|e| format!("无法注册全局快捷键（可能已被其他应用占用）：{e}"))
+}
+
+fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().ok_or_else(|| "无法定位用户目录".to_string())?;
+        let plist = home.join("Library/LaunchAgents/com.k0ngk0ng.wirepass.plist");
+        if !enabled {
+            if plist.exists() {
+                let _ = fs::remove_file(&plist);
+            }
+            return Ok(());
+        }
+        let program_path = exe
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|e| e == "app"))
+            .map(|app_bundle| {
+                app_bundle
+                    .join("Contents/MacOS/wire-pass-desktop")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| exe.to_string_lossy().into_owned());
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.k0ngk0ng.wirepass</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{program_path}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+        );
+        if let Some(parent) = plist.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&plist, xml).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        if enabled {
+            let val = format!("\"{}\"", exe.to_string_lossy());
+            let _ = Command::new("reg")
+                .args([
+                    "add", key, "/v", "WirePass", "/t", "REG_SZ", "/d", &val, "/f",
+                ])
+                .output();
+        } else {
+            let _ = Command::new("reg")
+                .args(["delete", key, "/v", "WirePass", "/f"])
+                .output();
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = dirs::home_dir().ok_or_else(|| "无法定位用户目录".to_string())?;
+        let desktop_file = home.join(".config/autostart/wirepass.desktop");
+        if !enabled {
+            if desktop_file.exists() {
+                let _ = fs::remove_file(&desktop_file);
+            }
+            return Ok(());
+        }
+        let body = format!(
+            "[Desktop Entry]\nType=Application\nName=WirePass\nExec={}\nX-GNOME-Autostart-enabled=true\n",
+            exe.to_string_lossy()
+        );
+        if let Some(parent) = desktop_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&desktop_file, body).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (enabled, exe);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_screen_locked() -> bool {
+    Command::new("ioreg")
+        .args(["-n", "Root", "-d1"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|text| text.contains("CGSSessionScreenIsLocked\" = Yes"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_screen_locked() -> bool {
+    false
+}
+
+fn spawn_screen_lock_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last_wall = SystemTime::now();
+        let mut was_locked = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            let now = SystemTime::now();
+            let jumped = now
+                .duration_since(last_wall)
+                .map(|d| d > Duration::from_secs(15))
+                .unwrap_or(false);
+            last_wall = now;
+
+            let prefs = load_prefs();
+            if !prefs.settings.lock_on_screen_lock {
+                was_locked = false;
+                continue;
+            }
+
+            let screen_locked = is_macos_screen_locked();
+            if jumped || (screen_locked && !was_locked) {
+                lock_embedded_daemon(&app, "screen_lock_or_sleep");
+            }
+            was_locked = screen_locked;
+        }
+    });
+}
+
+#[cfg(unix)]
+fn spawn_embedded_ssh_agent(socket_path: PathBuf, daemon: Arc<Mutex<DaemonCore>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+    if let Some(parent) = socket_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(listener) = tokio::net::UnixListener::bind(&socket_path) else {
+        return;
+    };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+    }
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let d_ref = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                while stream.read_exact(&mut len_buf).await.is_ok() {
+                    let msg_len = u32::from_be_bytes(len_buf) as usize;
+                    if msg_len == 0 || msg_len > 262_144 {
+                        break;
+                    }
+                    let mut body = vec![0u8; msg_len];
+                    if stream.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    let reply = {
+                        let mut d = d_ref.lock().await;
+                        wire_pass_daemon::ssh_agent::handle_ssh_agent_message(&mut d, &body)
+                            .unwrap_or_else(|_| {
+                                vec![wire_pass_daemon::ssh_agent::SSH_AGENT_FAILURE]
+                            })
+                    };
+                    let reply_len = (reply.len() as u32).to_be_bytes();
+                    if stream.write_all(&reply_len).await.is_err()
+                        || stream.write_all(&reply).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn start_embedded_daemon(
     state: &ManagedDesktopState,
     vault_dir: PathBuf,
     initial_unlock: Option<(String, SecretKey)>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let mut guard = state
         .holder
         .lock()
         .map_err(|_| "state lock poisoned".to_string())?;
     if let (Some(url), Some(tok)) = (&guard.running_url, &guard.bearer_token) {
         if guard.vault_dir.as_deref() == Some(vault_dir.to_string_lossy().as_ref()) {
-            return Ok((url.clone(), tok.clone()));
+            return Ok((
+                url.clone(),
+                tok.clone(),
+                guard.ssh_agent_socket.clone().unwrap_or_default(),
+            ));
         }
     }
 
-    let mut core = DaemonCore::new(
-        vault_dir.clone(),
-        DaemonConfig::default(),
-        Arc::new(NativeOsHitlApprover),
-    )
-    .map_err(|e| e.to_string())?;
+    let prefs = load_prefs();
+    let config = DaemonConfig {
+        warm_ttl_secs: prefs.settings.auto_lock_secs.clamp(30, 86_400),
+        max_distinct_domains_in_window: prefs.settings.max_domains_per_5s.clamp(2, 50),
+        ..DaemonConfig::default()
+    };
+
+    let mut core = DaemonCore::new(vault_dir.clone(), config, Arc::new(NativeOsHitlApprover))
+        .map_err(|e| e.to_string())?;
 
     if let Some((pw, sk)) = initial_unlock {
         core.unlock_warm(&pw, &sk, None)
@@ -177,8 +463,18 @@ fn start_embedded_daemon(
     let bearer_token = hex::encode(token_bytes);
     write_restricted(&daemon_token_path(), &bearer_token)?;
 
+    let ssh_sock_path = ssh_agent_socket_path();
+    let ssh_enabled = prefs.settings.ssh_agent_enabled;
+    let ssh_sock_str = if cfg!(unix) && ssh_enabled {
+        ssh_sock_path.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+
     let daemon_arc = Arc::new(Mutex::new(core));
     let sweep_arc = Arc::clone(&daemon_arc);
+    let ssh_arc = Arc::clone(&daemon_arc);
+    let state_arc = Arc::clone(&daemon_arc);
     let app_state = AppState {
         daemon: daemon_arc,
         bearer_token: Arc::new(bearer_token.clone()),
@@ -200,6 +496,13 @@ fn start_embedded_daemon(
                     d.check_idle_timeout();
                 }
             });
+
+            #[cfg(unix)]
+            if ssh_enabled {
+                spawn_embedded_ssh_agent(ssh_sock_path, ssh_arc);
+            }
+            #[cfg(not(unix))]
+            let _ = (ssh_sock_path, ssh_arc, ssh_enabled);
 
             let listener = match tokio::net::TcpListener::bind(DAEMON_BIND).await {
                 Ok(l) => l,
@@ -230,7 +533,9 @@ fn start_embedded_daemon(
     guard.running_url = Some(url.clone());
     guard.bearer_token = Some(bearer_token.clone());
     guard.vault_dir = Some(vault_dir.to_string_lossy().into_owned());
-    Ok((url, bearer_token))
+    guard.ssh_agent_socket = Some(ssh_sock_str.clone());
+    guard.daemon = Some(state_arc);
+    Ok((url, bearer_token, ssh_sock_str))
 }
 
 #[tauri::command]
@@ -245,11 +550,12 @@ fn bootstrap_desktop(
     let sk_path = local_secret_key_path();
     let has_local_secret_key = sk_path.exists();
     let hostname = detect_hostname();
+    let prefs = load_prefs();
 
-    if let Some(prefs) = load_prefs() {
+    if !prefs.vault_dir.trim().is_empty() {
         let path = PathBuf::from(&prefs.vault_dir);
         if path.join("manifest.json").exists() {
-            let (daemon_url, token) = start_embedded_daemon(&state, path, None)?;
+            let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(&state, path, None)?;
             return Ok(BootstrapResponse {
                 mode: "ready".to_string(),
                 daemon_url,
@@ -260,6 +566,8 @@ fn bootstrap_desktop(
                 secret_key_path: sk_path.to_string_lossy().into_owned(),
                 has_local_secret_key,
                 hostname,
+                ssh_agent_socket,
+                settings: prefs.settings,
             });
         }
     }
@@ -277,6 +585,8 @@ fn bootstrap_desktop(
                 secret_key_path: sk_path.to_string_lossy().into_owned(),
                 has_local_secret_key,
                 hostname,
+                ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
+                settings: prefs.settings,
             });
         }
     }
@@ -291,7 +601,60 @@ fn bootstrap_desktop(
         secret_key_path: sk_path.to_string_lossy().into_owned(),
         has_local_secret_key,
         hostname,
+        ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
+        settings: prefs.settings,
     })
+}
+
+#[tauri::command]
+fn get_desktop_settings() -> DesktopSettings {
+    load_prefs().settings
+}
+
+#[tauri::command]
+fn save_desktop_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ManagedDesktopState>,
+    mut settings: DesktopSettings,
+) -> Result<DesktopSettings, String> {
+    settings.auto_lock_secs = settings.auto_lock_secs.clamp(30, 86_400);
+    settings.clipboard_clear_secs = settings.clipboard_clear_secs.clamp(5, 300);
+    settings.max_domains_per_5s = settings.max_domains_per_5s.clamp(2, 50);
+    settings.gen_password_length = settings.gen_password_length.clamp(12, 64);
+    settings.gen_passphrase_words = settings.gen_passphrase_words.clamp(4, 10);
+
+    let prev = load_prefs();
+    if prev.settings.global_summon_shortcut != settings.global_summon_shortcut {
+        if let Err(err) = apply_global_shortcut(&app, &settings.global_summon_shortcut) {
+            let _ = apply_global_shortcut(&app, &prev.settings.global_summon_shortcut);
+            return Err(err);
+        }
+    }
+    if prev.settings.launch_at_login != settings.launch_at_login {
+        apply_launch_at_login(settings.launch_at_login)?;
+    }
+
+    let mut next_prefs = prev;
+    next_prefs.settings = settings.clone();
+    write_prefs(&next_prefs)?;
+
+    if let Ok(menu) = build_app_menu(&app, &settings) {
+        let _ = app.set_menu(menu);
+    }
+
+    if let Ok(guard) = state.holder.lock() {
+        if let Some(daemon) = &guard.daemon {
+            if let Ok(mut d) = daemon.try_lock() {
+                d.update_config(
+                    Some(settings.auto_lock_secs),
+                    Some(settings.max_domains_per_5s),
+                    false,
+                );
+            }
+        }
+    }
+
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -377,10 +740,10 @@ fn init_and_start_vault(
 
     let sk_path = local_secret_key_path();
     write_restricted(&sk_path, &kit.secret_key_formatted)?;
-    save_prefs(&path.to_string_lossy())?;
+    save_vault_dir_pref(&path.to_string_lossy())?;
 
     let sk = SecretKey::parse_formatted(&kit.secret_key_formatted).map_err(|e| e.to_string())?;
-    let (daemon_url, token) =
+    let (daemon_url, token, _ssh) =
         start_embedded_daemon(&state, path.clone(), Some((master_password, sk)))?;
 
     Ok(InitVaultResponse {
@@ -411,8 +774,9 @@ fn open_and_start_vault(
             .map_err(|_| "离线安全密钥格式无效，应以 WP- 开头".to_string())?;
         write_restricted(&sk_path, sk_str.trim())?;
     }
-    save_prefs(&path.to_string_lossy())?;
-    let (daemon_url, token) = start_embedded_daemon(&state, path.clone(), None)?;
+    save_vault_dir_pref(&path.to_string_lossy())?;
+    let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(&state, path.clone(), None)?;
+    let prefs = load_prefs();
     Ok(BootstrapResponse {
         mode: "ready".to_string(),
         daemon_url,
@@ -423,6 +787,8 @@ fn open_and_start_vault(
         secret_key_path: sk_path.to_string_lossy().into_owned(),
         has_local_secret_key: sk_path.exists(),
         hostname: detect_hostname(),
+        ssh_agent_socket,
+        settings: prefs.settings,
     })
 }
 
@@ -433,13 +799,168 @@ fn read_local_secret_key() -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+fn build_app_menu(
+    app: &tauri::AppHandle,
+    settings: &DesktopSettings,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let open_settings = MenuItemBuilder::with_id("open-settings", "设置…")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+    let mut qp_builder = MenuItemBuilder::with_id("quick-pick", "快速搜索复制");
+    if !settings.quick_pick_shortcut.trim().is_empty() {
+        qp_builder = qp_builder.accelerator(settings.quick_pick_shortcut.trim());
+    }
+    let open_quick_pick = qp_builder.build(app)?;
+
+    let mut new_builder = MenuItemBuilder::with_id("new-entry", "新建密码条目");
+    if !settings.new_entry_shortcut.trim().is_empty() {
+        new_builder = new_builder.accelerator(settings.new_entry_shortcut.trim());
+    }
+    let new_entry = new_builder.build(app)?;
+
+    let mut lock_builder = MenuItemBuilder::with_id("lock-vault", "锁定保险库");
+    if !settings.lock_shortcut.trim().is_empty() {
+        lock_builder = lock_builder.accelerator(settings.lock_shortcut.trim());
+    }
+    let lock_vault = lock_builder.build(app)?;
+
+    let app_submenu = SubmenuBuilder::new(app, "WirePass")
+        .item(&open_settings)
+        .separator()
+        .item(&open_quick_pick)
+        .item(&new_entry)
+        .item(&lock_vault)
+        .separator()
+        .item(&PredefinedMenuItem::hide(app, Some("隐藏 WirePass"))?)
+        .item(&PredefinedMenuItem::quit(app, Some("退出 WirePass"))?)
+        .build()?;
+
+    let edit_submenu = SubmenuBuilder::new(app, "编辑")
+        .item(&PredefinedMenuItem::undo(app, Some("撤销"))?)
+        .item(&PredefinedMenuItem::redo(app, Some("重做"))?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, Some("剪切"))?)
+        .item(&PredefinedMenuItem::copy(app, Some("拷贝"))?)
+        .item(&PredefinedMenuItem::paste(app, Some("粘贴"))?)
+        .item(&PredefinedMenuItem::select_all(app, Some("全选"))?)
+        .build()?;
+
+    MenuBuilder::new(app)
+        .item(&app_submenu)
+        .item(&edit_submenu)
+        .build()
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItemBuilder::with_id("tray-show", "打开 WirePass").build(app)?;
+    let quick_item = MenuItemBuilder::with_id("tray-quick-pick", "快速搜索复制").build(app)?;
+    let lock_item = MenuItemBuilder::with_id("tray-lock", "锁定保险库").build(app)?;
+    let settings_item = MenuItemBuilder::with_id("tray-settings", "设置…").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("tray-quit", "退出 WirePass").build(app)?;
+
+    let tray_menu = MenuBuilder::new(app)
+        .item(&show_item)
+        .item(&quick_item)
+        .item(&lock_item)
+        .separator()
+        .item(&settings_item)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&tray_menu)
+        .tooltip("WirePass")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+            "tray-quick-pick" => dispatch_window_event(app, "wirepass-summon", true),
+            "tray-lock" => lock_embedded_daemon(app, "tray_lock"),
+            "tray-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
+            "tray-quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     let _ = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        dispatch_window_event(app, "wirepass-summon", true);
+                    }
+                })
+                .build(),
+        )
         .manage(ManagedDesktopState {
             holder: StdMutex::new(EmbeddedDaemonHolder::default()),
         })
+        .setup(|app| {
+            let handle = app.handle();
+            let prefs = load_prefs();
+            if let Ok(menu) = build_app_menu(handle, &prefs.settings) {
+                let _ = app.set_menu(menu);
+            }
+            let _ = setup_tray(handle);
+            let _ = apply_global_shortcut(handle, &prefs.settings.global_summon_shortcut);
+            if prefs.settings.start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            spawn_screen_lock_watcher(handle.clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let prefs = load_prefs();
+                if prefs.settings.minimize_to_tray_on_close {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if prefs.settings.lock_on_minimize {
+                        lock_embedded_daemon(window.app_handle(), "window_hidden");
+                    }
+                }
+            }
+        })
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
+            "quick-pick" => dispatch_window_event(app, "wirepass-quick-pick", true),
+            "new-entry" => dispatch_window_event(app, "wirepass-new-entry", true),
+            "lock-vault" => dispatch_window_event(app, "wirepass-lock", false),
+            _ => {}
+        })
         .invoke_handler(tauri::generate_handler![
             bootstrap_desktop,
+            get_desktop_settings,
+            save_desktop_settings,
             pick_directory,
             init_and_start_vault,
             open_and_start_vault,

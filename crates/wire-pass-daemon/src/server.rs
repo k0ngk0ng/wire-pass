@@ -149,6 +149,13 @@ pub struct ImportKdbxApiRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateConfigRequest {
+    pub warm_ttl_secs: Option<u64>,
+    pub max_distinct_domains_in_window: Option<usize>,
+    pub reset_circuit: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SyncMergeApiRequest {
     pub remote_dir: PathBuf,
 }
@@ -234,6 +241,7 @@ async fn local_cors_middleware(req: Request, next: Next) -> Response {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/status", get(handle_status))
+        .route("/v1/config", post(handle_update_config))
         .route("/v1/unlock", post(handle_unlock))
         .route("/v1/unlock/hardware", post(handle_hardware_unlock))
         .route("/v1/lock", post(handle_lock))
@@ -277,6 +285,21 @@ async fn handle_status(
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     let mut daemon = st.daemon.lock().await;
+    Ok(Json(daemon.status()))
+}
+
+async fn handle_update_config(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateConfigRequest>,
+) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    daemon.update_config(
+        req.warm_ttl_secs,
+        req.max_distinct_domains_in_window,
+        req.reset_circuit.unwrap_or(false),
+    );
     Ok(Json(daemon.status()))
 }
 

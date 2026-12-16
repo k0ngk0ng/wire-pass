@@ -7,6 +7,21 @@ export interface DaemonStatus {
   active_leases: number;
   audit_entries: number;
   vault_dir: string;
+  warm_ttl_secs?: number;
+  max_distinct_domains_in_window?: number;
+}
+
+export interface GenPassParams {
+  length?: number;
+  symbols?: boolean;
+  words?: number;
+  separator?: string;
+}
+
+export interface UpdateConfigParams {
+  warm_ttl_secs?: number;
+  max_distinct_domains_in_window?: number;
+  reset_circuit?: boolean;
 }
 
 export interface EntryMeta {
@@ -131,6 +146,13 @@ export class DaemonClient {
     return this.request<DaemonStatus>('/v1/status');
   }
 
+  updateConfig(params: UpdateConfigParams): Promise<DaemonStatus> {
+    return this.request<DaemonStatus>('/v1/config', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  }
+
   unlock(masterPassword: string, secretKey: string): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/unlock', {
       method: 'POST',
@@ -182,10 +204,25 @@ export class DaemonClient {
     });
   }
 
-  generatePassword(mode: 'password' | 'passphrase'): Promise<{ value: string }> {
+  generatePassword(
+    mode: 'password' | 'passphrase',
+    params?: GenPassParams
+  ): Promise<{ value: string }> {
     return this.request<{ value: string }>('/v1/tools/genpass', {
       method: 'POST',
-      body: JSON.stringify(mode === 'passphrase' ? { mode, words: 6, separator: '-' } : { mode, length: 24 })
+      body: JSON.stringify(
+        mode === 'passphrase'
+          ? {
+              mode,
+              words: params?.words ?? 6,
+              separator: params?.separator ?? '-'
+            }
+          : {
+              mode,
+              length: params?.length ?? 24,
+              symbols: params?.symbols ?? true
+            }
+      )
     });
   }
 

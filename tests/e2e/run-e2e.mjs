@@ -571,6 +571,19 @@ try {
       assert.equal(corsResp.status, 200);
       assert.equal(corsResp.headers.get('access-control-allow-origin'), uiOrigin);
 
+      const cfgResp = await fetch(`${daemonUrl}/v1/config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`
+        },
+        body: JSON.stringify({ warm_ttl_secs: 300, max_distinct_domains_in_window: 5 })
+      });
+      assert.equal(cfgResp.status, 200);
+      const cfgBody = await cfgResp.json();
+      assert.equal(cfgBody.warm_ttl_secs, 300);
+      assert.equal(cfgBody.max_distinct_domains_in_window, 5);
+
       const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
       if (fs.existsSync(chromePath)) {
         const uiUrl = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}`;
@@ -580,6 +593,7 @@ try {
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
         assert.ok(dom.includes('指纹设备'), 'Desktop Chinese navigation rendered');
+        assert.ok(dom.includes('设置'), 'Desktop Settings navigation item rendered');
         assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state from wire-passd');
         assert.ok(dom.includes('GitHub Web'), 'Desktop UI rendered decrypted Daily index entry');
 

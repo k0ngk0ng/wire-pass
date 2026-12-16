@@ -33,9 +33,25 @@ import {
   TrashIcon,
   UploadIcon
 } from './icons';
+import {
+  DEFAULT_SETTINGS,
+  DesktopSettings,
+  SettingsPage,
+  formatShortcutDisplay,
+  matchesShortcut
+} from './settings';
 import { EmergencyKitDto, SetupWizard } from './wizard';
 
-type NavView = 'all' | 'daily' | 'agent' | 'critical' | 'biometrics' | 'mobile' | 'import' | 'audit';
+type NavView =
+  | 'all'
+  | 'daily'
+  | 'agent'
+  | 'critical'
+  | 'biometrics'
+  | 'mobile'
+  | 'import'
+  | 'audit'
+  | 'settings';
 
 interface TauriInvokeWindow {
   __TAURI_INTERNALS__?: {
@@ -53,6 +69,8 @@ interface BootstrapResponse {
   secret_key_path: string;
   has_local_secret_key: boolean;
   hostname: string;
+  ssh_agent_socket?: string;
+  settings?: DesktopSettings;
 }
 
 interface InitVaultResponse {
@@ -86,7 +104,8 @@ const ACTION_LABELS: Record<string, string> = {
   mobile_enroll: '授权手机设备',
   mobile_revoke: '吊销手机设备',
   bio_enroll: '绑定指纹设备',
-  kdbx_import: '导入 KeePassXC'
+  kdbx_import: '导入 KeePassXC',
+  config_update: '更新安全设置'
 };
 
 const MCP_SNIPPET = JSON.stringify(
@@ -184,9 +203,7 @@ export function App() {
   const [search, setSearch] = useState('');
   const [quickPickOpen, setQuickPickOpen] = useState(false);
   const [quickPickQuery, setQuickPickQuery] = useState('');
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [draftUrl, setDraftUrl] = useState(initial.url);
-  const [draftToken, setDraftToken] = useState(initial.token);
+  const [settings, setSettings] = useState<DesktopSettings>(DEFAULT_SETTINGS);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -216,6 +233,7 @@ export function App() {
 
   const [wizardOpen, setWizardOpen] = useState(initial.forceWizard);
   const [bootVaultDir, setBootVaultDir] = useState('');
+  const [sshAgentSocket, setSshAgentSocket] = useState('');
   const [suggestedDirs, setSuggestedDirs] = useState<string[]>([]);
   const [defaultHostname, setDefaultHostname] = useState('my-mac');
 
@@ -235,11 +253,13 @@ export function App() {
           setSuggestedDirs(boot.suggested_dirs ?? []);
           setHasLocalSecretKey(boot.has_local_secret_key);
           setDefaultHostname(boot.hostname || 'my-mac');
+          setSshAgentSocket(boot.ssh_agent_socket ?? '');
+          if (boot.settings) {
+            setSettings(boot.settings);
+          }
           if (boot.mode === 'ready' && boot.token) {
             setDaemonUrl(boot.daemon_url);
             setToken(boot.token);
-            setDraftUrl(boot.daemon_url);
-            setDraftToken(boot.token);
             setWizardOpen(false);
             if (boot.has_local_secret_key) {
               void tauri
@@ -255,20 +275,6 @@ export function App() {
     }
   }, [tauri, token]);
 
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setQuickPickOpen((prev) => !prev);
-      } else if (e.key === 'Escape') {
-        setQuickPickOpen(false);
-        setSettingsOpen(false);
-      }
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   const client = useMemo(() => new DaemonClient(daemonUrl, token), [daemonUrl, token]);
 
   const refreshAll = useCallback(async () => {
@@ -279,6 +285,19 @@ export function App() {
       setErrorMsg(null);
       const st = await client.status();
       setStatus(st);
+      if (typeof st.warm_ttl_secs === 'number') {
+        setSettings((prev) =>
+          prev.auto_lock_secs === st.warm_ttl_secs &&
+          (typeof st.max_distinct_domains_in_window !== 'number' ||
+            prev.max_domains_per_5s === st.max_distinct_domains_in_window)
+            ? prev
+            : {
+                ...prev,
+                auto_lock_secs: st.warm_ttl_secs ?? prev.auto_lock_secs,
+                max_domains_per_5s: st.max_distinct_domains_in_window ?? prev.max_domains_per_5s
+              }
+        );
+      }
       const [bios, slots, events] = await Promise.all([
         client.biometricDevices(),
         client.registeredSlots(),
@@ -373,9 +392,10 @@ export function App() {
     if (!secret) {
       return;
     }
+    const clearSecs = settings.clipboard_clear_secs;
     try {
-      await client.copyConcealed(secret, 20);
-      showToast('已复制密码 · 20 秒后自动清除');
+      await client.copyConcealed(secret, clearSecs);
+      showToast(`已复制密码 · ${clearSecs} 秒后自动清除`);
     } catch {
       await navigator.clipboard.writeText(secret);
       showToast('已复制密码');
@@ -401,7 +421,7 @@ export function App() {
     }
   }
 
-  async function handleLock() {
+  const handleLock = useCallback(async () => {
     try {
       await client.lock();
       setSelected(null);
@@ -414,6 +434,150 @@ export function App() {
       await refreshAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '锁定失败');
+    }
+  }, [client, refreshAll]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.target instanceof HTMLElement && e.target.classList.contains('shortcut-recorder')) {
+        return;
+      }
+      if (matchesShortcut(e, 'CommandOrControl+,')) {
+        e.preventDefault();
+        setWizardOpen(false);
+        setNav('settings');
+      } else if (!wizardOpen && matchesShortcut(e, settings.quick_pick_shortcut)) {
+        e.preventDefault();
+        setQuickPickOpen((prev) => !prev);
+      } else if (
+        !wizardOpen &&
+        status &&
+        !status.locked &&
+        matchesShortcut(e, settings.new_entry_shortcut)
+      ) {
+        e.preventDefault();
+        startCreateEntry();
+      } else if (
+        !wizardOpen &&
+        status &&
+        !status.locked &&
+        matchesShortcut(e, settings.lock_shortcut)
+      ) {
+        e.preventDefault();
+        void handleLock();
+      } else if (e.key === 'Escape') {
+        setQuickPickOpen(false);
+      }
+    }
+    function onSummon() {
+      setWizardOpen(false);
+      if (status && !status.locked) {
+        setQuickPickOpen(true);
+      } else {
+        setNav('all');
+      }
+    }
+    function onOpenSettings() {
+      setWizardOpen(false);
+      setNav('settings');
+    }
+    function onQuickPickEvent() {
+      setWizardOpen(false);
+      setQuickPickOpen((prev) => !prev);
+    }
+    function onNewEntryEvent() {
+      setWizardOpen(false);
+      if (status && !status.locked) {
+        startCreateEntry();
+      }
+    }
+    function onLockEvent() {
+      if (status && !status.locked) {
+        void handleLock();
+      }
+    }
+    function onStateChanged() {
+      void refreshAll();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('wirepass-summon', onSummon);
+    window.addEventListener('wirepass-open-settings', onOpenSettings);
+    window.addEventListener('wirepass-quick-pick', onQuickPickEvent);
+    window.addEventListener('wirepass-new-entry', onNewEntryEvent);
+    window.addEventListener('wirepass-lock', onLockEvent);
+    window.addEventListener('wirepass-state-changed', onStateChanged);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('wirepass-summon', onSummon);
+      window.removeEventListener('wirepass-open-settings', onOpenSettings);
+      window.removeEventListener('wirepass-quick-pick', onQuickPickEvent);
+      window.removeEventListener('wirepass-new-entry', onNewEntryEvent);
+      window.removeEventListener('wirepass-lock', onLockEvent);
+      window.removeEventListener('wirepass-state-changed', onStateChanged);
+    };
+  }, [
+    handleLock,
+    nav,
+    refreshAll,
+    settings.lock_shortcut,
+    settings.new_entry_shortcut,
+    settings.quick_pick_shortcut,
+    status,
+    wizardOpen
+  ]);
+
+  async function handleSaveSettings(next: DesktopSettings) {
+    try {
+      setErrorMsg(null);
+      if (tauri) {
+        const saved = await tauri.invoke<DesktopSettings>('save_desktop_settings', {
+          settings: next
+        });
+        setSettings(saved);
+      } else {
+        setSettings(next);
+      }
+      if (token) {
+        await client.updateConfig({
+          warm_ttl_secs: next.auto_lock_secs,
+          max_distinct_domains_in_window: next.max_domains_per_5s
+        });
+      }
+      showToast('设置已保存并生效');
+    } catch (err) {
+      setErrorMsg(typeof err === 'string' ? err : err instanceof Error ? err.message : '保存设置失败');
+    }
+  }
+
+  async function handleResetCircuit() {
+    if (!token) {
+      return;
+    }
+    try {
+      setErrorMsg(null);
+      await client.updateConfig({ reset_circuit: true });
+      await refreshAll();
+      showToast('已解除防收割熔断状态');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '解除熔断失败');
+    }
+  }
+
+  async function handlePreviewPassword(
+    mode: 'password' | 'passphrase',
+    s: DesktopSettings
+  ): Promise<string> {
+    try {
+      const res = await client.generatePassword(mode, {
+        length: s.gen_password_length,
+        symbols: s.gen_include_symbols,
+        words: s.gen_passphrase_words,
+        separator: s.gen_passphrase_separator
+      });
+      return res.value;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '生成预览失败');
+      return '';
     }
   }
 
@@ -472,7 +636,12 @@ export function App() {
 
   async function handleGenPass(mode: 'password' | 'passphrase') {
     try {
-      const res = await client.generatePassword(mode);
+      const res = await client.generatePassword(mode, {
+        length: settings.gen_password_length,
+        symbols: settings.gen_include_symbols,
+        words: settings.gen_passphrase_words,
+        separator: settings.gen_passphrase_separator
+      });
       setNewPass(res.value);
       setShowNewPass(true);
     } catch (err) {
@@ -628,8 +797,6 @@ export function App() {
     });
     setDaemonUrl(res.daemon_url);
     setToken(res.token);
-    setDraftUrl(res.daemon_url);
-    setDraftToken(res.token);
     setBootVaultDir(res.vault_dir);
     setSecretKey(res.emergency_kit.secret_key_formatted);
     setHasLocalSecretKey(true);
@@ -646,10 +813,12 @@ export function App() {
     });
     setDaemonUrl(res.daemon_url);
     setToken(res.token);
-    setDraftUrl(res.daemon_url);
-    setDraftToken(res.token);
     setBootVaultDir(res.vault_dir);
     setHasLocalSecretKey(res.has_local_secret_key);
+    setSshAgentSocket(res.ssh_agent_socket ?? '');
+    if (res.settings) {
+      setSettings(res.settings);
+    }
     if (sk) {
       setSecretKey(sk);
     } else if (res.has_local_secret_key) {
@@ -813,6 +982,15 @@ export function App() {
               <span className="nav-label">安全日志</span>
               <span className="nav-count">{audit.length}</span>
             </button>
+            <button
+              type="button"
+              className={`nav-item ${nav === 'settings' ? 'active' : ''}`}
+              aria-current={nav === 'settings' ? 'page' : undefined}
+              onClick={() => handleSelectNav('settings')}
+            >
+              <SettingsIcon size={15} />
+              <span className="nav-label">设置</span>
+            </button>
           </div>
         </nav>
 
@@ -837,19 +1015,6 @@ export function App() {
             <CompassIcon size={14} />
             <span>向导</span>
           </button>
-          <button
-            type="button"
-            className="foot-btn icon-only"
-            aria-label="连接设置"
-            title="连接设置"
-            onClick={() => {
-              setDraftUrl(daemonUrl);
-              setDraftToken(token);
-              setSettingsOpen(true);
-            }}
-          >
-            <SettingsIcon size={14} />
-          </button>
         </footer>
       </aside>
 
@@ -868,7 +1033,7 @@ export function App() {
           </div>
         )}
 
-        {!token && (
+        {!token && nav !== 'settings' && (
           <div className="center-stage">
             <section className="unlock-box">
               <div className="unlock-icon">
@@ -879,8 +1044,12 @@ export function App() {
                 <button type="button" className="btn primary" onClick={() => setWizardOpen(true)}>
                   打开设置向导
                 </button>
-                <button type="button" className="btn ghost" onClick={() => setSettingsOpen(true)}>
-                  手动连接
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => handleSelectNav('settings')}
+                >
+                  打开设置
                 </button>
               </div>
             </section>
@@ -967,7 +1136,7 @@ export function App() {
                     onClick={() => setQuickPickOpen(true)}
                     aria-label="快速复制"
                   >
-                    ⌘K
+                    {formatShortcutDisplay(settings.quick_pick_shortcut)}
                   </button>
                 </div>
                 <button
@@ -1794,6 +1963,28 @@ export function App() {
             </div>
           </section>
         )}
+        {nav === 'settings' && (
+          <SettingsPage
+            settings={settings}
+            isTauri={Boolean(tauri)}
+            vaultDir={status?.vault_dir || bootVaultDir}
+            sshAgentSocket={sshAgentSocket}
+            daemonUrl={daemonUrl}
+            token={token}
+            circuitTripped={Boolean(status?.circuit_tripped)}
+            activeLeases={leases.length}
+            onSaveSettings={handleSaveSettings}
+            onResetCircuit={handleResetCircuit}
+            onPreviewPassword={handlePreviewPassword}
+            onSaveConnection={(url, tok) => {
+              setDaemonUrl(url);
+              setToken(tok);
+              showToast('已更新本地服务连接');
+            }}
+            onOpenWizard={() => setWizardOpen(true)}
+            onCopyText={handleCopyPlain}
+          />
+        )}
       </main>
 
       {quickPickOpen && (
@@ -1809,7 +2000,7 @@ export function App() {
               <input
                 autoFocus
                 className="search-input"
-                placeholder="输入关键词，回车复制密码（20秒自动清除）..."
+                placeholder={`输入关键词，回车复制密码（${settings.clipboard_clear_secs}秒自动清除）...`}
                 value={quickPickQuery}
                 onChange={(e) => setQuickPickQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -1841,66 +2032,6 @@ export function App() {
                   </button>
                 ))
               )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {settingsOpen && (
-        <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
-          <div
-            className="modal-card"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-label="本地服务连接设置"
-          >
-            <div className="section-head">
-              <h2>连接设置</h2>
-              <button type="button" className="btn ghost" onClick={() => setSettingsOpen(false)}>
-                关闭
-              </button>
-            </div>
-            <div className="form-grid">
-              <div className="field-group">
-                <label className="field-label" htmlFor="cfg-url">
-                  本地守护进程地址
-                </label>
-                <input
-                  id="cfg-url"
-                  className="input mono"
-                  value={draftUrl}
-                  onChange={(e) => setDraftUrl(e.target.value)}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="cfg-tok">
-                  会话令牌 (Bearer Token)
-                </label>
-                <input
-                  id="cfg-tok"
-                  className="input mono"
-                  type="password"
-                  value={draftToken}
-                  onChange={(e) => setDraftToken(e.target.value)}
-                />
-              </div>
-              {status?.vault_dir && (
-                <div className="field-group">
-                  <span className="field-label">当前保险库路径</span>
-                  <code className="code-box mono">{status.vault_dir}</code>
-                </div>
-              )}
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  setDaemonUrl(draftUrl.trim());
-                  setToken(draftToken.trim());
-                  setSettingsOpen(false);
-                }}
-              >
-                保存并重连
-              </button>
             </div>
           </div>
         </div>

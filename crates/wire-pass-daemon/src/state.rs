@@ -64,6 +64,8 @@ pub struct DaemonStatus {
     pub active_leases: usize,
     pub audit_entries: usize,
     pub vault_dir: String,
+    pub warm_ttl_secs: u64,
+    pub max_distinct_domains_in_window: usize,
 }
 
 pub struct ResolvedProxyCredential {
@@ -158,6 +160,41 @@ impl DaemonCore {
         self.audit.record("daemon", "lock", reason, "ok");
     }
 
+    pub fn update_config(
+        &mut self,
+        warm_ttl_secs: Option<u64>,
+        max_distinct_domains: Option<usize>,
+        reset_circuit: bool,
+    ) {
+        if let Some(secs) = warm_ttl_secs {
+            self.config.warm_ttl_secs = secs.clamp(30, 86_400);
+        }
+        if let Some(limit) = max_distinct_domains {
+            let clamped = limit.clamp(2, 50);
+            self.config.max_distinct_domains_in_window = clamped;
+            self.rate_limiter = DomainRateLimiter::new(
+                self.config.max_distinct_domains_in_window,
+                Duration::from_secs(self.config.domain_window_secs),
+                self.config.max_browser_requests_in_window,
+            );
+        } else if reset_circuit {
+            self.rate_limiter.reset();
+        }
+        self.audit.record(
+            "admin",
+            "config_update",
+            &format!(
+                "warm_ttl_secs={},max_domains={}",
+                self.config.warm_ttl_secs, self.config.max_distinct_domains_in_window
+            ),
+            "ok",
+        );
+    }
+
+    pub fn set_warm_ttl_secs(&mut self, secs: u64) {
+        self.update_config(Some(secs), None, false);
+    }
+
     pub fn check_idle_timeout(&mut self) {
         if let Some(last) = self.last_activity {
             if last.elapsed() > Duration::from_secs(self.config.warm_ttl_secs) {
@@ -186,6 +223,8 @@ impl DaemonCore {
             active_leases: self.leases.len(),
             audit_entries: self.audit.events().len(),
             vault_dir: self.store.root_dir().to_string_lossy().into_owned(),
+            warm_ttl_secs: self.config.warm_ttl_secs,
+            max_distinct_domains_in_window: self.config.max_distinct_domains_in_window,
         }
     }
 
