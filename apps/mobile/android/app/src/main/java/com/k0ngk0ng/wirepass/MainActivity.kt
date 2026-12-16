@@ -9,9 +9,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 class MainActivity : Activity() {
-    private val pickTreeCode = 4091
+    private val pickDbCode = 4091
+    private val pickKeyCode = 4092
     private val keyWrapper = StrongBoxKeyWrapper()
-    private var vaultTreeUri: Uri? = null
+    private var dbFileUri: Uri? = null
+    private var keyFileUri: Uri? = null
     private lateinit var statusView: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -27,44 +29,64 @@ class MainActivity : Activity() {
             textSize = 24f
         }
         statusView = TextView(this).apply {
-            text = "Zero-Network · Daily Only · StrongBox"
+            text = "零网络权限 · 直接读写 OneDrive 标准 .kdbx · StrongBox"
         }
 
-        val pickBtn = Button(this).apply {
-            text = "Select OneDrive Vault (SAF)"
+        val pickDbBtn = Button(this).apply {
+            text = "选择 OneDrive 中的 .kdbx 数据库"
             setOnClickListener {
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                startActivityForResult(intent, pickTreeCode)
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                startActivityForResult(intent, pickDbCode)
             }
         }
 
-        val enrollBtn = Button(this).apply {
-            text = "Generate Device Enrollment"
+        val pickKeyBtn = Button(this).apply {
+            text = "附加本机 .keyx 密钥文件（可选）"
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                startActivityForResult(intent, pickKeyCode)
+            }
+        }
+
+        val quickUnlockBtn = Button(this).apply {
+            text = "启用 StrongBox 生物识别快速解锁"
             setOnClickListener {
                 keyWrapper.ensureKey()
-                val payload = WirePassFfi.generateEnrollment("android-device", "mobile_android")
-                statusView.text = payload.take(240)
+                statusView.text = "StrongBox 硬件密钥已就绪（零网络外发）"
             }
         }
 
         root.addView(title)
         root.addView(statusView)
-        root.addView(pickBtn)
-        root.addView(enrollBtn)
+        root.addView(pickDbBtn)
+        root.addView(pickKeyBtn)
+        root.addView(quickUnlockBtn)
         setContentView(root)
     }
 
     @Deprecated("Uses platform activity result for zero-dependency Activity shell")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == pickTreeCode && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-            vaultTreeUri = uri
-            statusView.text = "Linked SAF vault: $uri"
+        if (resultCode != RESULT_OK) {
+            return
+        }
+        val uri = data?.data ?: return
+        contentResolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        if (requestCode == pickDbCode) {
+            dbFileUri = uri
+            statusView.text = "已关联 .kdbx 数据库: $uri"
+        } else if (requestCode == pickKeyCode) {
+            keyFileUri = uri
+            statusView.text = "已附加本机密钥文件: $uri"
         }
     }
 }

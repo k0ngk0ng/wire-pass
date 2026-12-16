@@ -1,68 +1,44 @@
 import { useEffect, useState } from 'react';
-import { DetectedBiometricDevice } from './api';
+import {
+  BrowserIntegrationStatus,
+  CliAndSkillStatus,
+  DetectedBiometricDevice
+} from './api';
 import {
   BotIcon,
   CheckIcon,
-  CopyIcon,
-  DownloadIcon,
   EyeIcon,
   EyeOffIcon,
   FingerprintIcon,
   FolderIcon,
   GlobeIcon,
-  RefreshIcon,
-  ShieldIcon,
-  UploadIcon
+  KeyIcon,
+  ShieldIcon
 } from './icons';
-
-export interface EmergencyKitDto {
-  vault_id: string;
-  secret_key_formatted: string;
-  qr_svg: string;
-}
 
 export interface WizardProps {
   canDismiss: boolean;
-  hasLocalSecretKey: boolean;
-  initialVaultDir: string;
-  suggestedDirs: string[];
-  defaultDeviceLabel: string;
-  bioDevices: DetectedBiometricDevice[];
+  initialDbPath: string;
+  suggestedKdbxFiles: string[];
   isTauri: boolean;
-  onPickDirectory: () => Promise<string | null>;
-  onCreateVault: (
-    vaultDir: string,
+  bioDevices: DetectedBiometricDevice[];
+  browsers: BrowserIntegrationStatus[];
+  cliStatus: CliAndSkillStatus | null;
+  onPickKdbx: () => Promise<string | null>;
+  onSaveKdbx: () => Promise<string | null>;
+  onPickKeyfile: () => Promise<string | null>;
+  onGenerateKeyfile: () => Promise<string | null>;
+  onOpenKdbx: (dbPath: string, keyfilePath: string) => Promise<void>;
+  onCreateKdbx: (
+    dbPath: string,
+    keyfilePath: string,
     masterPassword: string,
-    deviceLabel: string
-  ) => Promise<EmergencyKitDto>;
-  onOpenVault: (vaultDir: string, secretKey: string) => Promise<void>;
-  onRescanBio: () => Promise<void>;
-  onCopyText: (text: string, label?: string) => Promise<void>;
-  onFinish: (openImport?: boolean) => void;
-}
-
-type WizardStep = 1 | 2 | 3 | 4;
-
-const MCP_SNIPPET = JSON.stringify(
-  {
-    mcpServers: {
-      wirepass: {
-        command: 'wire-pass',
-        args: ['mcp']
-      }
-    }
-  },
-  null,
-  2
-);
-
-function formatSuggestedLabel(dir: string): string {
-  if (dir.includes('OneDrive')) {
-    const parts = dir.split(/[/\\]/);
-    const od = parts.find((p) => p.startsWith('OneDrive')) ?? 'OneDrive';
-    return `${od} · WirePass`;
-  }
-  return '本机目录';
+    dbName: string
+  ) => Promise<void>;
+  onToggleBrowser: (browserId: string, enabled: boolean) => Promise<void>;
+  onInstallCli: () => Promise<void>;
+  onInstallSkill: () => Promise<void>;
+  onFinish: () => void;
 }
 
 function measureStrength(pw: string): { score: number; label: string } {
@@ -78,160 +54,84 @@ function measureStrength(pw: string): { score: number; label: string } {
   return { score, label: labels[score] ?? '强' };
 }
 
-function formatDriverLabel(driver: string): string {
-  switch (driver) {
-    case 'macos_touch_id':
-      return 'Touch ID';
-    case 'fido2_ctap_bio':
-      return 'USB FIDO2 指纹';
-    case 'usb_serial_moc':
-      return 'USB 串口指纹';
-    case 'windows_hello':
-      return 'Windows Hello';
-    case 'linux_fprintd':
-      return 'Linux 指纹';
-    default:
-      return driver;
-  }
-}
-
-function downloadEmergencyKitHtml(kit: EmergencyKitDto, vaultDir: string): void {
-  const html = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<title>WirePass Emergency Kit</title>
-<style>
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:680px;margin:40px auto;padding:24px;color:#0f172a}
-.box{border:2px solid #0f172a;border-radius:12px;padding:24px}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f1f5f9;padding:10px 12px;border-radius:8px;word-break:break-all;font-size:15px}
-.qr{margin:20px 0}
-.k{font-size:12px;color:#475569;margin-top:16px;margin-bottom:4px}
-</style>
-</head>
-<body>
-<div class="box">
-<h1>WirePass 离线急救卡</h1>
-<div class="k">Vault ID</div>
-<div class="mono">${kit.vault_id}</div>
-<div class="k">离线安全密钥 (Secret Key)</div>
-<div class="mono">${kit.secret_key_formatted}</div>
-<div class="k">同步目录</div>
-<div class="mono">${vaultDir}</div>
-<div class="qr">${kit.qr_svg}</div>
-</div>
-</body>
-</html>`;
-  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `WirePass-Emergency-Kit-${kit.vault_id.slice(0, 8)}.html`;
-  a.click();
-  URL.revokeObjectURL(url);
+function fileBasename(p: string): string {
+  const parts = p.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] ?? p;
 }
 
 export function SetupWizard({
   canDismiss,
-  hasLocalSecretKey,
-  initialVaultDir,
-  suggestedDirs,
-  defaultDeviceLabel,
-  bioDevices,
+  initialDbPath,
+  suggestedKdbxFiles,
   isTauri,
-  onPickDirectory,
-  onCreateVault,
-  onOpenVault,
-  onRescanBio,
-  onCopyText,
+  bioDevices,
+  browsers,
+  cliStatus,
+  onPickKdbx,
+  onSaveKdbx,
+  onPickKeyfile,
+  onGenerateKeyfile,
+  onOpenKdbx,
+  onCreateKdbx,
+  onToggleBrowser,
+  onInstallCli,
+  onInstallSkill,
   onFinish
 }: WizardProps) {
-  const [step, setStep] = useState<WizardStep>(1);
-  const [mode, setMode] = useState<'create' | 'open'>('create');
-  const [vaultDir, setVaultDir] = useState(initialVaultDir);
-  const [openSecretKey, setOpenSecretKey] = useState('');
-  const [deviceLabel, setDeviceLabel] = useState(defaultDeviceLabel || 'my-mac');
+  const [step, setStep] = useState<1 | 2>(1);
+  const [mode, setMode] = useState<'open' | 'create'>(
+    suggestedKdbxFiles.length > 0 ? 'open' : 'create'
+  );
+  const [dbPath, setDbPath] = useState(initialDbPath);
+  const [keyfilePath, setKeyfilePath] = useState('');
+  const [dbName, setDbName] = useState('WirePass');
   const [masterPass, setMasterPass] = useState('');
   const [confirmPass, setConfirmPass] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stepErr, setStepErr] = useState<string | null>(null);
-  const [kit, setKit] = useState<EmergencyKitDto | null>(null);
 
   useEffect(() => {
-    if (!vaultDir && initialVaultDir) {
-      setVaultDir(initialVaultDir);
+    if (!dbPath && initialDbPath) {
+      setDbPath(initialDbPath);
     }
-  }, [initialVaultDir, vaultDir]);
-
-  useEffect(() => {
-    if (defaultDeviceLabel && deviceLabel === 'my-mac') {
-      setDeviceLabel(defaultDeviceLabel);
-    }
-  }, [defaultDeviceLabel, deviceLabel]);
+  }, [dbPath, initialDbPath]);
 
   const strength = measureStrength(masterPass);
-  const steps: { id: WizardStep; title: string }[] = [
-    { id: 1, title: '同步目录' },
-    { id: 2, title: '主密码与急救卡' },
-    { id: 3, title: '指纹解锁' },
-    { id: 4, title: '浏览器与 AI' }
-  ];
 
-  async function handleBrowse() {
-    const picked = await onPickDirectory();
-    if (picked) {
-      setVaultDir(picked);
-    }
-  }
-
-  async function handleStep1Next() {
+  async function handleStep1Submit() {
     setStepErr(null);
-    if (!vaultDir.trim()) {
-      setStepErr('请选择或输入同步目录');
+    if (!dbPath.trim()) {
+      setStepErr('请选择或输入 .kdbx 数据库文件路径');
       return;
     }
-    if (mode === 'create') {
+    setBusy(true);
+    try {
+      if (mode === 'open') {
+        await onOpenKdbx(dbPath.trim(), keyfilePath.trim());
+      } else {
+        if (masterPass.length < 8) {
+          setStepErr('主密码至少需要 8 位字符');
+          return;
+        }
+        if (masterPass !== confirmPass) {
+          setStepErr('两次输入的主密码不一致');
+          return;
+        }
+        await onCreateKdbx(dbPath.trim(), keyfilePath.trim(), masterPass, dbName.trim());
+        setMasterPass('');
+        setConfirmPass('');
+      }
       setStep(2);
-      return;
-    }
-    setBusy(true);
-    try {
-      await onOpenVault(vaultDir.trim(), openSecretKey.trim());
-      setStep(3);
-      void onRescanBio();
     } catch (err) {
-      setStepErr(typeof err === 'string' ? err : err instanceof Error ? err.message : '打开失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleCreate() {
-    setStepErr(null);
-    if (masterPass.length < 8) {
-      setStepErr('主密码至少 8 位');
-      return;
-    }
-    if (masterPass !== confirmPass) {
-      setStepErr('两次输入的主密码不一致');
-      return;
-    }
-    setBusy(true);
-    try {
-      const created = await onCreateVault(vaultDir.trim(), masterPass, deviceLabel.trim());
-      setKit(created);
-      setMasterPass('');
-      setConfirmPass('');
-    } catch (err) {
-      setStepErr(typeof err === 'string' ? err : err instanceof Error ? err.message : '创建失败');
+      setStepErr(typeof err === 'string' ? err : err instanceof Error ? err.message : '操作失败');
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="wizard-screen" role="dialog" aria-label="WirePass 初始化向导">
+    <div className="wizard-screen" role="dialog" aria-label="WirePass 数据库引导">
       <div className="wizard-card">
         <header className="wizard-header">
           <div className="wizard-brand">
@@ -240,42 +140,38 @@ export function SetupWizard({
             </span>
             <div>
               <h1>WirePass</h1>
-              <span className="wizard-sub">本地零信任 · OneDrive 同步</span>
+              <span className="wizard-sub">标准 KeePass (.kdbx) · 与 KeePassXC 完全互通</span>
             </div>
           </div>
           {canDismiss && (
-            <button type="button" className="btn ghost" onClick={() => onFinish(false)}>
-              退出向导
+            <button type="button" className="btn ghost" onClick={onFinish}>
+              返回主界面
             </button>
           )}
         </header>
 
-        <nav className="stepper" aria-label="设置步骤">
-          {steps.map((s) => {
-            const done = step > s.id || (s.id === 2 && mode === 'open' && step > 2);
-            const active = step === s.id;
-            const clickable = canDismiss || s.id <= step;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                className={`step-pill ${active ? 'active' : ''} ${done ? 'done' : ''}`}
-                disabled={!clickable}
-                onClick={() => {
-                  if (clickable) {
-                    setStepErr(null);
-                    setStep(s.id);
-                    if (s.id === 3) {
-                      void onRescanBio();
-                    }
-                  }
-                }}
-              >
-                <span className="step-num">{done ? <CheckIcon size={12} /> : s.id}</span>
-                <span>{s.title}</span>
-              </button>
-            );
-          })}
+        <nav className="stepper two" aria-label="引导步骤">
+          <button
+            type="button"
+            className={`step-pill ${step === 1 ? 'active' : 'done'}`}
+            onClick={() => setStep(1)}
+          >
+            <span className="step-num">{step > 1 ? <CheckIcon size={12} /> : '1'}</span>
+            <span>选择或新建 .kdbx 数据库</span>
+          </button>
+          <button
+            type="button"
+            className={`step-pill ${step === 2 ? 'active' : ''}`}
+            disabled={!canDismiss && step < 2}
+            onClick={() => {
+              if (canDismiss || step === 2) {
+                setStep(2);
+              }
+            }}
+          >
+            <span className="step-num">2</span>
+            <span>一键启用浏览器、CLI 与 AI Skill</span>
+          </button>
         </nav>
 
         {stepErr && (
@@ -286,19 +182,7 @@ export function SetupWizard({
 
         {step === 1 && (
           <div className="wizard-body">
-            <div className="seg-pair" role="tablist" aria-label="初始化方式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'create'}
-                className={`seg-tab ${mode === 'create' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('create');
-                  setStepErr(null);
-                }}
-              >
-                新建保险库
-              </button>
+            <div className="seg-pair" role="tablist" aria-label="数据库操作">
               <button
                 type="button"
                 role="tab"
@@ -309,101 +193,132 @@ export function SetupWizard({
                   setStepErr(null);
                 }}
               >
-                打开已有保险库
+                打开已有 .kdbx（直接兼容 KeePassXC）
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'create'}
+                className={`seg-tab ${mode === 'create' ? 'active' : ''}`}
+                onClick={() => {
+                  setMode('create');
+                  setStepErr(null);
+                }}
+              >
+                新建 .kdbx 数据库
               </button>
             </div>
 
-            {suggestedDirs.length > 0 && (
-              <div className="chip-row" aria-label="推荐同步目录">
-                {suggestedDirs.map((dir) => (
+            {mode === 'open' && suggestedKdbxFiles.length > 0 && (
+              <div className="chip-row" aria-label="OneDrive 中发现的 .kdbx">
+                {suggestedKdbxFiles.map((file) => (
                   <button
-                    key={dir}
+                    key={file}
                     type="button"
-                    className={`dir-chip ${vaultDir === dir ? 'active' : ''}`}
-                    onClick={() => setVaultDir(dir)}
-                    title={dir}
+                    className={`dir-chip ${dbPath === file ? 'active' : ''}`}
+                    onClick={() => setDbPath(file)}
+                    title={file}
                   >
-                    <FolderIcon size={14} />
-                    <span>{formatSuggestedLabel(dir)}</span>
+                    <KeyIcon size={13} />
+                    <span>{fileBasename(file)}</span>
                   </button>
                 ))}
               </div>
             )}
 
             <div className="field-group">
-              <label className="field-label" htmlFor="wizard-dir">
-                同步文件夹
+              <label className="field-label" htmlFor="wiz-db">
+                .kdbx 数据库路径（建议放在 OneDrive 同步目录）
               </label>
               <div className="input-row">
                 <input
-                  id="wizard-dir"
+                  id="wiz-db"
                   className="input mono"
-                  placeholder="~/OneDrive/WirePass"
-                  value={vaultDir}
-                  onChange={(e) => setVaultDir(e.target.value)}
+                  placeholder="~/OneDrive/passwords.kdbx"
+                  value={dbPath}
+                  onChange={(e) => setDbPath(e.target.value)}
                 />
                 {isTauri && (
-                  <button type="button" className="btn ghost" onClick={() => void handleBrowse()}>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() =>
+                      void (mode === 'open' ? onPickKdbx() : onSaveKdbx()).then((p) => {
+                        if (p) setDbPath(p);
+                      })
+                    }
+                  >
                     <FolderIcon size={14} />
-                    <span>选择</span>
+                    <span>浏览</span>
                   </button>
                 )}
               </div>
             </div>
 
-            {mode === 'open' && !hasLocalSecretKey && (
-              <div className="field-group">
-                <label className="field-label" htmlFor="wizard-sk">
-                  离线安全密钥（可选，新电脑首次打开时填写）
-                </label>
+            <div className="field-group">
+              <label className="field-label" htmlFor="wiz-kf">
+                本机密钥文件 .keyx（可选，不上传 OneDrive，等效 1Password Secret Key）
+              </label>
+              <div className="input-row">
                 <input
-                  id="wizard-sk"
+                  id="wiz-kf"
                   className="input mono"
-                  type="password"
-                  placeholder="WP-XXXXX-XXXXX-..."
-                  value={openSecretKey}
-                  onChange={(e) => setOpenSecretKey(e.target.value)}
+                  placeholder="留空则仅使用主密码"
+                  value={keyfilePath}
+                  onChange={(e) => setKeyfilePath(e.target.value)}
                 />
+                {isTauri && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() =>
+                        void onPickKeyfile().then((p) => {
+                          if (p) setKeyfilePath(p);
+                        })
+                      }
+                    >
+                      选择
+                    </button>
+                    {mode === 'create' && (
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() =>
+                          void onGenerateKeyfile().then((p) => {
+                            if (p) setKeyfilePath(p);
+                          })
+                        }
+                      >
+                        生成 .keyx
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
-            )}
-
-            <div className="wizard-actions">
-              <span />
-              <button
-                type="button"
-                className="btn primary"
-                disabled={busy}
-                onClick={() => void handleStep1Next()}
-              >
-                {busy ? '正在打开...' : mode === 'create' ? '下一步' : '打开并继续'}
-              </button>
             </div>
-          </div>
-        )}
 
-        {step === 2 && (
-          <div className="wizard-body">
-            {!kit ? (
+            {mode === 'create' && (
               <>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="wizard-dev">
-                    当前设备名称
+                  <label className="field-label" htmlFor="wiz-name">
+                    数据库名称
                   </label>
                   <input
-                    id="wizard-dev"
+                    id="wiz-name"
                     className="input"
-                    value={deviceLabel}
-                    onChange={(e) => setDeviceLabel(e.target.value)}
+                    value={dbName}
+                    onChange={(e) => setDbName(e.target.value)}
                   />
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="wizard-pw">
+                  <label className="field-label" htmlFor="wiz-pw">
                     主密码（至少 8 位）
                   </label>
                   <div className="input-row">
                     <input
-                      id="wizard-pw"
+                      id="wiz-pw"
                       className="input"
                       type={showPass ? 'text' : 'password'}
                       placeholder="输入高强度主密码"
@@ -416,7 +331,7 @@ export function SetupWizard({
                       aria-label={showPass ? '隐藏密码' : '显示密码'}
                       onClick={() => setShowPass((v) => !v)}
                     >
-                      {showPass ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+                      {showPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
                     </button>
                   </div>
                   {masterPass && (
@@ -435,11 +350,11 @@ export function SetupWizard({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="wizard-pw2">
+                  <label className="field-label" htmlFor="wiz-pw2">
                     确认主密码
                   </label>
                   <input
-                    id="wizard-pw2"
+                    id="wiz-pw2"
                     className="input"
                     type={showPass ? 'text' : 'password'}
                     placeholder="再次输入主密码"
@@ -447,203 +362,100 @@ export function SetupWizard({
                     onChange={(e) => setConfirmPass(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
-                        void handleCreate();
+                        void handleStep1Submit();
                       }
                     }}
                   />
                 </div>
-
-                <div className="wizard-actions">
-                  <button type="button" className="btn ghost" onClick={() => setStep(1)}>
-                    上一步
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={busy}
-                    onClick={() => void handleCreate()}
-                  >
-                    {busy ? '正在创建...' : '创建保险库'}
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="kit-card">
-                  <img
-                    className="kit-qr"
-                    alt="急救卡二维码"
-                    width={152}
-                    height={152}
-                    src={`data:image/svg+xml;utf8,${encodeURIComponent(kit.qr_svg)}`}
-                  />
-                  <div className="kit-meta">
-                    <span className="badge ok">已保存本机离线密钥</span>
-                    <div className="kit-field">
-                      <span className="kv-k">保险库编号</span>
-                      <span className="mono">{kit.vault_id}</span>
-                    </div>
-                    <div className="kit-field">
-                      <span className="kv-k">离线安全密钥（请妥善备份，不同步至云端）</span>
-                      <code className="mono secret-box">{kit.secret_key_formatted}</code>
-                    </div>
-                    <div className="pill-row">
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        onClick={() => void onCopyText(kit.secret_key_formatted, '已复制离线安全密钥')}
-                      >
-                        <CopyIcon size={14} />
-                        <span>复制密钥</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        onClick={() => downloadEmergencyKitHtml(kit, vaultDir)}
-                      >
-                        <DownloadIcon size={14} />
-                        <span>下载急救卡</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="wizard-actions">
-                  <span />
-                  <button
-                    type="button"
-                    className="btn primary"
-                    onClick={() => {
-                      setStep(3);
-                      void onRescanBio();
-                    }}
-                  >
-                    已备份，下一步
-                  </button>
-                </div>
               </>
             )}
-          </div>
-        )}
-
-        {step === 3 && (
-          <div className="wizard-body">
-            <div className="section-head">
-              <div className="title-with-icon">
-                <FingerprintIcon size={18} />
-                <h2>已检测到的生物识别设备</h2>
-              </div>
-              <button type="button" className="btn ghost" onClick={() => void onRescanBio()}>
-                <RefreshIcon size={14} />
-                <span>重新扫描</span>
-              </button>
-            </div>
-
-            <div className="card-list">
-              {bioDevices.length === 0 ? (
-                <div className="empty-box">未检测到指纹设备，插入外置 USB 指纹仪后点击重新扫描</div>
-              ) : (
-                bioDevices.map((dev) => (
-                  <div key={dev.id} className="device-card">
-                    <div>
-                      <div className="entry-title">{dev.name}</div>
-                      <div className="entry-handle mono">{formatDriverLabel(dev.driver)}</div>
-                    </div>
-                    <div className="pill-row">
-                      <span className="badge ok">
-                        {dev.trust_boundary === 'hardware_crypto_bound' ? '硬件加密' : '外置门禁'}
-                      </span>
-                      {dev.supports_hmac_secret && <span className="badge">HMAC-SECRET</span>}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="cmd-bar">
-              <code className="mono">wire-pass bio enroll</code>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => void onCopyText('wire-pass bio enroll', '已复制录入命令')}
-              >
-                <CopyIcon size={14} />
-                <span>复制绑定命令</span>
-              </button>
-            </div>
 
             <div className="wizard-actions">
+              <span />
               <button
                 type="button"
-                className="btn ghost"
-                onClick={() => setStep(mode === 'create' ? 2 : 1)}
+                className="btn primary"
+                disabled={busy}
+                onClick={() => void handleStep1Submit()}
               >
-                上一步
-              </button>
-              <button type="button" className="btn primary" onClick={() => setStep(4)}>
-                下一步
+                {busy ? '正在处理...' : mode === 'open' ? '打开数据库并继续' : '创建 KDBX 4.0 并继续'}
               </button>
             </div>
           </div>
         )}
 
-        {step === 4 && (
+        {step === 2 && (
           <div className="wizard-body">
+            <div className="mini-card">
+              <div className="title-with-icon">
+                <GlobeIcon size={16} />
+                <h3>一键启用浏览器自动填充（全自动写入配置）</h3>
+              </div>
+              <div className="chip-row">
+                {browsers.slice(0, 4).map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    className={`dir-chip ${b.enabled ? 'active' : ''}`}
+                    onClick={() => void onToggleBrowser(b.id, !b.enabled)}
+                  >
+                    {b.enabled && <CheckIcon size={12} />}
+                    <span>{b.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="two-col">
               <div className="mini-card">
                 <div className="title-with-icon">
-                  <GlobeIcon size={16} />
-                  <h3>浏览器插件</h3>
+                  <BotIcon size={16} />
+                  <h3>CLI 与 AI Skill（无 MCP）</h3>
                 </div>
                 <div className="pill-row">
-                  <span className="badge">Chrome</span>
-                  <span className="badge">Edge</span>
-                  <span className="badge">Firefox</span>
-                  <span className="badge">Safari</span>
-                </div>
-                <div className="cmd-bar compact">
-                  <code className="mono">wire-pass install-nmh --auto</code>
                   <button
                     type="button"
-                    className="btn ghost icon-only"
-                    aria-label="复制浏览器宿主注册命令"
-                    onClick={() => void onCopyText('wire-pass install-nmh --auto', '已复制注册命令')}
+                    className={`btn ${cliStatus?.cli_installed ? 'ghost' : 'primary'} compact-btn`}
+                    onClick={() => void onInstallCli()}
                   >
-                    <CopyIcon size={14} />
+                    {cliStatus?.cli_installed ? 'CLI 已安装' : '一键安装 wirepass CLI'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${cliStatus?.skill_installed ? 'ghost' : 'primary'} compact-btn`}
+                    onClick={() => void onInstallSkill()}
+                  >
+                    {cliStatus?.skill_installed ? 'AI Skill 已安装' : '一键安装 AI Skill'}
                   </button>
                 </div>
               </div>
 
               <div className="mini-card">
                 <div className="title-with-icon">
-                  <BotIcon size={16} />
-                  <h3>AI 代理接入 (MCP)</h3>
+                  <FingerprintIcon size={16} />
+                  <h3>指纹快速解锁</h3>
                 </div>
-                <pre className="code-box mono">{MCP_SNIPPET}</pre>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => void onCopyText(MCP_SNIPPET, '已复制 MCP 配置')}
-                >
-                  <CopyIcon size={14} />
-                  <span>复制配置</span>
-                </button>
+                <div className="pill-row">
+                  {bioDevices.length === 0 ? (
+                    <span className="badge">未检测到指纹设备</span>
+                  ) : (
+                    bioDevices.map((d) => (
+                      <span key={d.id} className="badge ok">
+                        {d.name}
+                      </span>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
 
             <div className="wizard-actions">
-              <button type="button" className="btn ghost" onClick={() => setStep(3)}>
+              <button type="button" className="btn ghost" onClick={() => setStep(1)}>
                 上一步
               </button>
-              <div className="pill-row">
-                <button type="button" className="btn ghost" onClick={() => onFinish(true)}>
-                  <UploadIcon size={14} />
-                  <span>导入 KeePassXC</span>
-                </button>
-                <button type="button" className="btn primary" onClick={() => onFinish(false)}>
-                  进入 WirePass
-                </button>
-              </div>
+              <button type="button" className="btn primary" onClick={onFinish}>
+                进入 WirePass
+              </button>
             </div>
           </div>
         )}

@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { promisify } from 'node:util';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const RESULTS_DIR = path.join(ROOT, 'test-results');
 const BIN_EXT = process.platform === 'win32' ? '.exe' : '';
 const DAEMON_BIN = path.join(ROOT, 'target', 'debug', `wire-passd${BIN_EXT}`);
-const CLI_BIN = path.join(ROOT, 'target', 'debug', `wire-pass${BIN_EXT}`);
+const CLI_BIN = path.join(ROOT, 'target', 'debug', `wirepass${BIN_EXT}`);
+const MAC_KPXC_CLI = '/Applications/KeePassXC.app/Contents/MacOS/keepassxc-cli';
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -41,6 +42,15 @@ async function runCli(args, env = {}) {
     encoding: 'utf8'
   });
   return JSON.parse(stdout);
+}
+
+async function runCliText(args, env = {}) {
+  const { stdout } = await execFileAsync(CLI_BIN, args, {
+    cwd: ROOT,
+    env: { ...process.env, ...env },
+    encoding: 'utf8'
+  });
+  return stdout;
 }
 
 async function runCliExpectFail(args, env = {}) {
@@ -126,6 +136,21 @@ function runProcessWithStdin(bin, args, inputBuffer) {
   });
 }
 
+function findKeePassXcCli() {
+  if (fs.existsSync(MAC_KPXC_CLI)) {
+    return MAC_KPXC_CLI;
+  }
+  try {
+    const found = execFileSync('which', ['keepassxc-cli'], { encoding: 'utf8' }).trim();
+    if (found && fs.existsSync(found)) {
+      return found;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 const scenarios = [];
 
 async function scenario(name, fn) {
@@ -152,17 +177,17 @@ async function scenario(name, fn) {
 }
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wire-pass-e2e-'));
-const vaultDir = path.join(tmpDir, 'onedrive-vault');
-const secretKeyPath = path.join(tmpDir, 'local-secret.key');
-const emergencyKitPath = path.join(tmpDir, 'emergency-kit.json');
+const dbPath = path.join(tmpDir, 'WirePass.kdbx');
+const keyfilePath = path.join(tmpDir, 'local.keyx');
 const tokenFile = path.join(tmpDir, 'daemon.token');
 const sshAgentSock = path.join(tmpDir, 'ssh-agent.sock');
+const MASTER_PW = 'E2E-Master-Pass-2026!';
 
 let daemonProc = null;
 let targetApiServer = null;
 
 try {
-  await scenario('Build workspace binaries', async () => {
+  await scenario('Build workspace binaries (wire-passd, wirepass, wire_pass_ffi)', async () => {
     const cargoArgs =
       process.env.CI === 'true'
         ? ['build', '--workspace']
@@ -172,46 +197,50 @@ try {
       stdio: 'inherit'
     });
     assert.ok(fs.existsSync(DAEMON_BIN), 'wire-passd binary exists');
-    assert.ok(fs.existsSync(CLI_BIN), 'wire-pass binary exists');
+    assert.ok(fs.existsSync(CLI_BIN), 'wirepass binary exists');
     return { daemonBin: path.basename(DAEMON_BIN), cliBin: path.basename(CLI_BIN) };
   });
 
-  await scenario('Initialize sharded OneDrive vault & Emergency Kit', async () => {
+  await scenario('Initialize standard KDBX 4.0 database & KeePassXC .keyx v2 XML keyfile', async () => {
     const initRes = await runCli(
       [
         'init',
-        '--vault',
-        vaultDir,
-        '--device',
-        'e2e-mac',
-        '--master-password-env',
+        dbPath,
+        '--name',
+        'WirePass E2E',
+        '--keyfile',
+        keyfilePath,
+        '--password-env',
         'WP_MASTER',
-        '--secret-key-out',
-        secretKeyPath,
-        '--emergency-kit-out',
-        emergencyKitPath,
         '--fast-kdf'
       ],
-      { WP_MASTER: 'E2E-Master-Pass-2026!' }
+      { WP_MASTER: MASTER_PW }
     );
-    assert.equal(initRes.initialized, true);
-    assert.ok(fs.existsSync(path.join(vaultDir, 'manifest.json')));
-    const kit = JSON.parse(fs.readFileSync(emergencyKitPath, 'utf8'));
-    assert.ok(kit.qr_svg.includes('<svg'));
-    assert.ok(kit.secret_key_formatted.startsWith('WP-'));
-    return { vaultId: initRes.vault_id };
+    assert.equal(initRes.format, 'KDBX 4.0');
+    assert.ok(fs.existsSync(dbPath));
+    assert.ok(fs.existsSync(keyfilePath));
+    const keyfileXml = fs.readFileSync(keyfilePath, 'utf8');
+    assert.ok(keyfileXml.includes('<KeyFile>'));
+    assert.ok(keyfileXml.includes('<Version>2.0</Version>'));
+    const rawHeader = fs.readFileSync(dbPath);
+    assert.equal(rawHeader.readUInt32LE(0), 0x9aa2d903);
+    assert.equal(rawHeader.readUInt32LE(4), 0xb54bfb67);
+    assert.equal(rawHeader.readUInt16LE(10), 4);
+    return { dbBytes: rawHeader.length, keyfileFormat: 'KeePassXC XML 2.0' };
   });
 
   const daemonPort = await findFreePort();
   const daemonUrl = `http://127.0.0.1:${daemonPort}`;
   let bearerToken = '';
 
-  await scenario('Start wire-passd daemon, enforce auth, warm-unlock drops Critical', async () => {
+  await scenario('Start wire-passd on .kdbx + .keyx, enforce auth, unlock & save entry', async () => {
     daemonProc = spawn(
       DAEMON_BIN,
       [
-        '--vault',
-        vaultDir,
+        '--db',
+        dbPath,
+        '--keyfile',
+        keyfilePath,
         '--bind',
         `127.0.0.1:${daemonPort}`,
         '--token-file',
@@ -236,21 +265,21 @@ try {
         '--token-file',
         tokenFile,
         'unlock',
-        '--secret-key-file',
-        secretKeyPath,
-        '--master-password-env',
-        'WP_MASTER'
+        '--password-env',
+        'WP_MASTER',
+        '--keyfile',
+        keyfilePath
       ],
-      { WP_MASTER: 'E2E-Master-Pass-2026!' }
+      { WP_MASTER: MASTER_PW }
     );
     assert.equal(unlocked.locked, false);
-    assert.ok(unlocked.unlocked_compartments.includes('daily'));
-    assert.ok(unlocked.unlocked_compartments.includes('agent'));
-    assert.ok(!unlocked.unlocked_compartments.includes('critical'));
-    return { unlockedCompartments: unlocked.unlocked_compartments };
+    assert.equal(unlocked.db_name, 'WirePass E2E');
+    return { dbName: unlocked.db_name, quickSlots: unlocked.quick_unlock_slots.length };
   });
 
-  await scenario('AI Secret Broker run: env injection + raw/base64 stdout redaction', async () => {
+  let githubEntryUuid = '';
+
+  await scenario('AI CLI Secret Broker run: zero-plaintext list, env injection & redaction', async () => {
     const secretVal = 'wp_live_AI_SECRET_987654321';
     await runCli(
       [
@@ -258,22 +287,31 @@ try {
         daemonUrl,
         '--token-file',
         tokenFile,
-        'entry',
         'add',
-        '--compartment',
-        'agent',
+        '--group',
+        'AI 凭证',
         '--title',
         'Staging DB',
-        '--handle',
-        'vault://agent/staging-db',
+        '--username',
+        'app_user',
         '--password-env',
         'ITEM_SECRET',
-        '--allow-run-inject',
-        '--allowed-cmd',
-        'sh'
+        '--ai-run'
       ],
       { ITEM_SECRET: secretVal }
     );
+
+    const aiList = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'list',
+      '--ai-only'
+    ]);
+    assert.equal(aiList.length, 1);
+    assert.equal(aiList[0].reference, 'wp://AI 凭证/Staging DB');
+    assert.ok(!JSON.stringify(aiList).includes(secretVal), 'wirepass list must never output plaintext');
 
     const runRes = await runCli([
       '--daemon',
@@ -284,7 +322,7 @@ try {
       '--caller',
       'claude-code',
       '--env',
-      'DB_PASS=vault://agent/staging-db',
+      'DB_PASS=wp://AI 凭证/Staging DB',
       '--',
       'sh',
       '-c',
@@ -298,25 +336,10 @@ try {
       'base64 secret leaked'
     );
     assert.ok(runRes.redacted_count >= 2);
-
-    const blockedCritical = await runCliExpectFail([
-      '--daemon',
-      daemonUrl,
-      '--token-file',
-      tokenFile,
-      'run',
-      '--env',
-      'X=vault://critical/bank',
-      '--',
-      'sh',
-      '-c',
-      'echo hi'
-    ]);
-    assert.ok(blockedCritical.toLowerCase().includes('critical'));
-    return { redactedCount: runRes.redacted_count, stdoutPreview: runRes.stdout };
+    return { redactedCount: runRes.redacted_count, reference: aiList[0].reference };
   });
 
-  await scenario('AI Secret Broker proxy: header injection + prompt-injection exfil block', async () => {
+  await scenario('AI CLI Secret Broker proxy: header injection & prompt-injection exfil block', async () => {
     const apiSecret = 'ghp_WIREPASS_PROXY_TOKEN_2026';
     const receivedAuthHeaders = [];
     const apiPort = await findFreePort();
@@ -334,17 +357,14 @@ try {
         daemonUrl,
         '--token-file',
         tokenFile,
-        'entry',
         'add',
-        '--compartment',
-        'agent',
+        '--group',
+        'AI 凭证',
         '--title',
         'GitHub Staging API',
-        '--handle',
-        'vault://agent/github-api',
         '--password-env',
         'API_SECRET',
-        '--allow-proxy-inject',
+        '--ai-proxy',
         '--allowed-host',
         '127.0.0.1',
         '--inject-header',
@@ -359,8 +379,8 @@ try {
       '--token-file',
       tokenFile,
       'proxy',
-      '--handle',
-      'vault://agent/github-api',
+      '--entry',
+      'wp://AI 凭证/GitHub Staging API',
       '--method',
       'GET',
       '--url',
@@ -377,8 +397,8 @@ try {
       '--token-file',
       tokenFile,
       'proxy',
-      '--handle',
-      'vault://agent/github-api',
+      '--entry',
+      'wp://AI 凭证/GitHub Staging API',
       '--method',
       'POST',
       '--url',
@@ -388,61 +408,54 @@ try {
     return { injectedOnWire: true, echoedSecretRedacted: true, exfiltrationBlocked: true };
   });
 
-  await scenario('Live MCP JSON-RPC 2.0 server exposes handles & zero-plaintext tools', async () => {
-    const mcpLines = [
-      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
-      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: { name: 'list_credential_handles', arguments: {} }
-      })
-    ].join('\n') + '\n';
-
-    const res = await runProcessWithStdin(
-      CLI_BIN,
-      ['--daemon', daemonUrl, '--token-file', tokenFile, 'mcp'],
-      Buffer.from(mcpLines, 'utf8')
-    );
-    assert.equal(res.code, 0, res.stderr);
-    const replies = res.stdout
-      .toString('utf8')
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
-    assert.equal(replies.length, 3);
-    assert.equal(replies[0].result.serverInfo.name, 'wire-pass-mcp');
-    const handleText = replies[2].result.content[0].text;
-    assert.ok(handleText.includes('vault://agent/staging-db'));
-    assert.ok(!handleText.includes('wp_live_AI_SECRET_987654321'));
-    return { toolsCount: replies[1].result.tools.length };
+  await scenario('wirepass skill emits SKILL.md (zero MCP) & genpass works', async () => {
+    const skillText = await runCliText(['skill']);
+    assert.ok(skillText.includes('name: wirepass'));
+    assert.ok(skillText.includes('wirepass run'));
+    assert.ok(!skillText.includes('wire-pass mcp'));
+    const mcpFails = await runCliExpectFail(['mcp']);
+    assert.ok(mcpFails.length > 0);
+    const gen = await runCli(['genpass', '--length', '28']);
+    assert.equal(gen.value.length, 28);
+    const phrase = await runCli(['genpass', '--passphrase', '--words', '6']);
+    assert.equal(phrase.value.split('-').length, 6);
+    return { skillBytes: skillText.length, mcpRemoved: true, genpassLen: gen.value.length };
   });
 
-  await scenario('Browser NMH bridge: origin binding, gesture fill, and anti-harvesting lock', async () => {
+  await scenario('Browser NMH bridge: origin binding, gesture fill, TOTP & anti-harvesting lock', async () => {
     const dailyEntry = await runCli(
       [
         '--daemon',
         daemonUrl,
         '--token-file',
         tokenFile,
-        'entry',
         'add',
-        '--compartment',
-        'daily',
+        '--group',
+        '日常网站',
         '--title',
         'GitHub Web',
-        '--handle',
-        'vault://daily/github-web',
         '--username',
         'jason',
         '--password-env',
         'GH_PASS',
         '--url',
-        'https://github.com/login'
+        'https://github.com/login',
+        '--totp-env',
+        'GH_TOTP'
       ],
-      { GH_PASS: 'daily-web-password-456' }
+      { GH_PASS: 'daily-web-password-456', GH_TOTP: 'JBSWY3DPEHPK3PXP' }
     );
+    githubEntryUuid = dailyEntry.uuid;
+
+    const totpCli = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'totp',
+      'wp://日常网站/GitHub Web'
+    ]);
+    assert.equal(totpCli.code.length, 6);
 
     const clientPub = Buffer.alloc(32, 7).toString('base64');
     const nmhBatch = Buffer.concat([
@@ -451,13 +464,13 @@ try {
       encodeNativeMsg({
         op: 'fill_entry',
         origin: 'https://evil-phish.example',
-        entry_id: dailyEntry.id,
+        entry_id: githubEntryUuid,
         user_gesture_token: 'click-1'
       }),
       encodeNativeMsg({
         op: 'fill_entry',
         origin: 'https://github.com/login',
-        entry_id: dailyEntry.id,
+        entry_id: githubEntryUuid,
         user_gesture_token: 'click-2'
       }),
       encodeNativeMsg({ op: 'query_origin', origin: 'https://harvest-1.example' }),
@@ -480,6 +493,7 @@ try {
     assert.equal(msgs[2].code, 'origin_mismatch');
     assert.equal(msgs[3].status, 'fill_credential');
     assert.equal(msgs[3].password, 'daily-web-password-456');
+    assert.equal(msgs[3].totp.length, 6);
 
     const circuitTripped = msgs.some((m) => m.status === 'error' && m.code === 'circuit_tripped');
     assert.ok(circuitTripped, 'anti-harvesting circuit breaker must trip');
@@ -487,10 +501,212 @@ try {
     const postStatus = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'status']);
     assert.equal(postStatus.locked, true, 'daemon must auto-lock when circuit breaker trips');
     assert.equal(postStatus.circuit_tripped, true);
-    return { sasLength: msgs[0].sas_code.length, autoLockedAfterTrip: true };
+    return { sasLength: msgs[0].sas_code.length, totpVerified: true, autoLockedAfterTrip: true };
   });
 
-  await scenario('Biometric & macOS external fingerprint discovery + artifact verification', async () => {
+  await scenario('Bidirectional interoperability with official KeePassXC (.kdbx + .keyx)', async () => {
+    const kpxcCli = findKeePassXcCli();
+    if (!kpxcCli) {
+      return { skipped: 'keepassxc-cli not installed on this host' };
+    }
+
+    const showWirePass = await runProcessWithStdin(
+      kpxcCli,
+      [
+        'show',
+        '-q',
+        '-s',
+        '-k',
+        keyfilePath,
+        '-a',
+        'UserName',
+        '-a',
+        'Password',
+        dbPath,
+        '日常网站/GitHub Web'
+      ],
+      Buffer.from(`${MASTER_PW}\n`, 'utf8')
+    );
+    assert.equal(showWirePass.code, 0, showWirePass.stderr);
+    const lines = showWirePass.stdout.toString('utf8').trim().split(/\r?\n/);
+    assert.equal(lines[0], 'jason');
+    assert.equal(lines[1], 'daily-web-password-456');
+
+    const kpxcDb = path.join(tmpDir, 'kpxc-origin.kdbx');
+    const kpxcPass = 'KeePassXC-Interop-2026!';
+    const createRes = await runProcessWithStdin(
+      kpxcCli,
+      ['db-create', '-q', '-p', '-t', '100', kpxcDb],
+      Buffer.from(`${kpxcPass}\n${kpxcPass}\n`, 'utf8')
+    );
+    assert.equal(createRes.code, 0, createRes.stderr);
+
+    const addRes = await runProcessWithStdin(
+      kpxcCli,
+      ['add', '-q', '-u', 'alice', '--url', 'https://bank.example', '-p', kpxcDb, 'BankLogin'],
+      Buffer.from(`${kpxcPass}\nBankSecret-777\n`, 'utf8')
+    );
+    assert.equal(addRes.code, 0, addRes.stderr);
+
+    const secondPort = await findFreePort();
+    const secondUrl = `http://127.0.0.1:${secondPort}`;
+    const secondTokFile = path.join(tmpDir, 'daemon2.token');
+    const daemon2 = spawn(
+      DAEMON_BIN,
+      [
+        '--db',
+        kpxcDb,
+        '--bind',
+        `127.0.0.1:${secondPort}`,
+        '--token-file',
+        secondTokFile,
+        '--hitl',
+        'auto-approve'
+      ],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    try {
+      const tok2 = await waitForFile(secondTokFile);
+      await waitForDaemon(secondUrl, tok2);
+      const u2 = await runCli(
+        [
+          '--daemon',
+          secondUrl,
+          '--token-file',
+          secondTokFile,
+          'unlock',
+          '--password-env',
+          'KPXC_PW'
+        ],
+        { KPXC_PW: kpxcPass }
+      );
+      assert.equal(u2.locked, false);
+
+      const list2 = await runCli([
+        '--daemon',
+        secondUrl,
+        '--token-file',
+        secondTokFile,
+        'list'
+      ]);
+      const bankItem = list2.find((e) => e.title === 'BankLogin');
+      assert.ok(bankItem, 'WirePass must read KeePassXC-created BankLogin entry');
+      assert.equal(bankItem.username, 'alice');
+
+      const detailResp = await fetch(`${secondUrl}/v1/entries/${bankItem.uuid}`, {
+        headers: { Authorization: `Bearer ${tok2}` }
+      });
+      const detail = await detailResp.json();
+      assert.equal(detail.password, 'BankSecret-777');
+
+      await runCli(
+        [
+          '--daemon',
+          secondUrl,
+          '--token-file',
+          secondTokFile,
+          'add',
+          '--group',
+          'Root',
+          '--title',
+          'WirePassAdded',
+          '--username',
+          'bob',
+          '--password-env',
+          'BOB_PW'
+        ],
+        { BOB_PW: 'AddedByWirePass-888' }
+      );
+    } finally {
+      daemon2.kill('SIGTERM');
+    }
+
+    const verifyBack = await runProcessWithStdin(
+      kpxcCli,
+      ['show', '-q', '-s', '-a', 'UserName', '-a', 'Password', kpxcDb, 'WirePassAdded'],
+      Buffer.from(`${kpxcPass}\n`, 'utf8')
+    );
+    assert.equal(verifyBack.code, 0, verifyBack.stderr);
+    const backLines = verifyBack.stdout.toString('utf8').trim().split(/\r?\n/);
+    assert.equal(backLines[0], 'bob');
+    assert.equal(backLines[1], 'AddedByWirePass-888');
+
+    const verifyOrig = await runProcessWithStdin(
+      kpxcCli,
+      ['show', '-q', '-s', '-a', 'Password', kpxcDb, 'BankLogin'],
+      Buffer.from(`${kpxcPass}\n`, 'utf8')
+    );
+    assert.equal(verifyOrig.code, 0, verifyOrig.stderr);
+    assert.equal(verifyOrig.stdout.toString('utf8').trim(), 'BankSecret-777');
+
+    return {
+      wirepassToKeepassxcVerified: true,
+      keepassxcToWirepassToKeepassxcVerified: true
+    };
+  });
+
+  await scenario('KeePassXC-style Quick Unlock (RAM hardware slot) + OneDrive 3-way merge', async () => {
+    await runCli(
+      [
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'unlock',
+        '--password-env',
+        'WP_MASTER',
+        '--keyfile',
+        keyfilePath
+      ],
+      { WP_MASTER: MASTER_PW }
+    );
+
+    const hwSecretHex = crypto.randomBytes(32).toString('hex');
+    const enrollResp = await fetch(`${daemonUrl}/v1/bio/quick-enroll`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        slot_id: 'e2e-external-fido2',
+        label: 'YubiKey Bio E2E',
+        provider: 'fido2_ctap_bio',
+        hardware_secret_hex: hwSecretHex
+      })
+    });
+    assert.equal(enrollResp.status, 200);
+
+    await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'lock']);
+    const locked = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'status']);
+    assert.equal(locked.locked, true);
+
+    const quick = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'unlock',
+      '--slot-id',
+      'e2e-external-fido2',
+      '--hardware-secret-hex',
+      hwSecretHex
+    ]);
+    assert.equal(quick.locked, false);
+
+    const mergeRes = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'merge'
+    ]);
+    assert.equal(typeof mergeRes.entries_added, 'number');
+
+    return { quickUnlockWithoutMasterPassword: true, mergeReport: mergeRes };
+  });
+
+  await scenario('Biometric discovery, Android zero-INTERNET & built artifacts check', async () => {
     const bioRes = await runCli(['bio', 'list']);
     assert.equal(bioRes.platform, process.platform === 'darwin' ? 'macos' : process.platform);
     assert.ok(Array.isArray(bioRes.devices));
@@ -515,6 +731,10 @@ try {
       fs.existsSync(path.join(ROOT, 'apps', 'desktop', 'dist', 'index.html')),
       'missing built desktop bundle'
     );
+    assert.ok(
+      fs.existsSync(path.join(ROOT, 'skills', 'wirepass', 'SKILL.md')),
+      'missing skills/wirepass/SKILL.md'
+    );
     return {
       detectedBiometrics: bioRes.devices.length,
       extensionTargets: ['chrome', 'edge', 'firefox', 'safari'],
@@ -522,22 +742,7 @@ try {
     };
   });
 
-  await scenario('Desktop UI renders live daemon state over localhost CORS', async () => {
-    await runCli(
-      [
-        '--daemon',
-        daemonUrl,
-        '--token-file',
-        tokenFile,
-        'unlock',
-        '--secret-key-file',
-        secretKeyPath,
-        '--master-password-env',
-        'WP_MASTER'
-      ],
-      { WP_MASTER: 'E2E-Master-Pass-2026!' }
-    );
-
+  await scenario('Desktop UI renders live KDBX daemon state & 2-step setup wizard', async () => {
     const uiPort = await findFreePort();
     const distDir = path.join(ROOT, 'apps', 'desktop', 'dist');
     const mimeTypes = {
@@ -592,10 +797,10 @@ try {
           ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', uiUrl],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(dom.includes('指纹设备'), 'Desktop Chinese navigation rendered');
-        assert.ok(dom.includes('设置'), 'Desktop Settings navigation item rendered');
-        assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state from wire-passd');
-        assert.ok(dom.includes('GitHub Web'), 'Desktop UI rendered decrypted Daily index entry');
+        assert.ok(dom.includes('.kdbx 分组'), 'Desktop KDBX group tree rendered');
+        assert.ok(dom.includes('设置'), 'Desktop Settings navigation rendered');
+        assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state');
+        assert.ok(dom.includes('GitHub Web'), 'Desktop UI rendered KDBX entry');
 
         const wizardUrl = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&wizard=1`;
         const { stdout: wizardDom } = await execFileAsync(
@@ -603,8 +808,8 @@ try {
           ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', wizardUrl],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(wizardDom.includes('同步目录'), 'First-run setup wizard step 1 rendered');
-        assert.ok(wizardDom.includes('主密码与急救卡'), 'First-run setup wizard step 2 rendered');
+        assert.ok(wizardDom.includes('.kdbx 数据库'), 'Wizard step 1 rendered');
+        assert.ok(wizardDom.includes('CLI 与 AI Skill'), 'Wizard step 2 rendered');
         return { corsVerified: true, headlessChromeDomVerified: true, setupWizardVerified: true };
       }
       return { corsVerified: true, headlessChromeDomVerified: false };
@@ -612,59 +817,6 @@ try {
       uiServer.closeAllConnections?.();
       uiServer.close();
     }
-  });
-
-  await scenario('Hardware slot enrollment unlocks daemon without master password', async () => {
-    const skFormatted = fs.readFileSync(secretKeyPath, 'utf8').trim();
-    const hwSaltHex = crypto.randomBytes(32).toString('hex');
-    const hwSecretHex = crypto.randomBytes(32).toString('hex');
-
-    const enrollResp = await fetch(`${daemonUrl}/v1/bio/enroll`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearerToken}`
-      },
-      body: JSON.stringify({
-        master_password: 'E2E-Master-Pass-2026!',
-        secret_key: skFormatted,
-        slot_id: 'e2e-external-fido2',
-        label: 'YubiKey Bio E2E',
-        provider: 'fido2_ctap_bio',
-        credential_id_b64: Buffer.from('cred-1').toString('base64'),
-        salt_hex: hwSaltHex,
-        hardware_secret_hex: hwSecretHex,
-        compartments: ['daily', 'agent']
-      })
-    });
-    assert.equal(enrollResp.status, 200);
-
-    await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'lock']);
-    const locked = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'status']);
-    assert.equal(locked.locked, true);
-
-    const hwUnlock = await fetch(`${daemonUrl}/v1/unlock/hardware`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${bearerToken}`
-      },
-      body: JSON.stringify({
-        slot_id: 'e2e-external-fido2',
-        hardware_secret_hex: hwSecretHex
-      })
-    });
-    assert.equal(hwUnlock.status, 200);
-    const hwStatus = await hwUnlock.json();
-    assert.equal(hwStatus.locked, false);
-    assert.ok(hwStatus.unlocked_compartments.includes('daily'));
-    assert.ok(!hwStatus.unlocked_compartments.includes('critical'));
-
-    const gen = await runCli(['genpass', '--length', '28']);
-    assert.equal(gen.value.length, 28);
-    const phrase = await runCli(['genpass', '--passphrase', '--words', '6']);
-    assert.equal(phrase.value.split('-').length, 6);
-    return { hardwareUnlockSucceeded: true, genpassLen: gen.value.length };
   });
 
   await scenario('Live OpenSSH Ed25519 SSH Agent socket lists & signs verified challenges', async () => {
@@ -681,14 +833,11 @@ try {
         daemonUrl,
         '--token-file',
         tokenFile,
-        'entry',
         'add',
-        '--compartment',
-        'agent',
+        '--group',
+        'AI 凭证',
         '--title',
         'E2E Deploy SSH',
-        '--handle',
-        'vault://agent/e2e-ssh',
         '--ssh-key-env',
         'SSH_SEED_B64'
       ],
@@ -775,7 +924,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# wire-pass E2E Verification Report',
+  '# WirePass v0.2.0 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

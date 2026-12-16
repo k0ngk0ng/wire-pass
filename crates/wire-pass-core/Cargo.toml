@@ -21,6 +21,7 @@ flate2.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+libc.workspace = true
 qrcode.workspace = true
 quick-xml.workspace = true
 rand.workspace = true

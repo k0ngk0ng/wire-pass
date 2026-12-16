@@ -315,6 +315,10 @@ pub fn unwrap_key_x25519(
     KeyBytes::from_slice(&raw)
 }
 
+pub fn extract_exact_origin(input: &str) -> Option<String> {
+    extract_domain_tokens(input).into_iter().next()
+}
+
 pub fn extract_domain_tokens(input: &str) -> Vec<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {

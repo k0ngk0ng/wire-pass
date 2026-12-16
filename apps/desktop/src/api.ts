@@ -1,55 +1,103 @@
-export type CompartmentId = 'daily' | 'agent' | 'critical';
+export interface AiEntryPolicy {
+  allow_run: boolean;
+  allow_proxy: boolean;
+  allowed_hosts: string[];
+  inject_header: string | null;
+  require_biometric: boolean;
+}
+
+export interface QuickUnlockSlotInfo {
+  slot_id: string;
+  label: string;
+  provider: string;
+  hardware_bound: boolean;
+}
 
 export interface DaemonStatus {
   locked: boolean;
-  unlocked_compartments: CompartmentId[];
+  db_path: string;
+  keyfile_path: string | null;
+  db_name: string;
+  entry_count: number;
+  group_count: number;
+  quick_unlock_slots: QuickUnlockSlotInfo[];
   circuit_tripped: boolean;
   active_leases: number;
   audit_entries: number;
-  vault_dir: string;
-  warm_ttl_secs?: number;
-  max_distinct_domains_in_window?: number;
+  warm_ttl_secs: number;
+  max_distinct_domains_in_window: number;
+  backup_before_save: boolean;
 }
 
-export interface GenPassParams {
-  length?: number;
-  symbols?: boolean;
-  words?: number;
-  separator?: string;
+export interface GroupNodeDto {
+  uuid: string;
+  name: string;
+  icon_id: number;
+  entry_count: number;
+  is_recycle_bin: boolean;
+  children: GroupNodeDto[];
 }
 
-export interface UpdateConfigParams {
-  warm_ttl_secs?: number;
-  max_distinct_domains_in_window?: number;
-  reset_circuit?: boolean;
-}
-
-export interface EntryMeta {
-  id: string;
-  compartment: CompartmentId;
-  kind: string;
+export interface EntrySummaryDto {
+  uuid: string;
+  group_uuid: string;
+  group_path: string;
+  reference: string;
   title: string;
-  handle: string;
+  username: string;
+  url: string;
   tags: string[];
-  tier: string;
-  revision: number;
+  has_totp: boolean;
+  has_ssh_key: boolean;
+  ai_policy: AiEntryPolicy;
+  updated_at: string;
+  history_count: number;
+  in_recycle_bin: boolean;
+}
+
+export interface HistoryItemDto {
+  title: string;
+  username: string;
+  password: string;
+  url: string;
   updated_at: string;
 }
 
-export interface EntryPayload {
-  username: string | null;
-  password: string | null;
+export interface EntryDetailDto {
+  uuid: string;
+  group_uuid: string;
+  group_path: string;
+  reference: string;
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+  tags: string[];
   totp_secret: string | null;
-  urls: string[];
-  notes: string | null;
-  ssh_private_key: string | null;
-  ai_policy: {
-    allow_run_inject: boolean;
-    allow_proxy_inject: boolean;
-    allowed_hosts: string[];
-    inject_header: string | null;
-    allowed_commands: string[];
-  };
+  totp_code: string | null;
+  totp_remaining_secs: number | null;
+  ssh_private_key_present: boolean;
+  custom_fields: Record<string, string>;
+  ai_policy: AiEntryPolicy;
+  created_at: string;
+  updated_at: string;
+  history: HistoryItemDto[];
+}
+
+export interface EntryMutationInput {
+  group_uuid?: string | null;
+  group_name?: string | null;
+  title: string;
+  username?: string | null;
+  password?: string | null;
+  url?: string | null;
+  notes?: string | null;
+  tags?: string[] | null;
+  totp_secret?: string | null;
+  ssh_private_key?: string | null;
+  custom_fields?: Record<string, string> | null;
+  ai_policy?: AiEntryPolicy | null;
 }
 
 export interface DetectedBiometricDevice {
@@ -66,40 +114,10 @@ export interface DetectedBiometricDevice {
   supports_on_chip_enroll: boolean;
 }
 
-export interface DeviceKeySlot {
-  device_id: string;
-  label: string;
-  kind: string;
-  allowed_compartments: CompartmentId[];
-  created_at: string;
-  revoked: boolean;
-}
-
-export interface HardwareFactorSlot {
-  slot_id: string;
-  label: string;
-  provider: string;
-  created_at: string;
-}
-
-export interface RegisteredSlotsResponse {
-  device_slots: DeviceKeySlot[];
-  hardware_slots: HardwareFactorSlot[];
-}
-
-export interface AgentHandleSummary {
-  handle: string;
-  title: string;
-  compartment: CompartmentId;
-  allow_run_inject: boolean;
-  allow_proxy_inject: boolean;
-  allowed_hosts: string[];
-}
-
 export interface AgentLease {
   lease_id: string;
   caller: string;
-  allowed_handles: string[];
+  allowed_entries: string[];
   expires_at: string;
   remaining_uses: number;
 }
@@ -112,6 +130,44 @@ export interface AuditEvent {
   target: string;
   outcome: string;
   entry_hash: string;
+}
+
+export interface MergeReport {
+  entries_added: number;
+  entries_updated: number;
+  entries_deleted: number;
+  groups_added: number;
+}
+
+export interface BrowserIntegrationStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  manifest_path: string;
+}
+
+export interface CliAndSkillStatus {
+  cli_installed: boolean;
+  cli_path: string;
+  cli_in_path: boolean;
+  bundled_exe: string;
+  skill_installed: boolean;
+  skill_paths: string[];
+  skill_content: string;
+}
+
+export interface GenPassParams {
+  length?: number;
+  symbols?: boolean;
+  words?: number;
+  separator?: string;
+}
+
+export interface UpdateConfigParams {
+  warm_ttl_secs?: number;
+  max_distinct_domains_in_window?: number;
+  backup_before_save?: boolean;
+  reset_circuit?: boolean;
 }
 
 export class DaemonClient {
@@ -153,12 +209,27 @@ export class DaemonClient {
     });
   }
 
-  unlock(masterPassword: string, secretKey: string): Promise<DaemonStatus> {
+  unlock(
+    masterPassword: string | null,
+    keyfilePath?: string | null,
+    enableQuickUnlock = true
+  ): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/unlock', {
       method: 'POST',
       body: JSON.stringify({
         master_password: masterPassword,
-        secret_key: secretKey
+        keyfile_path: keyfilePath || null,
+        enable_quick_unlock: enableQuickUnlock
+      })
+    });
+  }
+
+  quickUnlock(slotId: string, hardwareSecretHex?: string): Promise<DaemonStatus> {
+    return this.request<DaemonStatus>('/v1/unlock/quick', {
+      method: 'POST',
+      body: JSON.stringify({
+        slot_id: slotId,
+        hardware_secret_hex: hardwareSecretHex ?? null
       })
     });
   }
@@ -167,41 +238,60 @@ export class DaemonClient {
     return this.request<DaemonStatus>('/v1/lock', { method: 'POST' });
   }
 
-  listEntries(compartment: CompartmentId): Promise<EntryMeta[]> {
-    return this.request<EntryMeta[]>(`/v1/entries/${compartment}`);
+  listGroups(): Promise<GroupNodeDto> {
+    return this.request<GroupNodeDto>('/v1/groups');
   }
 
-  listCriticalJit(masterPassword: string, secretKey: string): Promise<EntryMeta[]> {
-    return this.request<EntryMeta[]>('/v1/entries/critical/list', {
+  createGroup(name: string, parentUuid?: string | null): Promise<GroupNodeDto> {
+    return this.request<GroupNodeDto>('/v1/groups', {
       method: 'POST',
-      body: JSON.stringify({ master_password: masterPassword, secret_key: secretKey })
+      body: JSON.stringify({ name, parent_uuid: parentUuid ?? null })
     });
   }
 
-  getEntry(compartment: CompartmentId, id: string): Promise<[EntryMeta, EntryPayload]> {
-    return this.request<[EntryMeta, EntryPayload]>(`/v1/entries/${compartment}/${id}`);
+  listEntries(includeRecycleBin = false): Promise<EntrySummaryDto[]> {
+    return this.request<EntrySummaryDto[]>(
+      `/v1/entries?include_recycle_bin=${includeRecycleBin ? 'true' : 'false'}`
+    );
   }
 
-  getCriticalJit(
-    id: string,
-    masterPassword: string,
-    secretKey: string
-  ): Promise<[EntryMeta, EntryPayload]> {
-    return this.request<[EntryMeta, EntryPayload]>(`/v1/entries/critical/${id}/jit`, {
+  getEntry(uuid: string): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}`);
+  }
+
+  createEntry(input: EntryMutationInput): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>('/v1/entries', {
       method: 'POST',
-      body: JSON.stringify({ master_password: masterPassword, secret_key: secretKey })
+      body: JSON.stringify(input)
     });
   }
 
-  deleteEntry(compartment: CompartmentId, id: string): Promise<void> {
-    return this.request<void>(`/v1/entries/${compartment}/${id}`, { method: 'DELETE' });
+  updateEntry(uuid: string, input: EntryMutationInput): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input)
+    });
   }
 
-  createEntry(payload: Record<string, unknown>): Promise<EntryMeta> {
-    return this.request<EntryMeta>('/v1/entries', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
+  deleteEntry(uuid: string, permanent = false): Promise<void> {
+    return this.request<void>(
+      `/v1/entries/${encodeURIComponent(uuid)}?permanent=${permanent ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  getEntryTotp(uuid: string): Promise<{ code: string; remaining_secs: number }> {
+    return this.request<{ code: string; remaining_secs: number }>(
+      `/v1/entries/${encodeURIComponent(uuid)}/totp`
+    );
+  }
+
+  mergeExternal(): Promise<MergeReport> {
+    return this.request<MergeReport>('/v1/database/merge', { method: 'POST' });
+  }
+
+  clearQuickUnlock(): Promise<void> {
+    return this.request<void>('/v1/bio/quick-clear', { method: 'POST' });
   }
 
   generatePassword(
@@ -233,64 +323,17 @@ export class DaemonClient {
     });
   }
 
-  importKdbx(
-    kdbxB64: string,
-    kdbxPassword: string,
-    compartment: CompartmentId,
-    keyfileB64?: string
-  ): Promise<{ imported: number }> {
-    return this.request<{ imported: number }>('/v1/import/kdbx', {
-      method: 'POST',
-      body: JSON.stringify({
-        kdbx_b64: kdbxB64,
-        kdbx_password: kdbxPassword,
-        keyfile_b64: keyfileB64 ?? null,
-        compartment
-      })
-    });
-  }
-
-  registeredSlots(): Promise<RegisteredSlotsResponse> {
-    return this.request<RegisteredSlotsResponse>('/v1/devices');
-  }
-
   biometricDevices(): Promise<DetectedBiometricDevice[]> {
     return this.request<DetectedBiometricDevice[]>('/v1/bio/devices');
   }
 
-  agentHandles(): Promise<AgentHandleSummary[]> {
-    return this.request<AgentHandleSummary[]>('/v1/agent/handles');
-  }
-
-  agentLeases(): Promise<AgentLease[]> {
-    return this.request<AgentLease[]>('/v1/agent/leases');
+  cliLeases(): Promise<AgentLease[]> {
+    return this.request<AgentLease[]>('/v1/cli/leases');
   }
 
   revokeLease(leaseId: string): Promise<void> {
-    return this.request<void>(`/v1/agent/leases/${encodeURIComponent(leaseId)}/revoke`, {
+    return this.request<void>(`/v1/cli/leases/${encodeURIComponent(leaseId)}/revoke`, {
       method: 'POST'
-    });
-  }
-
-  enrollMobile(
-    masterPassword: string,
-    secretKey: string,
-    enrollment: Record<string, unknown>
-  ): Promise<DeviceKeySlot> {
-    return this.request<DeviceKeySlot>('/v1/devices/enroll', {
-      method: 'POST',
-      body: JSON.stringify({
-        master_password: masterPassword,
-        secret_key: secretKey,
-        enrollment
-      })
-    });
-  }
-
-  revokeMobile(deviceId: string, masterPassword: string, secretKey: string): Promise<void> {
-    return this.request<void>(`/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
-      method: 'POST',
-      body: JSON.stringify({ master_password: masterPassword, secret_key: secretKey })
     });
   }
 

@@ -1423,3 +1423,82 @@ textarea {
 .toggle-switch.on .toggle-knob {
   transform: translateX(18px);
 }
+
+.stepper.two {
+  grid-template-columns: 1fr 1fr;
+}
+
+.group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.group-add-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+}
+
+.group-add-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.inline-group-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 6px;
+}
+
+.inline-group-add .input {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.group-item {
+  font-size: 12.5px;
+}
+
+.browser-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.totp-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.totp-code {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--ok);
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+select.input {
+  appearance: auto;
+  cursor: pointer;
+}

@@ -7,6 +7,12 @@ use wire_pass_ipc::error::IpcError;
 pub enum DaemonError {
     #[error("vault is locked")]
     VaultLocked,
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
     #[error("policy denied: {0}")]
     PolicyDenied(String),
     #[error("human approval denied")]

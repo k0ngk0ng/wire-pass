@@ -39,10 +39,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist-release
-          cp target/release/wire-pass${{ matrix.ext }} dist-release/
+          cp target/release/wirepass${{ matrix.ext }} dist-release/
           cp target/release/wire-passd${{ matrix.ext }} dist-release/
           cp target/release/${{ matrix.lib }} dist-release/
           cp crates/wire-pass-ffi/include/wire_pass_ffi.h dist-release/
+          cp skills/wirepass/SKILL.md dist-release/
           tar -czf wire-pass-${{ matrix.target }}.tar.gz -C dist-release .
       - uses: actions/upload-artifact@v4
         with:

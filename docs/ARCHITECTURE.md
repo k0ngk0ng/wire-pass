@@ -1,23 +1,26 @@
-# wire-pass Architecture & Threat Model
+# WirePass Architecture & Threat Model (v0.2.0)
 
 ## Workspace Layout
 
-- `crates/wire-pass-core`: Cryptography (`Argon2id`, `HKDF-SHA256`, `XChaCha20-Poly1305`, `Ed25519`, `X25519`), sharded atomic OneDrive storage, HLC conflict-free sync merge, RFC 6238 TOTP, KeePassXC `.kdbx` importer, Emergency Kit, and Mobile QR enrollment.
-- `crates/wire-pass-bio`: Cross-platform `UnlockProvider` layer supporting macOS Touch ID, external USB FIDO2 CTAP2 `hmac-secret` biometric keys, external USB-Serial Match-on-Chip modules (R503/R307/ZW101/AS608), Windows Hello, Linux `fprintd`, and signed challenge-response bridges.
+- `crates/wire-pass-core`: Standard KeePass `.kdbx` engine (reads KDBX 3.1 & 4.0, writes KDBX 4.0 with `AES-256-CBC` / `ChaCha20`, `Argon2id` / `Argon2d`, 1 MiB `HMAC-SHA256` blocks, `ChaCha20` inner random stream, nested groups, Entry History, Recycle Bin, custom attributes, atomic save with `.old.kdbx` backup, 3-way OneDrive UUID/timestamp merge), standard `.keyx` v2 XML keyfile engine, global zero-on-free allocator (`ZeroingSystemAlloc`), `mlock`, `PT_DENY_ATTACH` / `PR_SET_DUMPABLE=0` / `RLIMIT_CORE=0`, and RFC 6238 TOTP.
+- `crates/wire-pass-bio`: Cross-platform biometric & hardware unlock layer supporting macOS Touch ID, external USB FIDO2 CTAP2 `hmac-secret` biometric keys, external USB-Serial Match-on-Chip modules (R503/R307/ZW101/AS608), Windows Hello, and Linux `fprintd`.
 - `crates/wire-pass-ipc`: Ephemeral X25519 ECDH session framing with 6-digit SAS verification, replay protection, OS peer credential inspection, and multi-domain harvesting rate-limiter circuit breaker.
-- `crates/wire-pass-daemon` (`wire-passd`): 3-tier unlock state machine (`Locked` / `Warm` with `Critical` dropped to TTL=0 / JIT single-entry decrypt), AI Secret Broker (`run` + real-time redactor + `allowed_hosts` HTTP proxy), HITL approver, hash-chained audit log, and OS process memory hardening.
-- `crates/wire-pass-cli` (`wire-pass`): CLI, Native Messaging Host (`wire-pass nmh`), and MCP JSON-RPC 2.0 server (`wire-pass mcp`).
-- `crates/wire-pass-ffi`: C-ABI library for iOS and Android clients unlocking only the enrolled `daily` compartment without a master password.
-- `apps/desktop`: React + Vite + Tauri v2 desktop console.
-- `apps/browser-extension`: Unified Manifest V3 extension building for Chrome, Edge, Firefox, and Safari (plus Safari Swift `NSExtensionRequestHandling` handler).
-- `apps/mobile`: Zero-MasterPass iOS (SwiftUI + Secure Enclave + `ASCredentialProviderViewController`) and Android (Kotlin + StrongBox + `AutofillService` + zero `INTERNET` permission).
+- `crates/wire-pass-daemon` (`wire-passd`): KDBX-native security daemon with KeePassXC-style RAM-only Quick Unlock (`QuickUnlockStore`), concealed & SHA-256 hash-verified clipboard auto-clear, AI CLI Secret Broker (`run` + real-time raw/Base64/URL redaction + `allowed_hosts` HTTP proxy), embedded OpenSSH Ed25519 SSH Agent, and SHA-256 hash-chained audit log.
+- `crates/wire-pass-cli` (`wirepass`): First-class CLI, Native Messaging Host bridge (`wirepass nmh`), and built-in `SKILL.md` emitter (`wirepass skill`). Zero MCP.
+- `crates/wire-pass-ffi`: C-ABI library directly decrypting standard `.kdbx` (+ optional `.keyx`) files for open-source zero-network iOS and Android apps.
+- `skills/wirepass/SKILL.md`: Standard AI Agent Skill instructing coding agents to use `wirepass` CLI safely without ever requesting or printing plaintext passwords.
+- `apps/desktop`: Dual-mode React + Vite + Tauri v2 desktop app (`WirePass.app`, also acting as `wirepass` CLI when symlinked), featuring `NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE` anti-screen-capture, OS-wide idle (`IOHIDSystem HIDIdleTime`) + screen-lock auto-lock, system tray, 2-step setup wizard, and 1-click GUI installers for browsers, CLI, and AI Skill.
+- `apps/browser-extension`: Unified Manifest V3 extension building for Chrome, Edge, Firefox, and Safari.
+- `apps/mobile`: Open-source zero-network iOS (SwiftUI + Secure Enclave + `ASCredentialProviderViewController`) and Android (Kotlin + StrongBox + `AutofillService` + zero `INTERNET` permission) apps directly reading standard `.kdbx` + `.keyx`.
 
 ## Threat Model Matrix
 
-| Threat | Defense in wire-pass |
+| Threat | Defense in WirePass |
 | --- | --- |
-| OneDrive storage breach | Root key requires offline 256-bit `SecretKey` (+ optional hardware factor); per-entry files use opaque UUID names and 1024-byte bucket padding |
-| Master password captured on mobile or via keylogger | Offline `SecretKey` is never synced; mobile devices never accept master password and only receive `daily` CMK wrapped to Secure Enclave / StrongBox |
+| OneDrive storage breach | Standard KDBX 4.0 Argon2id encryption + optional local `.keyx` v2 XML keyfile (never synced to OneDrive, equivalent to 1Password Secret Key) |
+| Untrusted third-party mobile apps recording master password | Open-source, zero-network first-party iOS & Android apps (`AndroidManifest.xml` declares zero `INTERNET` permission); Quick Unlock wraps derived composite key inside Secure Enclave / StrongBox |
+| Cold-boot, swap, crash dump, debugger, or screen capture leaks | Global `ZeroingSystemAlloc` scrubs freed heap memory; `mlock` pins sensitive pages; `PT_DENY_ATTACH` / `PR_SET_DUMPABLE=0` / `RLIMIT_CORE=0` blocks debugger attach & core dumps; `NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE` hides window from screen capture |
+| Clipboard managers & lingering secrets | macOS `org.nspasteboard.ConcealedType`/`TransientType`/`AutoGeneratedType` & Windows Clipboard History exclusion; SHA-256 hash-verified auto-clear clears only if unchanged and immediately on lock |
 | Local malware spoofing browser extension channel | Ephemeral RAM-only `chrome.storage.session` keys, explicit user gesture tokens, exact origin verification, no bulk-export IPC API, >3 domains/5s circuit breaker auto-locks daemon |
-| AI agent leaking secrets to LLM context or Prompt Injection | `wire-pass run` scrubs raw, Base64, and URL-encoded secrets from stdout/stderr; `wire-pass proxy` enforces per-entry `allowed_hosts` allowlists; `critical` compartment is hard-blocked |
-| Cloud rollback or file swapping | Manifest signed by Ed25519 with monotonic `manifest_seq`; every entry AEAD binds `vault_id \|\| compartment \|\| entry_id \|\| revision` in AAD |
+| AI agent leaking secrets to LLM context or Prompt Injection | Zero MCP; `wirepass list --ai-only` never returns plaintext; `wirepass run` scrubs raw, Base64, and URL-encoded secrets from stdout/stderr; `wirepass proxy` enforces per-entry `allowed_hosts` allowlists |
+| OneDrive multi-device sync conflicts | Atomic write (temp file + `sync_all` + `.old.kdbx` backup + atomic rename) combined with automatic 3-way `.kdbx` UUID/timestamp merge preserving Entry History |

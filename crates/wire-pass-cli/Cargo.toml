@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [[bin]]
-name = "wire-pass"
+name = "wirepass"
 path = "src/main.rs"
 
 [dependencies]

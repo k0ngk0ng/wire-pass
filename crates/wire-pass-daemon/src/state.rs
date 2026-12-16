@@ -1,31 +1,33 @@
 use crate::audit::{AuditEvent, AuditLog};
 use crate::broker::{validate_proxy_target, InjectedEnvSecret};
+use crate::clipboard::clear_clipboard_if_ours;
 use crate::error::DaemonError;
 use crate::hitl::{ApprovalDecision, ApprovalRequest, HitlApprover};
+use crate::quick_unlock::{QuickUnlockSlotInfo, QuickUnlockStore};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use wire_pass_bio::platform::discover_all_biometric_devices;
 use wire_pass_bio::provider::DetectedBiometricDevice;
-use wire_pass_core::crypto::SecretKey;
-use wire_pass_core::device::MobileEnrollmentRequest;
-use wire_pass_core::kdbx::import_kdbx_bytes;
-use wire_pass_core::schema::{
-    AiPolicy, CompartmentId, DeviceKeySlot, EntryKind, EntryMeta, EntryPayload, HardwareFactorSlot,
-    NewEntry, SecurityTier, SyncReport,
+use wire_pass_core::kdbx::{file_sha256, open_kdbx_file, save_kdbx4_atomic};
+use wire_pass_core::kdbx_model::{
+    AiEntryPolicy, CompositeKey, KdbxDatabase, KdbxEntry, KdbxGroup, MergeReport,
 };
-use wire_pass_core::storage::{HardwareEnrollParams, VaultSession, VaultStore};
+use wire_pass_core::keyfile::load_keyfile;
+use wire_pass_core::schema::{CompartmentId, EntryKind, SecurityTier};
 use wire_pass_core::totp::{generate_totp, TotpAlgorithm};
 use wire_pass_ipc::error::IpcError;
 use wire_pass_ipc::limiter::DomainRateLimiter;
-use wire_pass_ipc::protocol::{
-    AgentHandleSummary, BrowserOriginCandidate, BrowserRequest, BrowserResponse,
-};
-use wire_pass_ipc::session::{EphemeralSession, PendingSession};
+use wire_pass_ipc::protocol::{BrowserOriginCandidate, BrowserRequest, BrowserResponse};
+use wire_pass_ipc::session::EphemeralSession;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone)]
@@ -34,6 +36,7 @@ pub struct DaemonConfig {
     pub max_distinct_domains_in_window: usize,
     pub domain_window_secs: u64,
     pub max_browser_requests_in_window: usize,
+    pub backup_before_save: bool,
 }
 
 impl Default for DaemonConfig {
@@ -43,6 +46,7 @@ impl Default for DaemonConfig {
             max_distinct_domains_in_window: 3,
             domain_window_secs: 5,
             max_browser_requests_in_window: 20,
+            backup_before_save: true,
         }
     }
 }
@@ -51,7 +55,7 @@ impl Default for DaemonConfig {
 pub struct AgentLease {
     pub lease_id: String,
     pub caller: String,
-    pub allowed_handles: Vec<String>,
+    pub allowed_entries: Vec<String>,
     pub expires_at: DateTime<Utc>,
     pub remaining_uses: u32,
 }
@@ -59,30 +63,115 @@ pub struct AgentLease {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub locked: bool,
-    pub unlocked_compartments: Vec<CompartmentId>,
+    pub db_path: String,
+    pub keyfile_path: Option<String>,
+    pub db_name: String,
+    pub entry_count: usize,
+    pub group_count: usize,
+    pub quick_unlock_slots: Vec<QuickUnlockSlotInfo>,
     pub circuit_tripped: bool,
     pub active_leases: usize,
     pub audit_entries: usize,
-    pub vault_dir: String,
     pub warm_ttl_secs: u64,
     pub max_distinct_domains_in_window: usize,
+    pub backup_before_save: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupNodeDto {
+    pub uuid: Uuid,
+    pub name: String,
+    pub icon_id: u32,
+    pub entry_count: usize,
+    pub is_recycle_bin: bool,
+    pub children: Vec<GroupNodeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntrySummaryDto {
+    pub uuid: Uuid,
+    pub group_uuid: Uuid,
+    pub group_path: String,
+    pub reference: String,
+    pub title: String,
+    pub username: String,
+    pub url: String,
+    pub tags: Vec<String>,
+    pub has_totp: bool,
+    pub has_ssh_key: bool,
+    pub ai_policy: AiEntryPolicy,
+    pub updated_at: DateTime<Utc>,
+    pub history_count: usize,
+    pub in_recycle_bin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryItemDto {
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub url: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntryDetailDto {
+    pub uuid: Uuid,
+    pub group_uuid: Uuid,
+    pub group_path: String,
+    pub reference: String,
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub url: String,
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub totp_secret: Option<String>,
+    pub totp_code: Option<String>,
+    pub totp_remaining_secs: Option<u64>,
+    pub ssh_private_key_present: bool,
+    pub custom_fields: BTreeMap<String, String>,
+    pub ai_policy: AiEntryPolicy,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub history: Vec<HistoryItemDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EntryMutationInput {
+    pub group_uuid: Option<Uuid>,
+    pub group_name: Option<String>,
+    pub title: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub url: Option<String>,
+    pub notes: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub totp_secret: Option<String>,
+    pub ssh_private_key: Option<String>,
+    pub custom_fields: Option<BTreeMap<String, String>>,
+    pub ai_policy: Option<AiEntryPolicy>,
 }
 
 pub struct ResolvedProxyCredential {
-    pub handle: String,
+    pub reference: String,
     pub allowed_hosts: Vec<String>,
     pub inject_header: String,
     pub secret_value: Zeroizing<String>,
 }
 
 pub struct DaemonCore {
-    store: VaultStore,
+    db_path: PathBuf,
+    keyfile_path: Option<PathBuf>,
     config: DaemonConfig,
     approver: Arc<dyn HitlApprover>,
-    warm_session: Option<VaultSession>,
+    open_db: Option<KdbxDatabase>,
+    active_composite: Option<CompositeKey>,
+    last_file_hash: Option<[u8; 32]>,
     last_activity: Option<Instant>,
+    quick_unlock: QuickUnlockStore,
     rate_limiter: DomainRateLimiter,
-    pending_browser_pairings: BTreeMap<String, (PendingSession, String, String)>,
+    pending_browser_pairings: BTreeMap<String, (EphemeralSession, String)>,
     paired_browser_sessions: BTreeMap<String, EphemeralSession>,
     leases: BTreeMap<String, AgentLease>,
     audit: AuditLog,
@@ -90,22 +179,32 @@ pub struct DaemonCore {
 
 impl DaemonCore {
     pub fn new(
-        vault_dir: PathBuf,
+        db_path: PathBuf,
+        keyfile_path: Option<PathBuf>,
         config: DaemonConfig,
         approver: Arc<dyn HitlApprover>,
     ) -> Result<Self, DaemonError> {
-        let store = VaultStore::open(&vault_dir)?;
+        if !db_path.exists() {
+            return Err(DaemonError::NotFound(format!(
+                "kdbx database not found: {}",
+                db_path.display()
+            )));
+        }
         let rate_limiter = DomainRateLimiter::new(
             config.max_distinct_domains_in_window,
             Duration::from_secs(config.domain_window_secs),
             config.max_browser_requests_in_window,
         );
         Ok(Self {
-            store,
+            db_path,
+            keyfile_path,
             config,
             approver,
-            warm_session: None,
+            open_db: None,
+            active_composite: None,
+            last_file_hash: None,
             last_activity: None,
+            quick_unlock: QuickUnlockStore::default(),
             rate_limiter,
             pending_browser_pairings: BTreeMap::new(),
             paired_browser_sessions: BTreeMap::new(),
@@ -114,64 +213,110 @@ impl DaemonCore {
         })
     }
 
-    pub fn store(&self) -> &VaultStore {
-        &self.store
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
-    pub fn unlock_warm(
+    pub fn unlock(
         &mut self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        hardware_secret: Option<&[u8]>,
+        master_password: Option<&str>,
+        keyfile_override: Option<&Path>,
+        enable_os_quick_unlock: bool,
     ) -> Result<(), DaemonError> {
-        let mut session =
-            self.store
-                .unlock_with_root(master_password, secret_key, hardware_secret)?;
-        session.drop_compartment(CompartmentId::Critical);
-        self.warm_session = Some(session);
+        let kf_path = keyfile_override.or(self.keyfile_path.as_deref());
+        let kf_bytes = match kf_path {
+            Some(p) => Some(load_keyfile(p)?),
+            None => None,
+        };
+        let composite = CompositeKey::from_credentials(master_password, kf_bytes.as_deref())?;
+        let (db, hash) = open_kdbx_file(&self.db_path, &composite)?;
+        if let Some(p) = keyfile_override {
+            self.keyfile_path = Some(p.to_path_buf());
+        }
+        if enable_os_quick_unlock {
+            let (slot_id, label, provider) = default_os_biometric_slot();
+            let _ = self
+                .quick_unlock
+                .enroll_os_biometric(slot_id, label, provider, &composite);
+        }
+        self.open_db = Some(db);
+        self.active_composite = Some(composite);
+        self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
-        self.audit
-            .record("user", "unlock_warm", "daily+agent", "ok");
+        self.audit.record("user", "unlock", "kdbx", "ok");
         Ok(())
     }
 
-    pub fn unlock_with_hardware_slot(
+    pub fn enroll_quick_unlock_hardware(
         &mut self,
         slot_id: &str,
+        label: &str,
+        provider: &str,
         hardware_secret: &[u8],
+    ) -> Result<QuickUnlockSlotInfo, DaemonError> {
+        let composite = self
+            .active_composite
+            .as_ref()
+            .ok_or(DaemonError::VaultLocked)?;
+        let info = self.quick_unlock.enroll_hardware_bound(
+            slot_id,
+            label,
+            provider,
+            composite,
+            hardware_secret,
+        )?;
+        self.audit.record("hardware", "bio_enroll", slot_id, "ok");
+        Ok(info)
+    }
+
+    pub fn unlock_quick(
+        &mut self,
+        slot_id: &str,
+        hardware_secret: Option<&[u8]>,
     ) -> Result<(), DaemonError> {
-        let mut session = self
-            .store
-            .unlock_with_hardware_slot(slot_id, hardware_secret)?;
-        session.drop_compartment(CompartmentId::Critical);
-        self.warm_session = Some(session);
+        let composite = match hardware_secret {
+            Some(sec) => self.quick_unlock.unlock_hardware_bound(slot_id, sec)?,
+            None => self.quick_unlock.unlock_os_biometric(slot_id)?,
+        };
+        let (db, hash) = open_kdbx_file(&self.db_path, &composite)?;
+        self.open_db = Some(db);
+        self.active_composite = Some(composite);
+        self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
         self.audit
-            .record("hardware", "unlock_hardware_slot", slot_id, "ok");
+            .record("biometric", "unlock_quick", slot_id, "ok");
         Ok(())
     }
 
     pub fn lock(&mut self, reason: &str) {
-        self.warm_session = None;
+        self.open_db = None;
+        self.active_composite = None;
         self.last_activity = None;
         self.leases.clear();
+        clear_clipboard_if_ours();
         self.audit.record("daemon", "lock", reason, "ok");
+    }
+
+    pub fn forget_quick_unlock(&mut self) {
+        self.quick_unlock.clear();
+        self.audit
+            .record("admin", "quick_unlock_clear", "all", "ok");
     }
 
     pub fn update_config(
         &mut self,
         warm_ttl_secs: Option<u64>,
         max_distinct_domains: Option<usize>,
+        backup_before_save: Option<bool>,
         reset_circuit: bool,
     ) {
         if let Some(secs) = warm_ttl_secs {
             self.config.warm_ttl_secs = secs.clamp(30, 86_400);
         }
         if let Some(limit) = max_distinct_domains {
-            let clamped = limit.clamp(2, 50);
-            self.config.max_distinct_domains_in_window = clamped;
+            self.config.max_distinct_domains_in_window = limit.clamp(2, 50);
             self.rate_limiter = DomainRateLimiter::new(
                 self.config.max_distinct_domains_in_window,
                 Duration::from_secs(self.config.domain_window_secs),
@@ -179,6 +324,9 @@ impl DaemonCore {
             );
         } else if reset_circuit {
             self.rate_limiter.reset();
+        }
+        if let Some(b) = backup_before_save {
+            self.config.backup_before_save = b;
         }
         self.audit.record(
             "admin",
@@ -191,10 +339,6 @@ impl DaemonCore {
         );
     }
 
-    pub fn set_warm_ttl_secs(&mut self, secs: u64) {
-        self.update_config(Some(secs), None, false);
-    }
-
     pub fn check_idle_timeout(&mut self) {
         if let Some(last) = self.last_activity {
             if last.elapsed() > Duration::from_secs(self.config.warm_ttl_secs) {
@@ -203,603 +347,310 @@ impl DaemonCore {
         }
     }
 
-    pub fn is_compartment_warm(&self, compartment: CompartmentId) -> bool {
-        self.warm_session
-            .as_ref()
-            .is_some_and(|s| s.has_compartment(compartment))
+    pub fn touch_activity(&mut self) {
+        if self.open_db.is_some() {
+            self.last_activity = Some(Instant::now());
+        }
     }
 
     pub fn status(&mut self) -> DaemonStatus {
         self.check_idle_timeout();
-        let unlocked = self
-            .warm_session
-            .as_ref()
-            .map(VaultSession::unlocked_compartments)
-            .unwrap_or_default();
+        let (db_name, entry_count, group_count) = match &self.open_db {
+            Some(db) => (
+                db.meta.database_name.clone(),
+                db.all_entries(false).len(),
+                count_groups(&db.root),
+            ),
+            None => (
+                self.db_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("WirePass")
+                    .to_string(),
+                0,
+                0,
+            ),
+        };
         DaemonStatus {
-            locked: self.warm_session.is_none(),
-            unlocked_compartments: unlocked,
+            locked: self.open_db.is_none(),
+            db_path: self.db_path.to_string_lossy().into_owned(),
+            keyfile_path: self
+                .keyfile_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            db_name,
+            entry_count,
+            group_count,
+            quick_unlock_slots: self.quick_unlock.list(),
             circuit_tripped: self.rate_limiter.is_tripped(),
             active_leases: self.leases.len(),
             audit_entries: self.audit.events().len(),
-            vault_dir: self.store.root_dir().to_string_lossy().into_owned(),
             warm_ttl_secs: self.config.warm_ttl_secs,
             max_distinct_domains_in_window: self.config.max_distinct_domains_in_window,
+            backup_before_save: self.config.backup_before_save,
         }
+    }
+
+    fn persist_with_merge(&mut self) -> Result<MergeReport, DaemonError> {
+        let mut report = MergeReport::default();
+        let composite = self
+            .active_composite
+            .as_ref()
+            .ok_or(DaemonError::VaultLocked)?
+            .clone();
+
+        if let Ok(disk_bytes) = fs::read(&self.db_path) {
+            let disk_hash = file_sha256(&disk_bytes);
+            if self.last_file_hash.is_some_and(|h| h != disk_hash) {
+                if let Ok((remote_db, _)) = open_kdbx_file(&self.db_path, &composite) {
+                    if let Some(db) = self.open_db.as_mut() {
+                        report = db.merge_from(&remote_db);
+                    }
+                }
+            }
+        }
+
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let new_hash = save_kdbx4_atomic(
+            &self.db_path,
+            db,
+            &composite,
+            self.config.backup_before_save,
+        )?;
+        self.last_file_hash = Some(new_hash);
+        Ok(report)
+    }
+
+    pub fn merge_external_changes(&mut self) -> Result<MergeReport, DaemonError> {
+        self.check_idle_timeout();
+        if self.open_db.is_none() {
+            return Err(DaemonError::VaultLocked);
+        }
+        let report = self.persist_with_merge()?;
+        self.touch_activity();
+        self.audit.record("sync", "kdbx_merge", "onedrive", "ok");
+        Ok(report)
+    }
+
+    pub fn list_groups(&mut self) -> Result<GroupNodeDto, DaemonError> {
+        self.check_idle_timeout();
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let bin_uuid = db.active_recycle_bin();
+        Ok(build_group_dto(&db.root, bin_uuid))
+    }
+
+    pub fn create_group(
+        &mut self,
+        name: &str,
+        parent_uuid: Option<Uuid>,
+    ) -> Result<GroupNodeDto, DaemonError> {
+        self.check_idle_timeout();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::InvalidRequest("empty group name".to_string()));
+        }
+        let new_group = KdbxGroup::new(trimmed);
+        let new_uuid = new_group.uuid;
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            let parent = match parent_uuid {
+                Some(pid) => db
+                    .root
+                    .find_group_mut(pid)
+                    .ok_or_else(|| DaemonError::NotFound(pid.to_string()))?,
+                None => &mut db.root,
+            };
+            parent.groups.push(new_group);
+        }
+        self.persist_with_merge()?;
+        self.touch_activity();
+        self.audit.record("admin", "group_create", trimmed, "ok");
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let created = db
+            .root
+            .find_group(new_uuid)
+            .ok_or_else(|| DaemonError::NotFound(new_uuid.to_string()))?;
+        Ok(build_group_dto(created, db.active_recycle_bin()))
     }
 
     pub fn list_entries(
         &mut self,
-        compartment: CompartmentId,
-    ) -> Result<Vec<EntryMeta>, DaemonError> {
+        include_recycle_bin: bool,
+    ) -> Result<Vec<EntrySummaryDto>, DaemonError> {
         self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        Ok(self.store.list_index(session, compartment)?)
-    }
-
-    pub fn put_entry(&mut self, new_entry: NewEntry) -> Result<EntryMeta, DaemonError> {
-        self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let meta = self.store.put_entry(session, new_entry)?;
-        self.last_activity = Some(Instant::now());
-        self.audit.record("admin", "put_entry", &meta.handle, "ok");
-        Ok(meta)
-    }
-
-    pub fn get_entry_admin(
-        &mut self,
-        compartment: CompartmentId,
-        id: Uuid,
-    ) -> Result<(EntryMeta, EntryPayload), DaemonError> {
-        self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let res = self.store.get_entry_jit(session, compartment, id)?;
-        self.last_activity = Some(Instant::now());
-        self.audit
-            .record("admin", "get_entry_jit", &res.0.handle, "ok");
-        Ok(res)
-    }
-
-    pub fn get_critical_entry_jit(
-        &mut self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        hardware_secret: Option<&[u8]>,
-        entry_id: Uuid,
-    ) -> Result<(EntryMeta, EntryPayload), DaemonError> {
-        let decision = self.approver.request_approval(&ApprovalRequest {
-            caller: "desktop".to_string(),
-            action: "critical_jit_read".to_string(),
-            target: entry_id.to_string(),
-            detail: "One-time critical compartment decryption (TTL=0)".to_string(),
-        });
-        if matches!(decision, ApprovalDecision::Deny) {
-            self.audit.record(
-                "desktop",
-                "critical_jit_read",
-                &entry_id.to_string(),
-                "denied",
-            );
-            return Err(DaemonError::ApprovalDenied);
-        }
-        let temp_session =
-            self.store
-                .unlock_with_root(master_password, secret_key, hardware_secret)?;
-        let result = self
-            .store
-            .get_entry_jit(&temp_session, CompartmentId::Critical, entry_id)?;
-        drop(temp_session);
-        self.audit
-            .record("desktop", "critical_jit_read", &result.0.handle, "ok");
-        Ok(result)
-    }
-
-    pub fn enroll_mobile_device(
-        &mut self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        hardware_secret: Option<&[u8]>,
-        req: &MobileEnrollmentRequest,
-    ) -> Result<DeviceKeySlot, DaemonError> {
-        let root_session =
-            self.store
-                .unlock_with_root(master_password, secret_key, hardware_secret)?;
-        let slot = self.store.enroll_mobile_device(&root_session, req)?;
-        self.audit
-            .record("admin", "enroll_mobile", &slot.device_id, "ok");
-        Ok(slot)
-    }
-
-    pub fn revoke_mobile_device(
-        &mut self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        hardware_secret: Option<&[u8]>,
-        device_id: &str,
-    ) -> Result<(), DaemonError> {
-        let root_session =
-            self.store
-                .unlock_with_root(master_password, secret_key, hardware_secret)?;
-        self.store
-            .revoke_device_and_rotate(&root_session, device_id)?;
-        self.lock("device_revoked_key_rotated");
-        self.audit.record("admin", "revoke_mobile", device_id, "ok");
-        Ok(())
-    }
-
-    pub fn enroll_hardware_slot(
-        &mut self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        hardware_secret: Option<&[u8]>,
-        params: &HardwareEnrollParams<'_>,
-    ) -> Result<HardwareFactorSlot, DaemonError> {
-        let root_session =
-            self.store
-                .unlock_with_root(master_password, secret_key, hardware_secret)?;
-        let slot = self.store.enroll_hardware_slot(&root_session, params)?;
-        self.audit
-            .record("admin", "enroll_hardware_slot", &slot.slot_id, "ok");
-        Ok(slot)
-    }
-
-    pub fn delete_entry(
-        &mut self,
-        compartment: CompartmentId,
-        id: Uuid,
-    ) -> Result<(), DaemonError> {
-        self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        self.store.delete_entry(session, compartment, id)?;
-        self.last_activity = Some(Instant::now());
-        self.audit
-            .record("admin", "delete_entry", &id.to_string(), "ok");
-        Ok(())
-    }
-
-    pub fn list_critical_index_jit(
-        &mut self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        hardware_secret: Option<&[u8]>,
-    ) -> Result<Vec<EntryMeta>, DaemonError> {
-        let temp_session =
-            self.store
-                .unlock_with_root(master_password, secret_key, hardware_secret)?;
-        let items = self
-            .store
-            .list_index(&temp_session, CompartmentId::Critical)?;
-        drop(temp_session);
-        self.audit
-            .record("desktop", "list_critical_jit", "critical", "ok");
-        Ok(items)
-    }
-
-    pub fn list_registered_slots(
-        &self,
-    ) -> Result<(Vec<DeviceKeySlot>, Vec<HardwareFactorSlot>), DaemonError> {
-        let manifest = self.store.verify_integrity(None)?;
-        Ok((
-            manifest.device_slots.clone(),
-            manifest.hardware_slots.clone(),
-        ))
-    }
-
-    pub fn import_kdbx(
-        &mut self,
-        kdbx_bytes: &[u8],
-        kdbx_password: &str,
-        keyfile: Option<&[u8]>,
-        compartment: CompartmentId,
-    ) -> Result<usize, DaemonError> {
-        self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let imported = import_kdbx_bytes(kdbx_bytes, kdbx_password, keyfile)?;
-        let mut count = 0usize;
-        for item in imported {
-            let slug: String = item
-                .title
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            self.store.put_entry(
-                session,
-                NewEntry {
-                    id: None,
-                    compartment,
-                    kind: EntryKind::Login,
-                    title: item.title,
-                    handle: format!("vault://{}/{slug}-{count}", compartment.as_str()),
-                    tags: if item.group.is_empty() {
-                        vec!["kdbx-import".to_string()]
-                    } else {
-                        vec!["kdbx-import".to_string(), item.group]
-                    },
-                    tier: if compartment == CompartmentId::Critical {
-                        SecurityTier::HardwareOnly
-                    } else {
-                        SecurityTier::Standard
-                    },
-                    payload: EntryPayload {
-                        username: Some(item.username),
-                        password: Some(item.password),
-                        totp_secret: item.totp_secret,
-                        urls: if item.url.is_empty() {
-                            vec![]
-                        } else {
-                            vec![item.url]
-                        },
-                        notes: if item.notes.is_empty() {
-                            None
-                        } else {
-                            Some(item.notes)
-                        },
-                        custom_fields: BTreeMap::new(),
-                        ssh_private_key: None,
-                        ai_policy: AiPolicy::default(),
-                    },
-                },
-            )?;
-            count += 1;
-        }
-        self.audit
-            .record("admin", "import_kdbx", &format!("count={count}"), "ok");
-        Ok(count)
-    }
-
-    pub fn merge_sync_dir(
-        &mut self,
-        remote_dir: &std::path::Path,
-    ) -> Result<SyncReport, DaemonError> {
-        self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let report = self.store.merge_sync_dir(session, remote_dir)?;
-        self.audit.record(
-            "admin",
-            "sync_merge",
-            &format!("merged={}", report.merged_entries),
-            "ok",
-        );
-        Ok(report)
-    }
-
-    pub fn list_ssh_identities(
-        &mut self,
-    ) -> Result<Vec<(ed25519_dalek::VerifyingKey, String)>, DaemonError> {
-        self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let mut out = Vec::new();
-        for comp in [CompartmentId::Agent, CompartmentId::Daily] {
-            if !session.has_compartment(comp) {
-                continue;
-            }
-            for meta in self.store.list_index(session, comp)? {
-                if meta.kind != EntryKind::SshKey {
-                    continue;
-                }
-                let (_, payload) = self.store.get_entry_jit(session, comp, meta.id)?;
-                if let Some(seed) = payload.ssh_private_key.as_deref() {
-                    if let Ok(sk) = crate::ssh_agent::signing_key_from_seed_str(seed) {
-                        out.push((sk.verifying_key(), meta.handle));
-                    }
-                }
-            }
-        }
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let bin_uuid = db.active_recycle_bin();
+        let out = db
+            .all_entries(include_recycle_bin)
+            .into_iter()
+            .map(|(entry, gid, path)| to_entry_summary(entry, gid, &path, bin_uuid == Some(gid)))
+            .collect();
         Ok(out)
     }
 
-    pub fn sign_ssh_challenge(
+    pub fn get_entry_detail(&mut self, uuid: Uuid) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let (entry, gid, path) = db
+            .root
+            .find_entry(uuid)
+            .ok_or_else(|| DaemonError::NotFound(uuid.to_string()))?;
+        let dto = to_entry_detail(entry, gid, &path);
+        self.touch_activity();
+        self.audit
+            .record("admin", "entry_read", &dto.reference, "ok");
+        Ok(dto)
+    }
+
+    pub fn create_entry(
         &mut self,
-        requested_blob: &[u8],
-        data: &[u8],
-    ) -> Result<[u8; 64], DaemonError> {
+        input: EntryMutationInput,
+    ) -> Result<EntryDetailDto, DaemonError> {
         self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        for comp in [CompartmentId::Agent, CompartmentId::Daily] {
-            if !session.has_compartment(comp) {
-                continue;
-            }
-            for meta in self.store.list_index(session, comp)? {
-                if meta.kind != EntryKind::SshKey {
-                    continue;
-                }
-                let (_, payload) = self.store.get_entry_jit(session, comp, meta.id)?;
-                if let Some(seed) = payload.ssh_private_key.as_deref() {
-                    if let Ok(sk) = crate::ssh_agent::signing_key_from_seed_str(seed) {
-                        let blob =
-                            crate::ssh_agent::openssh_ed25519_public_blob(&sk.verifying_key());
-                        if blob == requested_blob {
-                            let decision = self.approver.request_approval(&ApprovalRequest {
-                                caller: "ssh-agent".to_string(),
-                                action: "ssh_sign".to_string(),
-                                target: meta.handle.clone(),
-                                detail: format!("Sign SSH challenge ({} bytes)", data.len()),
-                            });
-                            if matches!(decision, ApprovalDecision::Deny) {
-                                self.audit
-                                    .record("ssh-agent", "ssh_sign", &meta.handle, "denied");
-                                return Err(DaemonError::ApprovalDenied);
-                            }
-                            let sig = crate::ssh_agent::sign_ed25519(&sk, data);
-                            self.last_activity = Some(Instant::now());
-                            self.audit
-                                .record("ssh-agent", "ssh_sign", &meta.handle, "ok");
-                            return Ok(sig);
-                        }
-                    }
-                }
-            }
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(DaemonError::InvalidRequest("title required".to_string()));
         }
-        Err(DaemonError::PolicyDenied(
-            "ssh identity not found".to_string(),
-        ))
+        let mut entry = KdbxEntry::new(title);
+        apply_mutation_fields(&mut entry, &input);
+        let entry_id = entry.uuid;
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            let target_gid = if let Some(gid) = input.group_uuid {
+                gid
+            } else if let Some(name) = input.group_name.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                db.ensure_group_by_name(name.trim())
+            } else {
+                db.root
+                    .groups
+                    .first()
+                    .map(|g| g.uuid)
+                    .unwrap_or(db.root.uuid)
+            };
+            let group = db
+                .root
+                .find_group_mut(target_gid)
+                .ok_or_else(|| DaemonError::NotFound(target_gid.to_string()))?;
+            group.entries.push(entry);
+        }
+        self.persist_with_merge()?;
+        self.touch_activity();
+        self.audit.record("admin", "entry_create", title, "ok");
+        self.get_entry_detail(entry_id)
     }
 
-    pub fn list_biometric_devices(&self) -> Vec<DetectedBiometricDevice> {
-        discover_all_biometric_devices()
+    pub fn update_entry(
+        &mut self,
+        uuid: Uuid,
+        input: EntryMutationInput,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            let max_hist = db.meta.history_max_items;
+            let entry = db
+                .root
+                .find_entry_mut(uuid)
+                .ok_or_else(|| DaemonError::NotFound(uuid.to_string()))?;
+            entry.push_history_snapshot(max_hist);
+            apply_mutation_fields(entry, &input);
+            entry.times.last_modification_time = Utc::now();
+        }
+        self.persist_with_merge()?;
+        self.touch_activity();
+        self.audit
+            .record("admin", "entry_update", &uuid.to_string(), "ok");
+        self.get_entry_detail(uuid)
     }
 
-    pub fn handle_browser_request(&mut self, request: BrowserRequest) -> BrowserResponse {
+    pub fn delete_entry(&mut self, uuid: Uuid, permanent: bool) -> Result<(), DaemonError> {
         self.check_idle_timeout();
-        match request {
-            BrowserRequest::PairStart {
-                client_pub_b64,
-                browser_name,
-            } => {
-                let (pending, server_pub_b64) = EphemeralSession::initiate();
-                let preview = EphemeralSession::initiate();
-                let _ = preview;
-                let pair_id = format!("pair-{}", Uuid::new_v4());
-                let temp_complete = EphemeralSession::initiate();
-                let _ = temp_complete;
-                let Ok(session) = pending.complete(&client_pub_b64, false) else {
-                    return BrowserResponse::Error {
-                        code: "invalid_key".to_string(),
-                        message: "invalid client public key".to_string(),
-                    };
-                };
-                let sas_code = session.sas_code().to_string();
-                let session_id = session.session_id().to_string();
-                self.paired_browser_sessions
-                    .insert(session_id.clone(), session);
-                self.audit
-                    .record(&browser_name, "browser_pair_start", &pair_id, "ok");
-                BrowserResponse::PairChallenge {
-                    session_id,
-                    server_pub_b64,
-                    sas_code,
-                }
-            }
-            BrowserRequest::PairConfirm {
-                session_id,
-                sas_code,
-            } => {
-                if let Some(sess) = self.paired_browser_sessions.get(&session_id) {
-                    if sess.sas_code() == sas_code {
-                        self.audit
-                            .record("browser", "browser_pair_confirm", &session_id, "ok");
-                        return BrowserResponse::Paired { session_id };
-                    }
-                }
-                self.pending_browser_pairings.remove(&session_id);
-                BrowserResponse::Error {
-                    code: "sas_mismatch".to_string(),
-                    message: "pairing confirmation failed".to_string(),
-                }
-            }
-            BrowserRequest::Status => {
-                let st = self.status();
-                BrowserResponse::Status {
-                    state: if st.locked {
-                        "locked".to_string()
-                    } else {
-                        "warm".to_string()
-                    },
-                    unlocked_compartments: st.unlocked_compartments,
-                    circuit_tripped: st.circuit_tripped,
-                }
-            }
-            BrowserRequest::Lock => {
-                self.lock("browser_requested");
-                BrowserResponse::Locked
-            }
-            BrowserRequest::QueryOrigin { origin } => {
-                if let Err(err) = self.check_browser_domain_rate(&origin) {
-                    return err;
-                }
-                let Some(session) = self.warm_session.as_ref() else {
-                    return BrowserResponse::Error {
-                        code: "locked".to_string(),
-                        message: "vault is locked".to_string(),
-                    };
-                };
-                let matches = self
-                    .store
-                    .find_by_origin(session, CompartmentId::Daily, &origin)
-                    .unwrap_or_default();
-                let candidates = matches
-                    .into_iter()
-                    .map(|m| BrowserOriginCandidate {
-                        entry_id: m.id,
-                        compartment: m.compartment,
-                        title: m.title,
-                        kind: m.kind,
-                        tier: m.tier,
-                        requires_biometric: m.tier != SecurityTier::Standard,
-                    })
-                    .collect();
-                BrowserResponse::OriginMatches { origin, candidates }
-            }
-            BrowserRequest::FillEntry {
-                origin,
-                entry_id,
-                user_gesture_token,
-            } => {
-                if user_gesture_token.trim().is_empty() {
-                    return BrowserResponse::Error {
-                        code: "missing_gesture".to_string(),
-                        message: "explicit user gesture is required for autofill".to_string(),
-                    };
-                }
-                if let Err(err) = self.check_browser_domain_rate(&origin) {
-                    return err;
-                }
-                let Some(session) = self.warm_session.as_ref() else {
-                    return BrowserResponse::Error {
-                        code: "locked".to_string(),
-                        message: "vault is locked".to_string(),
-                    };
-                };
-                let matches = self
-                    .store
-                    .find_by_origin(session, CompartmentId::Daily, &origin)
-                    .unwrap_or_default();
-                let Some(matched) = matches.iter().find(|m| m.id == entry_id) else {
-                    self.audit
-                        .record("browser", "fill_cross_origin_blocked", &origin, "denied");
-                    return BrowserResponse::Error {
-                        code: "origin_mismatch".to_string(),
-                        message: "entry does not belong to requested origin".to_string(),
-                    };
-                };
-                if matched.tier != SecurityTier::Standard {
-                    let decision = self.approver.request_approval(&ApprovalRequest {
-                        caller: "browser".to_string(),
-                        action: "elevated_fill".to_string(),
-                        target: origin.clone(),
-                        detail: format!("Fill {}", matched.title),
-                    });
-                    if matches!(decision, ApprovalDecision::Deny) {
-                        return BrowserResponse::Error {
-                            code: "approval_denied".to_string(),
-                            message: "user denied elevated fill".to_string(),
-                        };
-                    }
-                }
-                let Ok((meta, payload)) =
-                    self.store
-                        .get_entry_jit(session, CompartmentId::Daily, entry_id)
-                else {
-                    return BrowserResponse::Error {
-                        code: "decrypt_failed".to_string(),
-                        message: "unable to decrypt entry".to_string(),
-                    };
-                };
-                let now_secs = Utc::now().timestamp().max(0) as u64;
-                let totp = payload
-                    .totp_secret
-                    .as_deref()
-                    .and_then(|s| generate_totp(s, now_secs, 6, 30, TotpAlgorithm::Sha1).ok());
-                self.last_activity = Some(Instant::now());
-                self.audit
-                    .record("browser", "fill_entry", &meta.handle, "ok");
-                BrowserResponse::FillCredential {
-                    entry_id,
-                    username: payload.username,
-                    password: payload.password,
-                    totp,
-                }
-            }
-            BrowserRequest::GetTotp { origin, entry_id } => {
-                if let Err(err) = self.check_browser_domain_rate(&origin) {
-                    return err;
-                }
-                let Some(session) = self.warm_session.as_ref() else {
-                    return BrowserResponse::Error {
-                        code: "locked".to_string(),
-                        message: "vault is locked".to_string(),
-                    };
-                };
-                let matches = self
-                    .store
-                    .find_by_origin(session, CompartmentId::Daily, &origin)
-                    .unwrap_or_default();
-                if !matches.iter().any(|m| m.id == entry_id) {
-                    return BrowserResponse::Error {
-                        code: "origin_mismatch".to_string(),
-                        message: "entry does not match origin".to_string(),
-                    };
-                }
-                let Ok((_meta, payload)) =
-                    self.store
-                        .get_entry_jit(session, CompartmentId::Daily, entry_id)
-                else {
-                    return BrowserResponse::Error {
-                        code: "not_found".to_string(),
-                        message: "entry not found".to_string(),
-                    };
-                };
-                let Some(secret) = payload.totp_secret.as_deref() else {
-                    return BrowserResponse::Error {
-                        code: "no_totp".to_string(),
-                        message: "entry has no totp secret".to_string(),
-                    };
-                };
-                let now_secs = Utc::now().timestamp().max(0) as u64;
-                let Ok(code) = generate_totp(secret, now_secs, 6, 30, TotpAlgorithm::Sha1) else {
-                    return BrowserResponse::Error {
-                        code: "totp_error".to_string(),
-                        message: "failed to generate totp".to_string(),
-                    };
-                };
-                BrowserResponse::TotpCode {
-                    entry_id,
-                    code,
-                    remaining_secs: 30 - (now_secs % 30),
-                }
-            }
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            db.delete_entry(uuid, permanent)?;
         }
+        self.persist_with_merge()?;
+        self.touch_activity();
+        self.audit
+            .record("admin", "entry_delete", &uuid.to_string(), "ok");
+        Ok(())
     }
 
-    pub fn list_agent_handles(&mut self) -> Result<Vec<AgentHandleSummary>, DaemonError> {
+    pub fn entry_totp(&mut self, reference_or_uuid: &str) -> Result<(String, u64), DaemonError> {
         self.check_idle_timeout();
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let mut out = Vec::new();
-        for comp in [CompartmentId::Agent, CompartmentId::Daily] {
-            if !session.has_compartment(comp) {
-                continue;
-            }
-            for meta in self.store.list_index(session, comp)? {
-                let (_, payload) = self.store.get_entry_jit(session, comp, meta.id)?;
-                if payload.ai_policy.allow_run_inject || payload.ai_policy.allow_proxy_inject {
-                    out.push(AgentHandleSummary {
-                        handle: meta.handle,
-                        title: meta.title,
-                        compartment: meta.compartment,
-                        allow_run_inject: payload.ai_policy.allow_run_inject,
-                        allow_proxy_inject: payload.ai_policy.allow_proxy_inject,
-                        allowed_hosts: payload.ai_policy.allowed_hosts,
-                    });
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let (entry, _, _) = db
+            .resolve_reference(reference_or_uuid)
+            .ok_or_else(|| DaemonError::NotFound(reference_or_uuid.to_string()))?;
+        let secret = entry
+            .totp_secret()
+            .ok_or_else(|| DaemonError::NotFound("entry has no TOTP configured".to_string()))?;
+        let now = Utc::now().timestamp().max(0) as u64;
+        let code = generate_totp(&secret, now, 6, 30, TotpAlgorithm::Sha1)?;
+        let remaining = 30 - (now % 30);
+        self.touch_activity();
+        Ok((code, remaining))
+    }
+
+    pub fn list_cli_entries(
+        &mut self,
+        group_filter: Option<&str>,
+        search: Option<&str>,
+        ai_only: bool,
+    ) -> Result<Vec<EntrySummaryDto>, DaemonError> {
+        let all = self.list_entries(false)?;
+        let gf = group_filter.map(|s| s.trim().to_ascii_lowercase());
+        let sq = search.map(|s| s.trim().to_ascii_lowercase());
+        Ok(all
+            .into_iter()
+            .filter(|item| {
+                if ai_only && !(item.ai_policy.allow_run || item.ai_policy.allow_proxy) {
+                    return false;
                 }
-            }
-        }
-        Ok(out)
+                if let Some(g) = &gf {
+                    if !item.group_path.to_ascii_lowercase().contains(g) {
+                        return false;
+                    }
+                }
+                if let Some(q) = &sq {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        item.title, item.username, item.url, item.reference
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect())
     }
 
     pub fn grant_lease(
         &mut self,
         caller: &str,
-        allowed_handles: Vec<String>,
+        allowed_entries: Vec<String>,
         ttl_secs: u64,
         max_uses: u32,
-    ) -> AgentLease {
+    ) -> Result<AgentLease, DaemonError> {
+        self.check_idle_timeout();
+        if self.open_db.is_none() {
+            return Err(DaemonError::VaultLocked);
+        }
+        let lease_id = Uuid::new_v4().to_string();
         let lease = AgentLease {
-            lease_id: format!("lease-{}", Uuid::new_v4()),
+            lease_id: lease_id.clone(),
             caller: caller.to_string(),
-            allowed_handles,
-            expires_at: Utc::now() + ChronoDuration::seconds(ttl_secs as i64),
-            remaining_uses: max_uses,
+            allowed_entries,
+            expires_at: Utc::now() + ChronoDuration::seconds(ttl_secs.clamp(10, 3600) as i64),
+            remaining_uses: max_uses.clamp(1, 50),
         };
-        self.leases.insert(lease.lease_id.clone(), lease.clone());
+        self.leases.insert(lease_id, lease.clone());
         self.audit
-            .record(caller, "grant_lease", &lease.lease_id, "ok");
-        lease
+            .record(caller, "lease_grant", &lease.lease_id, "ok");
+        Ok(lease)
     }
 
     pub fn list_leases(&self) -> Vec<AgentLease> {
@@ -814,190 +665,28 @@ impl DaemonCore {
     pub fn revoke_lease(&mut self, lease_id: &str) -> Result<(), DaemonError> {
         self.leases
             .remove(lease_id)
-            .ok_or_else(|| DaemonError::LeaseInvalid(lease_id.to_string()))?;
-        self.audit.record("user", "revoke_lease", lease_id, "ok");
+            .ok_or_else(|| DaemonError::NotFound(lease_id.to_string()))?;
+        self.audit.record("admin", "lease_revoke", lease_id, "ok");
         Ok(())
     }
 
-    pub fn resolve_agent_run(
-        &mut self,
-        caller: &str,
-        command: &[String],
-        env_refs: &[(String, String)],
-        lease_id: Option<&str>,
-    ) -> Result<Vec<InjectedEnvSecret>, DaemonError> {
-        self.check_idle_timeout();
-        let program = command
-            .first()
-            .ok_or_else(|| DaemonError::PolicyDenied("empty command".to_string()))?;
-
-        let mut handles = Vec::with_capacity(env_refs.len());
-        for (_, handle) in env_refs {
-            if handle.starts_with("vault://critical/") {
-                self.audit
-                    .record(caller, "agent_run_critical_blocked", handle, "denied");
-                return Err(DaemonError::PolicyDenied(
-                    "critical compartment is strictly forbidden for AI agents".to_string(),
-                ));
-            }
-            handles.push(handle.clone());
-        }
-
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let mut resolved = Vec::with_capacity(env_refs.len());
-        for (env_name, handle) in env_refs {
-            let (meta, payload) = self.store.get_entry_by_handle(session, handle)?;
-            if meta.compartment == CompartmentId::Critical {
-                return Err(DaemonError::PolicyDenied(
-                    "critical compartment forbidden for AI agents".to_string(),
-                ));
-            }
-            if !payload.ai_policy.allow_run_inject {
-                return Err(DaemonError::PolicyDenied(format!(
-                    "entry {handle} does not allow run injection"
-                )));
-            }
-            if !payload.ai_policy.allowed_commands.is_empty()
-                && !payload
-                    .ai_policy
-                    .allowed_commands
-                    .iter()
-                    .any(|allowed| allowed == program)
-            {
-                return Err(DaemonError::PolicyDenied(format!(
-                    "command {program} is not in allowlist for {handle}"
-                )));
-            }
-            let secret_val = payload.password.ok_or_else(|| {
-                DaemonError::PolicyDenied(format!("entry {handle} has no secret value"))
-            })?;
-            resolved.push(InjectedEnvSecret {
-                env_name: env_name.clone(),
-                handle: handle.clone(),
-                secret_value: Zeroizing::new(secret_val),
-            });
-        }
-
-        self.authorize_agent_action(
-            caller,
-            "agent_run_inject",
-            &handles,
-            &command.join(" "),
-            lease_id,
-        )?;
-        self.last_activity = Some(Instant::now());
-        self.audit
-            .record(caller, "agent_run_inject", &handles.join(","), "ok");
-        Ok(resolved)
-    }
-
-    pub fn resolve_agent_proxy(
-        &mut self,
-        caller: &str,
-        handle: &str,
-        target_url: &str,
-        lease_id: Option<&str>,
-    ) -> Result<ResolvedProxyCredential, DaemonError> {
-        self.check_idle_timeout();
-        if handle.starts_with("vault://critical/") {
-            self.audit
-                .record(caller, "agent_proxy_critical_blocked", handle, "denied");
-            return Err(DaemonError::PolicyDenied(
-                "critical compartment is strictly forbidden for AI agents".to_string(),
-            ));
-        }
-
-        let session = self.warm_session.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let (meta, payload) = self.store.get_entry_by_handle(session, handle)?;
-        if meta.compartment == CompartmentId::Critical {
-            return Err(DaemonError::PolicyDenied(
-                "critical compartment forbidden for AI agents".to_string(),
-            ));
-        }
-        if !payload.ai_policy.allow_proxy_inject {
-            return Err(DaemonError::PolicyDenied(format!(
-                "entry {handle} does not allow proxy injection"
-            )));
-        }
-        validate_proxy_target(target_url, &payload.ai_policy.allowed_hosts)?;
-
-        let secret = payload.password.ok_or_else(|| {
-            DaemonError::PolicyDenied(format!("entry {handle} has no secret value"))
-        })?;
-        let inject_header = payload
-            .ai_policy
-            .inject_header
-            .unwrap_or_else(|| "Authorization: Bearer {{secret}}".to_string());
-
-        self.authorize_agent_action(
-            caller,
-            "agent_proxy_call",
-            &[handle.to_string()],
-            target_url,
-            lease_id,
-        )?;
-        self.last_activity = Some(Instant::now());
-        self.audit
-            .record(caller, "agent_proxy_call", target_url, "ok");
-
-        Ok(ResolvedProxyCredential {
-            handle: handle.to_string(),
-            allowed_hosts: payload.ai_policy.allowed_hosts,
-            inject_header,
-            secret_value: Zeroizing::new(secret),
-        })
-    }
-
-    pub fn audit_events(&self) -> &[AuditEvent] {
-        self.audit.events()
-    }
-
-    pub fn verify_audit_chain(&self) -> Result<(), DaemonError> {
-        self.audit.verify_chain()
-    }
-
-    fn check_browser_domain_rate(&mut self, origin: &str) -> Result<(), BrowserResponse> {
-        let host = url::Url::parse(origin)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_else(|| origin.to_string());
-        match self.rate_limiter.record(&host) {
-            Ok(()) => Ok(()),
-            Err(IpcError::CircuitTripped { distinct_domains }) => {
-                self.lock("anti_harvesting_circuit_tripped");
-                self.audit.record(
-                    "browser",
-                    "CRITICAL_CIRCUIT_TRIPPED",
-                    &format!("domains={distinct_domains}"),
-                    "auto_locked",
-                );
-                Err(BrowserResponse::Error {
-                    code: "circuit_tripped".to_string(),
-                    message: "anomalous multi-domain harvesting detected; vault auto-locked"
-                        .to_string(),
-                })
-            }
-            Err(err) => Err(BrowserResponse::Error {
-                code: "rate_limited".to_string(),
-                message: err.to_string(),
-            }),
-        }
-    }
-
-    fn authorize_agent_action(
+    fn consume_or_approve_cli(
         &mut self,
         caller: &str,
         action: &str,
-        handles: &[String],
-        detail: &str,
+        target: &str,
+        refs: &[String],
         lease_id: Option<&str>,
     ) -> Result<(), DaemonError> {
         if let Some(id) = lease_id {
             let now = Utc::now();
             if let Some(lease) = self.leases.get_mut(id) {
-                let covers_all = handles
-                    .iter()
-                    .all(|h| lease.allowed_handles.iter().any(|allowed| allowed == h));
+                let covers_all = refs.iter().all(|r| {
+                    lease
+                        .allowed_entries
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(r))
+                });
                 if lease.caller == caller
                     && lease.expires_at > now
                     && lease.remaining_uses > 0
@@ -1007,25 +696,559 @@ impl DaemonCore {
                     return Ok(());
                 }
             }
+            return Err(DaemonError::PolicyDenied(
+                "invalid, expired, or unscoped lease".to_string(),
+            ));
         }
 
         let decision = self.approver.request_approval(&ApprovalRequest {
             caller: caller.to_string(),
             action: action.to_string(),
-            target: handles.join(", "),
-            detail: detail.to_string(),
+            target: target.to_string(),
+            detail: refs.join(", "),
         });
         match decision {
             ApprovalDecision::ApproveOnce => Ok(()),
             ApprovalDecision::ApproveLease { ttl_secs, max_uses } => {
-                self.grant_lease(caller, handles.to_vec(), ttl_secs, max_uses);
+                let _ = self.grant_lease(caller, refs.to_vec(), ttl_secs, max_uses);
                 Ok(())
             }
             ApprovalDecision::Deny => {
-                self.audit
-                    .record(caller, action, &handles.join(","), "denied");
-                Err(DaemonError::ApprovalDenied)
+                self.audit.record(caller, action, target, "denied");
+                Err(DaemonError::PolicyDenied("user denied request".to_string()))
             }
         }
+    }
+
+    pub fn resolve_cli_run_secrets(
+        &mut self,
+        caller: &str,
+        command_preview: &str,
+        env_refs: &[(String, String)],
+        lease_id: Option<&str>,
+    ) -> Result<Vec<InjectedEnvSecret>, DaemonError> {
+        self.check_idle_timeout();
+        let ref_names: Vec<String> = env_refs.iter().map(|(_, r)| r.clone()).collect();
+        self.consume_or_approve_cli(caller, "cli_run", command_preview, &ref_names, lease_id)?;
+
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let mut out = Vec::with_capacity(env_refs.len());
+        for (env_var, reference) in env_refs {
+            let (entry, _, _) = db
+                .resolve_reference(reference)
+                .ok_or_else(|| DaemonError::NotFound(reference.clone()))?;
+            let policy = entry.ai_policy();
+            if !policy.allow_run {
+                self.audit.record(caller, "cli_run", reference, "denied");
+                return Err(DaemonError::PolicyDenied(format!(
+                    "entry '{reference}' does not allow CLI run injection (enable WirePass.AI.AllowRun)"
+                )));
+            }
+            let secret = entry.password();
+            if secret.is_empty() {
+                return Err(DaemonError::NotFound(format!(
+                    "entry '{reference}' has empty secret"
+                )));
+            }
+            out.push(InjectedEnvSecret {
+                env_name: env_var.clone(),
+                handle: reference.clone(),
+                secret_value: Zeroizing::new(secret.to_string()),
+            });
+        }
+        self.touch_activity();
+        self.audit.record(caller, "cli_run", command_preview, "ok");
+        Ok(out)
+    }
+
+    pub fn resolve_cli_proxy_credential(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        url: &str,
+        lease_id: Option<&str>,
+    ) -> Result<ResolvedProxyCredential, DaemonError> {
+        self.check_idle_timeout();
+        let refs = vec![reference.to_string()];
+        self.consume_or_approve_cli(caller, "cli_proxy", url, &refs, lease_id)?;
+
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let (entry, _, _) = db
+            .resolve_reference(reference)
+            .ok_or_else(|| DaemonError::NotFound(reference.to_string()))?;
+        let policy = entry.ai_policy();
+        if !policy.allow_proxy {
+            self.audit.record(caller, "cli_proxy", reference, "denied");
+            return Err(DaemonError::PolicyDenied(format!(
+                "entry '{reference}' does not allow CLI proxy injection (enable WirePass.AI.AllowProxy)"
+            )));
+        }
+        validate_proxy_target(url, &policy.allowed_hosts)?;
+        let secret = entry.password();
+        if secret.is_empty() {
+            return Err(DaemonError::NotFound(format!(
+                "entry '{reference}' has empty secret"
+            )));
+        }
+        let secret_val = Zeroizing::new(secret.to_string());
+        let inject_header = policy
+            .inject_header
+            .unwrap_or_else(|| "Authorization: Bearer {{secret}}".to_string());
+        self.touch_activity();
+        self.audit.record(caller, "cli_proxy", url, "ok");
+        Ok(ResolvedProxyCredential {
+            reference: reference.to_string(),
+            allowed_hosts: policy.allowed_hosts,
+            inject_header,
+            secret_value: secret_val,
+        })
+    }
+
+    pub fn handle_browser_request(&mut self, req: BrowserRequest) -> BrowserResponse {
+        self.check_idle_timeout();
+        match req {
+            BrowserRequest::PairStart {
+                client_pub_b64,
+                browser_name,
+            } => {
+                let (pending, server_pub_b64) = EphemeralSession::initiate();
+                match pending.complete(&client_pub_b64, false) {
+                    Ok(session) => {
+                        let session_id = session.session_id().to_string();
+                        let sas = session.sas_code().to_string();
+                        self.pending_browser_pairings
+                            .insert(session_id.clone(), (session, sas.clone()));
+                        self.audit
+                            .record(&browser_name, "browser_pair_start", &session_id, "ok");
+                        BrowserResponse::PairChallenge {
+                            session_id,
+                            server_pub_b64,
+                            sas_code: sas,
+                        }
+                    }
+                    Err(e) => BrowserResponse::Error {
+                        code: "bad_key".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            BrowserRequest::PairConfirm {
+                session_id,
+                sas_code,
+            } => {
+                let Some((session, expected_sas)) =
+                    self.pending_browser_pairings.remove(&session_id)
+                else {
+                    return BrowserResponse::Error {
+                        code: "unknown_session".to_string(),
+                        message: "pairing session not found".to_string(),
+                    };
+                };
+                if sas_code.trim() != expected_sas {
+                    return BrowserResponse::Error {
+                        code: "sas_mismatch".to_string(),
+                        message: "verification code mismatch".to_string(),
+                    };
+                }
+                self.paired_browser_sessions
+                    .insert(session_id.clone(), session);
+                self.audit
+                    .record("browser", "browser_pair_confirm", &session_id, "ok");
+                BrowserResponse::Paired { session_id }
+            }
+            BrowserRequest::Status => {
+                let unlocked = if self.open_db.is_some() {
+                    vec![CompartmentId::Daily]
+                } else {
+                    Vec::new()
+                };
+                BrowserResponse::Status {
+                    state: if self.open_db.is_some() {
+                        "warm".to_string()
+                    } else {
+                        "locked".to_string()
+                    },
+                    unlocked_compartments: unlocked,
+                    circuit_tripped: self.rate_limiter.is_tripped(),
+                }
+            }
+            BrowserRequest::Lock => {
+                self.lock("browser_requested");
+                BrowserResponse::Locked
+            }
+            BrowserRequest::QueryOrigin { origin } => {
+                if let Err(err) = self.rate_limiter.record(&origin) {
+                    if matches!(err, IpcError::CircuitTripped { .. }) {
+                        self.lock("anti_harvest_circuit_breaker");
+                        return BrowserResponse::Error {
+                            code: "circuit_tripped".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                    return BrowserResponse::Error {
+                        code: "rate_limited".to_string(),
+                        message: err.to_string(),
+                    };
+                }
+                let Some(db) = self.open_db.as_ref() else {
+                    return BrowserResponse::Locked;
+                };
+                let candidates: Vec<BrowserOriginCandidate> = db
+                    .all_entries(false)
+                    .into_iter()
+                    .filter(|(entry, _, _)| entry.matches_origin(&origin))
+                    .map(|(entry, _, _)| {
+                        let req_bio = entry.ai_policy().require_biometric;
+                        BrowserOriginCandidate {
+                            entry_id: entry.uuid,
+                            compartment: CompartmentId::Daily,
+                            title: entry.title().to_string(),
+                            kind: EntryKind::Login,
+                            tier: if req_bio {
+                                SecurityTier::Elevated
+                            } else {
+                                SecurityTier::Standard
+                            },
+                            requires_biometric: req_bio,
+                        }
+                    })
+                    .collect();
+                self.touch_activity();
+                BrowserResponse::OriginMatches { origin, candidates }
+            }
+            BrowserRequest::FillEntry {
+                origin,
+                entry_id,
+                user_gesture_token,
+            } => {
+                if user_gesture_token.trim().is_empty() {
+                    return BrowserResponse::Error {
+                        code: "gesture_required".to_string(),
+                        message: "explicit user gesture required".to_string(),
+                    };
+                }
+                let Some(db) = self.open_db.as_ref() else {
+                    return BrowserResponse::Locked;
+                };
+                let Some((entry, _, _)) = db.root.find_entry(entry_id) else {
+                    return BrowserResponse::Error {
+                        code: "not_found".to_string(),
+                        message: "entry not found".to_string(),
+                    };
+                };
+                if !entry.matches_origin(&origin) {
+                    self.audit
+                        .record("browser", "browser_fill_blocked", &origin, "denied");
+                    return BrowserResponse::Error {
+                        code: "origin_mismatch".to_string(),
+                        message: "entry URL does not match active tab origin".to_string(),
+                    };
+                }
+                let totp = entry.totp_secret().and_then(|s| {
+                    let now = Utc::now().timestamp().max(0) as u64;
+                    generate_totp(&s, now, 6, 30, TotpAlgorithm::Sha1).ok()
+                });
+                let username = if entry.username().is_empty() {
+                    None
+                } else {
+                    Some(entry.username().to_string())
+                };
+                let password = if entry.password().is_empty() {
+                    None
+                } else {
+                    Some(entry.password().to_string())
+                };
+                self.touch_activity();
+                self.audit.record("browser", "browser_fill", &origin, "ok");
+                BrowserResponse::FillCredential {
+                    entry_id,
+                    username,
+                    password,
+                    totp,
+                }
+            }
+            BrowserRequest::GetTotp { origin, entry_id } => {
+                let Some(db) = self.open_db.as_ref() else {
+                    return BrowserResponse::Locked;
+                };
+                let Some((entry, _, _)) = db.root.find_entry(entry_id) else {
+                    return BrowserResponse::Error {
+                        code: "not_found".to_string(),
+                        message: "entry not found".to_string(),
+                    };
+                };
+                if !entry.matches_origin(&origin) {
+                    return BrowserResponse::Error {
+                        code: "origin_mismatch".to_string(),
+                        message: "origin mismatch".to_string(),
+                    };
+                }
+                let Some(sec) = entry.totp_secret() else {
+                    return BrowserResponse::Error {
+                        code: "no_totp".to_string(),
+                        message: "entry has no TOTP".to_string(),
+                    };
+                };
+                let now = Utc::now().timestamp().max(0) as u64;
+                match generate_totp(&sec, now, 6, 30, TotpAlgorithm::Sha1) {
+                    Ok(code) => BrowserResponse::TotpCode {
+                        entry_id,
+                        code,
+                        remaining_secs: 30 - (now % 30),
+                    },
+                    Err(e) => BrowserResponse::Error {
+                        code: "totp_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn list_ssh_identities(&mut self) -> Result<Vec<(VerifyingKey, String)>, DaemonError> {
+        self.check_idle_timeout();
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let mut keys = Vec::new();
+        for (entry, _, _) in db.all_entries(false) {
+            if let Some(seed_b64) = entry.ssh_private_key() {
+                if let Ok(raw) = B64.decode(seed_b64.as_bytes()) {
+                    if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
+                        let sk = SigningKey::from_bytes(&seed);
+                        keys.push((sk.verifying_key(), entry.title().to_string()));
+                    }
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    pub fn sign_ssh_challenge(
+        &mut self,
+        key_blob: &[u8],
+        data_to_sign: &[u8],
+    ) -> Result<Vec<u8>, DaemonError> {
+        self.check_idle_timeout();
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let mut matched: Option<(SigningKey, String)> = None;
+        for (entry, _, _) in db.all_entries(false) {
+            if let Some(seed_b64) = entry.ssh_private_key() {
+                if let Ok(raw) = B64.decode(seed_b64.as_bytes()) {
+                    if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
+                        let sk = SigningKey::from_bytes(&seed);
+                        let blob =
+                            crate::ssh_agent::openssh_ed25519_public_blob(&sk.verifying_key());
+                        if blob.as_slice() == key_blob {
+                            matched = Some((sk, entry.title().to_string()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some((sk, label)) = matched else {
+            return Err(DaemonError::NotFound("ssh identity not found".to_string()));
+        };
+        let decision = self.approver.request_approval(&ApprovalRequest {
+            caller: "ssh-agent".to_string(),
+            action: "ssh_sign".to_string(),
+            target: label.clone(),
+            detail: label.clone(),
+        });
+        if decision == ApprovalDecision::Deny {
+            self.audit.record("ssh-agent", "ssh_sign", &label, "denied");
+            return Err(DaemonError::PolicyDenied("ssh sign denied".to_string()));
+        }
+        let sig = sk.sign(data_to_sign);
+        self.touch_activity();
+        self.audit.record("ssh-agent", "ssh_sign", &label, "ok");
+        Ok(sig.to_bytes().to_vec())
+    }
+
+    pub fn biometric_devices(&self) -> Vec<DetectedBiometricDevice> {
+        discover_all_biometric_devices()
+    }
+
+    pub fn audit_events(&self) -> Vec<AuditEvent> {
+        self.audit.events().to_vec()
+    }
+}
+
+fn default_os_biometric_slot() -> (&'static str, &'static str, &'static str) {
+    #[cfg(target_os = "macos")]
+    {
+        ("macos-touch-id", "macOS Touch ID", "macos_touch_id")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ("windows-hello", "Windows Hello", "windows_hello")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ("linux-fprintd", "Linux 指纹", "linux_fprintd")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        ("os-biometric", "系统生物识别", "os_biometric")
+    }
+}
+
+fn count_groups(group: &KdbxGroup) -> usize {
+    1 + group.groups.iter().map(count_groups).sum::<usize>()
+}
+
+fn build_group_dto(group: &KdbxGroup, recycle_bin: Option<Uuid>) -> GroupNodeDto {
+    GroupNodeDto {
+        uuid: group.uuid,
+        name: group.name.clone(),
+        icon_id: group.icon_id,
+        entry_count: group.entries.len(),
+        is_recycle_bin: recycle_bin == Some(group.uuid),
+        children: group
+            .groups
+            .iter()
+            .map(|c| build_group_dto(c, recycle_bin))
+            .collect(),
+    }
+}
+
+fn entry_reference(group_path: &str, title: &str) -> String {
+    let short_group = group_path
+        .split('/')
+        .next_back()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Root");
+    format!("wp://{short_group}/{title}")
+}
+
+fn parse_tags(raw: &str) -> Vec<String> {
+    raw.split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn to_entry_summary(
+    entry: &KdbxEntry,
+    group_uuid: Uuid,
+    group_path: &str,
+    in_recycle_bin: bool,
+) -> EntrySummaryDto {
+    EntrySummaryDto {
+        uuid: entry.uuid,
+        group_uuid,
+        group_path: group_path.to_string(),
+        reference: entry_reference(group_path, entry.title()),
+        title: entry.title().to_string(),
+        username: entry.username().to_string(),
+        url: entry.url().to_string(),
+        tags: parse_tags(&entry.tags),
+        has_totp: entry.totp_secret().is_some(),
+        has_ssh_key: entry.ssh_private_key().is_some(),
+        ai_policy: entry.ai_policy(),
+        updated_at: entry.times.last_modification_time,
+        history_count: entry.history.len(),
+        in_recycle_bin,
+    }
+}
+
+fn to_entry_detail(entry: &KdbxEntry, group_uuid: Uuid, group_path: &str) -> EntryDetailDto {
+    let totp_secret = entry.totp_secret();
+    let (totp_code, totp_remaining_secs) = match &totp_secret {
+        Some(sec) => {
+            let now = Utc::now().timestamp().max(0) as u64;
+            match generate_totp(sec, now, 6, 30, TotpAlgorithm::Sha1) {
+                Ok(code) => (Some(code), Some(30 - (now % 30))),
+                Err(_) => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+    let reserved = [
+        "Title",
+        "UserName",
+        "Password",
+        "URL",
+        "Notes",
+        "otp",
+        "TimeOtp-Secret-Base32",
+        "WirePass.AI.AllowRun",
+        "WirePass.AI.AllowProxy",
+        "WirePass.AI.AllowedHosts",
+        "WirePass.AI.InjectHeader",
+        "WirePass.Security.RequireBio",
+        "WirePass.SSH.PrivateKey",
+    ];
+    let custom_fields = entry
+        .strings
+        .iter()
+        .filter(|(k, _)| !reserved.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.value.to_string()))
+        .collect();
+    let history = entry
+        .history
+        .iter()
+        .map(|h| HistoryItemDto {
+            title: h.title().to_string(),
+            username: h.username().to_string(),
+            password: h.password().to_string(),
+            url: h.url().to_string(),
+            updated_at: h.times.last_modification_time,
+        })
+        .collect();
+
+    EntryDetailDto {
+        uuid: entry.uuid,
+        group_uuid,
+        group_path: group_path.to_string(),
+        reference: entry_reference(group_path, entry.title()),
+        title: entry.title().to_string(),
+        username: entry.username().to_string(),
+        password: entry.password().to_string(),
+        url: entry.url().to_string(),
+        notes: entry.notes().to_string(),
+        tags: parse_tags(&entry.tags),
+        totp_secret,
+        totp_code,
+        totp_remaining_secs,
+        ssh_private_key_present: entry.ssh_private_key().is_some(),
+        custom_fields,
+        ai_policy: entry.ai_policy(),
+        created_at: entry.times.creation_time,
+        updated_at: entry.times.last_modification_time,
+        history,
+    }
+}
+
+fn apply_mutation_fields(entry: &mut KdbxEntry, input: &EntryMutationInput) {
+    entry.set_str("Title", input.title.trim(), false);
+    if let Some(u) = &input.username {
+        entry.set_str("UserName", u, false);
+    }
+    if let Some(p) = &input.password {
+        entry.set_str("Password", p, true);
+    }
+    if let Some(url) = &input.url {
+        entry.set_str("URL", url.trim(), false);
+    }
+    if let Some(notes) = &input.notes {
+        entry.set_str("Notes", notes, false);
+    }
+    if let Some(tags) = &input.tags {
+        entry.tags = tags.join(";");
+    }
+    if let Some(totp) = &input.totp_secret {
+        entry.set_totp_secret(Some(totp));
+    }
+    if let Some(ssh) = &input.ssh_private_key {
+        entry.set_ssh_private_key(Some(ssh));
+    }
+    if let Some(custom) = &input.custom_fields {
+        for (k, v) in custom {
+            entry.set_str(k, v, false);
+        }
+    }
+    if let Some(policy) = &input.ai_policy {
+        entry.set_ai_policy(policy);
     }
 }

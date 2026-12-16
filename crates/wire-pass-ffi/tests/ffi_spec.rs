@@ -1,20 +1,17 @@
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
-use std::collections::BTreeMap;
+#![allow(clippy::unwrap_used, unsafe_code)]
+
+use serde_json::Value;
 use std::ffi::{CStr, CString};
-use tempfile::TempDir;
-use wire_pass_core::device::generate_mobile_enrollment;
-use wire_pass_core::schema::{
-    AiPolicy, CompartmentId, DeviceKind, EntryKind, EntryPayload, KdfParams, NewEntry, SecurityTier,
-};
-use wire_pass_core::storage::VaultStore;
+use tempfile::tempdir;
+use wire_pass_core::kdbx::save_kdbx4_atomic;
+use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxKdfParams};
+use wire_pass_core::keyfile::{parse_keyfile_bytes, write_keyfile_v2};
 use wire_pass_ffi::{
-    wire_pass_free_string, wire_pass_mobile_generate_enrollment, wire_pass_mobile_get_entry,
-    wire_pass_mobile_list_daily,
+    wire_pass_free_string, wire_pass_kdbx_derive_composite, wire_pass_kdbx_find_by_origin,
+    wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries,
 };
 
-#[allow(unsafe_code, clippy::unwrap_used)]
-fn take_json(ptr: *mut std::os::raw::c_char) -> serde_json::Value {
+fn consume(ptr: *mut std::os::raw::c_char) -> Value {
     assert!(!ptr.is_null());
     let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
     unsafe { wire_pass_free_string(ptr) };
@@ -22,117 +19,62 @@ fn take_json(ptr: *mut std::os::raw::c_char) -> serde_json::Value {
 }
 
 #[test]
-fn ffi_handles_null_pointers_and_unlocks_daily_only_without_master_password() {
-    let null_resp = take_json(wire_pass_mobile_list_daily(
+fn ffi_opens_standard_kdbx_with_keyfile_and_handles_null_pointers() {
+    let null_err = consume(wire_pass_kdbx_list_entries(
         std::ptr::null(),
         std::ptr::null(),
-        std::ptr::null(),
     ));
-    assert_eq!(null_resp["ok"], false);
+    assert_eq!(null_err["ok"], false);
 
-    let label = CString::new("iPhone-16-Pro").unwrap();
-    let kind = CString::new("mobile_ios").unwrap();
-    let enrolled = take_json(wire_pass_mobile_generate_enrollment(
-        label.as_ptr(),
-        kind.as_ptr(),
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("mobile.kdbx");
+    let kf_path = dir.path().join("local.keyx");
+    let kf_xml = write_keyfile_v2(&kf_path).unwrap();
+    let kf_bytes = parse_keyfile_bytes(kf_xml.as_bytes()).unwrap();
+    let composite =
+        CompositeKey::from_credentials(Some("Mobile-Kdbx-2026!"), Some(&kf_bytes)).unwrap();
+
+    let mut db = KdbxDatabase::new("MobileVault", KdbxKdfParams::fast_for_tests());
+    let gid = db.ensure_group_by_name("日常网站");
+    let mut entry = KdbxEntry::new("GitHub Mobile");
+    entry.set_str("UserName", "jason", false);
+    entry.set_str("Password", "gh-mobile-pass-123", true);
+    entry.set_str("URL", "https://github.com/login", false);
+    entry.set_totp_secret(Some("JBSWY3DPEHPK3PXP"));
+    let entry_id = entry.uuid;
+    db.root.find_group_mut(gid).unwrap().entries.push(entry);
+    save_kdbx4_atomic(&db_path, &db, &composite, false).unwrap();
+
+    let c_pw = CString::new("Mobile-Kdbx-2026!").unwrap();
+    let c_kf = CString::new(kf_path.to_string_lossy().as_ref()).unwrap();
+    let derived = consume(wire_pass_kdbx_derive_composite(
+        c_pw.as_ptr(),
+        c_kf.as_ptr(),
     ));
-    assert_eq!(enrolled["ok"], true);
-    assert!(enrolled["data"]["private_key_b64"].as_str().unwrap().len() > 20);
+    assert_eq!(derived["ok"], true);
+    let comp_b64 = derived["data"]["composite_key_b64"].as_str().unwrap();
 
-    let dir = TempDir::new().unwrap();
-    let (store, session, _kit) = VaultStore::init(
-        dir.path(),
-        "desktop-only-master-pass",
-        "mac-studio",
-        KdfParams::fast_test(),
-        None,
-    )
-    .unwrap();
+    let c_db = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+    let c_key = CString::new(comp_b64).unwrap();
+    let list = consume(wire_pass_kdbx_list_entries(c_db.as_ptr(), c_key.as_ptr()));
+    assert_eq!(list["ok"], true);
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
 
-    let daily = store
-        .put_entry(
-            &session,
-            NewEntry {
-                id: None,
-                compartment: CompartmentId::Daily,
-                kind: EntryKind::Login,
-                title: "Cloudflare".to_string(),
-                handle: "vault://daily/cloudflare".to_string(),
-                tags: vec![],
-                tier: SecurityTier::Standard,
-                payload: EntryPayload {
-                    username: Some("ops@example.com".to_string()),
-                    password: Some("cf-daily-secret".to_string()),
-                    totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_string()),
-                    urls: vec!["https://dash.cloudflare.com".to_string()],
-                    notes: None,
-                    custom_fields: BTreeMap::new(),
-                    ssh_private_key: None,
-                    ai_policy: AiPolicy::default(),
-                },
-            },
-        )
-        .unwrap();
-
-    let critical = store
-        .put_entry(
-            &session,
-            NewEntry {
-                id: None,
-                compartment: CompartmentId::Critical,
-                kind: EntryKind::Login,
-                title: "Hardware Wallet Seed".to_string(),
-                handle: "vault://critical/seed".to_string(),
-                tags: vec![],
-                tier: SecurityTier::HardwareOnly,
-                payload: EntryPayload {
-                    username: None,
-                    password: Some("never-on-phone".to_string()),
-                    totp_secret: None,
-                    urls: vec![],
-                    notes: None,
-                    custom_fields: BTreeMap::new(),
-                    ssh_private_key: None,
-                    ai_policy: AiPolicy::default(),
-                },
-            },
-        )
-        .unwrap();
-
-    let (mobile_priv, enroll_req) =
-        generate_mobile_enrollment("Pixel-Zero-Net", DeviceKind::MobileAndroid);
-    store.enroll_mobile_device(&session, &enroll_req).unwrap();
-
-    let c_vault = CString::new(dir.path().to_str().unwrap()).unwrap();
-    let c_dev = CString::new(enroll_req.device_id.as_str()).unwrap();
-    let c_priv = CString::new(B64.encode(mobile_priv.as_bytes())).unwrap();
-
-    let listed = take_json(wire_pass_mobile_list_daily(
-        c_vault.as_ptr(),
-        c_dev.as_ptr(),
-        c_priv.as_ptr(),
+    let c_origin = CString::new("https://github.com/settings").unwrap();
+    let found = consume(wire_pass_kdbx_find_by_origin(
+        c_db.as_ptr(),
+        c_key.as_ptr(),
+        c_origin.as_ptr(),
     ));
-    assert_eq!(listed["ok"], true);
-    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["data"][0]["title"], "Cloudflare");
+    assert_eq!(found["data"].as_array().unwrap().len(), 1);
 
-    let c_daily_id = CString::new(daily.id.to_string()).unwrap();
-    let fetched = take_json(wire_pass_mobile_get_entry(
-        c_vault.as_ptr(),
-        c_dev.as_ptr(),
-        c_priv.as_ptr(),
-        c_daily_id.as_ptr(),
+    let c_id = CString::new(entry_id.to_string()).unwrap();
+    let detail = consume(wire_pass_kdbx_get_entry(
+        c_db.as_ptr(),
+        c_key.as_ptr(),
+        c_id.as_ptr(),
     ));
-    assert_eq!(fetched["ok"], true);
-    assert_eq!(fetched["data"]["password"], "cf-daily-secret");
-    assert_eq!(fetched["data"]["totp"].as_str().unwrap().len(), 6);
-
-    let c_crit_id = CString::new(critical.id.to_string()).unwrap();
-    let denied = take_json(wire_pass_mobile_get_entry(
-        c_vault.as_ptr(),
-        c_dev.as_ptr(),
-        c_priv.as_ptr(),
-        c_crit_id.as_ptr(),
-    ));
-    assert_eq!(denied["ok"], false);
+    assert_eq!(detail["ok"], true);
+    assert_eq!(detail["data"]["password"], "gh-mobile-pass-123");
+    assert_eq!(detail["data"]["totp"].as_str().unwrap().len(), 6);
 }

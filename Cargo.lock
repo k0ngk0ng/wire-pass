@@ -2709,7 +2709,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wire-pass-bio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "argon2",
@@ -2782,6 +2782,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "libc",
  "qrcode",
  "quick-xml",
  "rand 0.8.8",
@@ -2801,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2810,12 +2811,14 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "hex",
+ "hkdf",
  "libc",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2831,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2844,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

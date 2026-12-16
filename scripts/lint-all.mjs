@@ -14,6 +14,7 @@ const ALLOWED_TOP_LEVEL_DIRS = new Set([
   'docs',
   'node_modules',
   'scripts',
+  'skills',
   'target',
   'test-results',
   'tests'

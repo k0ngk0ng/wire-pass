@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-bio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -5494,8 +5494,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-pass-cli"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs 5.0.1",
+ "hex",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wire-pass-bio",
+ "wire-pass-core",
+ "wire-pass-daemon",
+ "wire-pass-ipc",
+ "zeroize",
+]
+
+[[package]]
 name = "wire-pass-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "argon2",
@@ -5510,6 +5536,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "libc",
  "qrcode",
  "quick-xml 0.37.5",
  "rand 0.8.8",
@@ -5528,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5537,12 +5564,14 @@ dependencies = [
  "dirs 5.0.1",
  "ed25519-dalek",
  "hex",
+ "hkdf",
  "libc",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5557,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "dirs 5.0.1",
@@ -5569,13 +5598,14 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tokio",
+ "wire-pass-cli",
  "wire-pass-core",
  "wire-pass-daemon",
 ]
 
 [[package]]
 name = "wire-pass-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

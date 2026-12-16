@@ -13,15 +13,24 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Mutex;
-use wire_pass_core::crypto::SecretKey;
-use wire_pass_core::device::EmergencyKit;
-use wire_pass_core::schema::KdfParams;
-use wire_pass_core::storage::VaultStore;
+use wire_pass_cli::commands::{parse_cli, run_cli, BUILTIN_SKILL_MD};
+#[cfg(target_os = "windows")]
+use wire_pass_cli::nmh::NMH_HOST_NAME;
+use wire_pass_cli::nmh::{build_nmh_manifest, default_nmh_manifest_path, SUPPORTED_BROWSERS};
+use wire_pass_core::kdbx::save_kdbx4_atomic;
+use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxKdfParams};
+use wire_pass_core::keyfile::{load_keyfile, write_keyfile_v2};
+use wire_pass_core::memory::{harden_process, ZeroingSystemAlloc};
 use wire_pass_daemon::hitl::NativeOsHitlApprover;
 use wire_pass_daemon::server::{build_router, AppState};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
 
+#[global_allocator]
+static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
+
 const DAEMON_BIND: &str = "127.0.0.1:47891";
+const DEFAULT_CHROME_EXT_ID: &str = "wirepasschromeextensionid0000000";
+const DEFAULT_FIREFOX_EXT_ID: &str = "wire-pass@k0ngk0ng.dev";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +43,8 @@ struct DesktopSettings {
     clipboard_clear_secs: u64,
     lock_on_screen_lock: bool,
     lock_on_minimize: bool,
+    prevent_screen_capture: bool,
+    backup_before_save: bool,
     max_domains_per_5s: usize,
     launch_at_login: bool,
     minimize_to_tray_on_close: bool,
@@ -52,10 +63,12 @@ impl Default for DesktopSettings {
             quick_pick_shortcut: "CommandOrControl+K".to_string(),
             lock_shortcut: "CommandOrControl+Shift+L".to_string(),
             new_entry_shortcut: "CommandOrControl+N".to_string(),
-            auto_lock_secs: 900,
+            auto_lock_secs: 300,
             clipboard_clear_secs: 20,
             lock_on_screen_lock: true,
             lock_on_minimize: false,
+            prevent_screen_capture: true,
+            backup_before_save: true,
             max_domains_per_5s: 3,
             launch_at_login: false,
             minimize_to_tray_on_close: true,
@@ -72,7 +85,8 @@ impl Default for DesktopSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopPrefs {
-    vault_dir: String,
+    db_path: String,
+    keyfile_path: Option<String>,
     settings: DesktopSettings,
 }
 
@@ -80,7 +94,7 @@ struct DesktopPrefs {
 struct EmbeddedDaemonHolder {
     running_url: Option<String>,
     bearer_token: Option<String>,
-    vault_dir: Option<String>,
+    db_path: Option<String>,
     ssh_agent_socket: Option<String>,
     daemon: Option<Arc<Mutex<DaemonCore>>>,
 }
@@ -94,23 +108,31 @@ struct BootstrapResponse {
     mode: String,
     daemon_url: String,
     token: String,
-    vault_dir: String,
-    default_vault_dir: String,
-    suggested_dirs: Vec<String>,
-    secret_key_path: String,
-    has_local_secret_key: bool,
-    hostname: String,
+    db_path: String,
+    keyfile_path: Option<String>,
+    default_db_path: String,
+    suggested_kdbx_files: Vec<String>,
     ssh_agent_socket: String,
     settings: DesktopSettings,
 }
 
 #[derive(Serialize)]
-struct InitVaultResponse {
-    daemon_url: String,
-    token: String,
-    vault_dir: String,
-    secret_key_path: String,
-    emergency_kit: EmergencyKit,
+struct BrowserIntegrationStatus {
+    id: String,
+    name: String,
+    enabled: bool,
+    manifest_path: String,
+}
+
+#[derive(Serialize)]
+struct CliAndSkillStatus {
+    cli_installed: bool,
+    cli_path: String,
+    cli_in_path: bool,
+    bundled_exe: String,
+    skill_installed: bool,
+    skill_paths: Vec<String>,
+    skill_content: String,
 }
 
 fn config_dir() -> PathBuf {
@@ -128,11 +150,7 @@ fn runtime_dir() -> PathBuf {
 }
 
 fn prefs_path() -> PathBuf {
-    config_dir().join("desktop.json")
-}
-
-fn local_secret_key_path() -> PathBuf {
-    config_dir().join("local-secret.key")
+    config_dir().join("desktop-v2.json")
 }
 
 fn daemon_token_path() -> PathBuf {
@@ -141,45 +159,6 @@ fn daemon_token_path() -> PathBuf {
 
 fn ssh_agent_socket_path() -> PathBuf {
     runtime_dir().join("ssh-agent.sock")
-}
-
-fn detect_hostname() -> String {
-    Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().trim_end_matches(".local").to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "my-desktop".to_string())
-}
-
-fn collect_suggested_vault_dirs() -> Vec<String> {
-    let mut dirs_found = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        let cloud_dir = home.join("Library/CloudStorage");
-        if let Ok(entries) = fs::read_dir(&cloud_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("OneDrive") {
-                    dirs_found.push(entry.path().join("WirePass").to_string_lossy().into_owned());
-                }
-            }
-        }
-        let onedrive = home.join("OneDrive");
-        if onedrive.exists() {
-            dirs_found.push(onedrive.join("WirePass").to_string_lossy().into_owned());
-        }
-    }
-    let local_fallback = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("wire-pass")
-        .join("vault")
-        .to_string_lossy()
-        .into_owned();
-    if !dirs_found.contains(&local_fallback) {
-        dirs_found.push(local_fallback);
-    }
-    dirs_found
 }
 
 fn write_restricted(path: &Path, content: &str) -> Result<(), String> {
@@ -207,10 +186,75 @@ fn write_prefs(prefs: &DesktopPrefs) -> Result<(), String> {
     write_restricted(&prefs_path(), &text)
 }
 
-fn save_vault_dir_pref(vault_dir: &str) -> Result<(), String> {
-    let mut prefs = load_prefs();
-    prefs.vault_dir = vault_dir.to_string();
-    write_prefs(&prefs)
+fn discover_kdbx_files() -> (String, Vec<String>) {
+    let mut found = Vec::new();
+    let mut default_dir: Option<PathBuf> = None;
+
+    if let Some(home) = dirs::home_dir() {
+        let mut scan_roots = Vec::new();
+        let cloud_dir = home.join("Library/CloudStorage");
+        if let Ok(entries) = fs::read_dir(&cloud_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("OneDrive") {
+                    if default_dir.is_none() {
+                        default_dir = Some(entry.path());
+                    }
+                    scan_roots.push(entry.path());
+                }
+            }
+        }
+        let legacy_od = home.join("OneDrive");
+        if legacy_od.exists() {
+            if default_dir.is_none() {
+                default_dir = Some(legacy_od.clone());
+            }
+            scan_roots.push(legacy_od);
+        }
+        for root in scan_roots {
+            scan_kdbx_shallow(&root, 2, &mut found);
+        }
+    }
+
+    let default_path = default_dir
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("wire-pass")
+        })
+        .join("WirePass.kdbx")
+        .to_string_lossy()
+        .into_owned();
+    (default_path, found)
+}
+
+fn scan_kdbx_shallow(dir: &Path, depth: usize, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 12 {
+            return;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kdbx"))
+            {
+                let s = path.to_string_lossy().into_owned();
+                if !s.ends_with(".old.kdbx") && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        } else if depth > 0 && path.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                scan_kdbx_shallow(&path, depth - 1, out);
+            }
+        }
+    }
 }
 
 fn dispatch_window_event(app: &tauri::AppHandle, event_name: &str, focus_window: bool) {
@@ -266,16 +310,7 @@ fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
             }
             return Ok(());
         }
-        let program_path = exe
-            .ancestors()
-            .find(|p| p.extension().is_some_and(|e| e == "app"))
-            .map(|app_bundle| {
-                app_bundle
-                    .join("Contents/MacOS/wire-pass-desktop")
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_else(|| exe.to_string_lossy().into_owned());
+        let program_path = exe.to_string_lossy().into_owned();
         let xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>com.k0ngk0ng.wirepass</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{program_path}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
         );
@@ -344,7 +379,30 @@ fn is_macos_screen_locked() -> bool {
     false
 }
 
-fn spawn_screen_lock_watcher(app: tauri::AppHandle) {
+#[cfg(target_os = "macos")]
+fn os_idle_secs() -> Option<u64> {
+    let out = Command::new("ioreg")
+        .args(["-c", "IOHIDSystem", "-d4"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    for line in text.lines() {
+        if let Some(pos) = line.find("\"HIDIdleTime\" = ") {
+            let num_part = line[pos + 16..].trim();
+            if let Ok(ns) = num_part.parse::<u64>() {
+                return Some(ns / 1_000_000_000);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_idle_secs() -> Option<u64> {
+    None
+}
+
+fn spawn_security_watcher(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last_wall = SystemTime::now();
         let mut was_locked = false;
@@ -358,16 +416,21 @@ fn spawn_screen_lock_watcher(app: tauri::AppHandle) {
             last_wall = now;
 
             let prefs = load_prefs();
-            if !prefs.settings.lock_on_screen_lock {
+            if prefs.settings.lock_on_screen_lock {
+                let screen_locked = is_macos_screen_locked();
+                if jumped || (screen_locked && !was_locked) {
+                    lock_embedded_daemon(&app, "screen_lock_or_sleep");
+                }
+                was_locked = screen_locked;
+            } else {
                 was_locked = false;
-                continue;
             }
 
-            let screen_locked = is_macos_screen_locked();
-            if jumped || (screen_locked && !was_locked) {
-                lock_embedded_daemon(&app, "screen_lock_or_sleep");
+            if let Some(idle) = os_idle_secs() {
+                if idle >= prefs.settings.auto_lock_secs {
+                    lock_embedded_daemon(&app, "os_idle_timeout");
+                }
             }
-            was_locked = screen_locked;
         }
     });
 }
@@ -426,15 +489,16 @@ fn spawn_embedded_ssh_agent(socket_path: PathBuf, daemon: Arc<Mutex<DaemonCore>>
 
 fn start_embedded_daemon(
     state: &ManagedDesktopState,
-    vault_dir: PathBuf,
-    initial_unlock: Option<(String, SecretKey)>,
+    db_path: PathBuf,
+    keyfile_path: Option<PathBuf>,
+    initial_password: Option<String>,
 ) -> Result<(String, String, String), String> {
     let mut guard = state
         .holder
         .lock()
         .map_err(|_| "state lock poisoned".to_string())?;
     if let (Some(url), Some(tok)) = (&guard.running_url, &guard.bearer_token) {
-        if guard.vault_dir.as_deref() == Some(vault_dir.to_string_lossy().as_ref()) {
+        if guard.db_path.as_deref() == Some(db_path.to_string_lossy().as_ref()) {
             return Ok((
                 url.clone(),
                 tok.clone(),
@@ -447,14 +511,20 @@ fn start_embedded_daemon(
     let config = DaemonConfig {
         warm_ttl_secs: prefs.settings.auto_lock_secs.clamp(30, 86_400),
         max_distinct_domains_in_window: prefs.settings.max_domains_per_5s.clamp(2, 50),
+        backup_before_save: prefs.settings.backup_before_save,
         ..DaemonConfig::default()
     };
 
-    let mut core = DaemonCore::new(vault_dir.clone(), config, Arc::new(NativeOsHitlApprover))
-        .map_err(|e| e.to_string())?;
+    let mut core = DaemonCore::new(
+        db_path.clone(),
+        keyfile_path,
+        config,
+        Arc::new(NativeOsHitlApprover),
+    )
+    .map_err(|e| e.to_string())?;
 
-    if let Some((pw, sk)) = initial_unlock {
-        core.unlock_warm(&pw, &sk, None)
+    if let Some(pw) = initial_password {
+        core.unlock(Some(&pw), None, true)
             .map_err(|e| e.to_string())?;
     }
 
@@ -532,7 +602,7 @@ fn start_embedded_daemon(
     let url = format!("http://{addr}");
     guard.running_url = Some(url.clone());
     guard.bearer_token = Some(bearer_token.clone());
-    guard.vault_dir = Some(vault_dir.to_string_lossy().into_owned());
+    guard.db_path = Some(db_path.to_string_lossy().into_owned());
     guard.ssh_agent_socket = Some(ssh_sock_str.clone());
     guard.daemon = Some(state_arc);
     Ok((url, bearer_token, ssh_sock_str))
@@ -542,50 +612,28 @@ fn start_embedded_daemon(
 fn bootstrap_desktop(
     state: tauri::State<'_, ManagedDesktopState>,
 ) -> Result<BootstrapResponse, String> {
-    let suggested_dirs = collect_suggested_vault_dirs();
-    let default_vault_dir = suggested_dirs
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "~/OneDrive/WirePass".to_string());
-    let sk_path = local_secret_key_path();
-    let has_local_secret_key = sk_path.exists();
-    let hostname = detect_hostname();
+    let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
     let prefs = load_prefs();
 
-    if !prefs.vault_dir.trim().is_empty() {
-        let path = PathBuf::from(&prefs.vault_dir);
-        if path.join("manifest.json").exists() {
-            let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(&state, path, None)?;
+    if !prefs.db_path.trim().is_empty() {
+        let path = PathBuf::from(&prefs.db_path);
+        if path.exists() {
+            let kf = prefs
+                .keyfile_path
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let (daemon_url, token, ssh_agent_socket) =
+                start_embedded_daemon(&state, path, kf, None)?;
             return Ok(BootstrapResponse {
                 mode: "ready".to_string(),
                 daemon_url,
                 token,
-                vault_dir: prefs.vault_dir,
-                default_vault_dir,
-                suggested_dirs,
-                secret_key_path: sk_path.to_string_lossy().into_owned(),
-                has_local_secret_key,
-                hostname,
+                db_path: prefs.db_path,
+                keyfile_path: prefs.keyfile_path,
+                default_db_path,
+                suggested_kdbx_files,
                 ssh_agent_socket,
-                settings: prefs.settings,
-            });
-        }
-    }
-
-    if let Ok(existing_tok) = fs::read_to_string(daemon_token_path()) {
-        let trimmed = existing_tok.trim().to_string();
-        if !trimmed.is_empty() && std::net::TcpStream::connect(DAEMON_BIND).is_ok() {
-            return Ok(BootstrapResponse {
-                mode: "ready".to_string(),
-                daemon_url: format!("http://{DAEMON_BIND}"),
-                token: trimmed,
-                vault_dir: default_vault_dir.clone(),
-                default_vault_dir,
-                suggested_dirs,
-                secret_key_path: sk_path.to_string_lossy().into_owned(),
-                has_local_secret_key,
-                hostname,
-                ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
                 settings: prefs.settings,
             });
         }
@@ -595,15 +643,124 @@ fn bootstrap_desktop(
         mode: "needs_setup".to_string(),
         daemon_url: format!("http://{DAEMON_BIND}"),
         token: String::new(),
-        vault_dir: default_vault_dir.clone(),
-        default_vault_dir,
-        suggested_dirs,
-        secret_key_path: sk_path.to_string_lossy().into_owned(),
-        has_local_secret_key,
-        hostname,
+        db_path: suggested_kdbx_files
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_db_path.clone()),
+        keyfile_path: None,
+        default_db_path,
+        suggested_kdbx_files,
         ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
         settings: prefs.settings,
     })
+}
+
+#[tauri::command]
+fn create_and_start_kdbx(
+    state: tauri::State<'_, ManagedDesktopState>,
+    db_path: String,
+    keyfile_path: Option<String>,
+    master_password: String,
+    db_name: String,
+) -> Result<BootstrapResponse, String> {
+    if master_password.len() < 8 {
+        return Err("主密码至少需要 8 位字符".to_string());
+    }
+    let path = PathBuf::from(db_path.trim());
+    let kf_opt = keyfile_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let kf_bytes = match &kf_opt {
+        Some(kf) => {
+            let kf_p = PathBuf::from(kf);
+            if !kf_p.exists() {
+                write_keyfile_v2(&kf_p).map_err(|e| e.to_string())?;
+            }
+            Some(load_keyfile(&kf_p).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    let composite = CompositeKey::from_credentials(Some(&master_password), kf_bytes.as_deref())
+        .map_err(|e| e.to_string())?;
+    let name = if db_name.trim().is_empty() {
+        "WirePass"
+    } else {
+        db_name.trim()
+    };
+    let db = KdbxDatabase::new(name, KdbxKdfParams::standard());
+    save_kdbx4_atomic(&path, &db, &composite, false).map_err(|e| e.to_string())?;
+
+    let mut prefs = load_prefs();
+    prefs.db_path = path.to_string_lossy().into_owned();
+    prefs.keyfile_path = kf_opt.clone();
+    write_prefs(&prefs)?;
+
+    let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(
+        &state,
+        path.clone(),
+        kf_opt.as_ref().map(PathBuf::from),
+        Some(master_password),
+    )?;
+    let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    Ok(BootstrapResponse {
+        mode: "ready".to_string(),
+        daemon_url,
+        token,
+        db_path: path.to_string_lossy().into_owned(),
+        keyfile_path: kf_opt,
+        default_db_path,
+        suggested_kdbx_files,
+        ssh_agent_socket,
+        settings: prefs.settings,
+    })
+}
+
+#[tauri::command]
+fn open_and_start_kdbx(
+    state: tauri::State<'_, ManagedDesktopState>,
+    db_path: String,
+    keyfile_path: Option<String>,
+) -> Result<BootstrapResponse, String> {
+    let path = PathBuf::from(db_path.trim());
+    if !path.exists() {
+        return Err(format!("找不到 .kdbx 数据库文件：{}", path.display()));
+    }
+    let kf_opt = keyfile_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut prefs = load_prefs();
+    prefs.db_path = path.to_string_lossy().into_owned();
+    prefs.keyfile_path = kf_opt.clone();
+    write_prefs(&prefs)?;
+
+    let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(
+        &state,
+        path.clone(),
+        kf_opt.as_ref().map(PathBuf::from),
+        None,
+    )?;
+    let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    Ok(BootstrapResponse {
+        mode: "ready".to_string(),
+        daemon_url,
+        token,
+        db_path: path.to_string_lossy().into_owned(),
+        keyfile_path: kf_opt,
+        default_db_path,
+        suggested_kdbx_files,
+        ssh_agent_socket,
+        settings: prefs.settings,
+    })
+}
+
+#[tauri::command]
+fn generate_local_keyfile(target_path: Option<String>) -> Result<String, String> {
+    let path = match target_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => config_dir().join("wirepass-local.keyx"),
+    };
+    write_keyfile_v2(&path).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -638,16 +795,19 @@ fn save_desktop_settings(
     next_prefs.settings = settings.clone();
     write_prefs(&next_prefs)?;
 
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_content_protected(settings.prevent_screen_capture);
+    }
     if let Ok(menu) = build_app_menu(&app, &settings) {
         let _ = app.set_menu(menu);
     }
-
     if let Ok(guard) = state.holder.lock() {
         if let Some(daemon) = &guard.daemon {
             if let Ok(mut d) = daemon.try_lock() {
                 d.update_config(
                     Some(settings.auto_lock_secs),
                     Some(settings.max_domains_per_5s),
+                    Some(settings.backup_before_save),
                     false,
                 );
             }
@@ -657,14 +817,268 @@ fn save_desktop_settings(
     Ok(settings)
 }
 
+fn ensure_nmh_wrapper_script() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        let wrapper = config_dir().join("wirepass-nmh.sh");
+        let content = format!("#!/bin/sh\nexec \"{}\" nmh \"$@\"\n", exe.to_string_lossy());
+        if let Some(parent) = wrapper.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&wrapper, content).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        Ok(wrapper.to_string_lossy().into_owned())
+    }
+    #[cfg(windows)]
+    {
+        let wrapper = config_dir().join("wirepass-nmh.cmd");
+        let content = format!("@echo off\r\n\"{}\" nmh %*\r\n", exe.to_string_lossy());
+        if let Some(parent) = wrapper.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&wrapper, content).map_err(|e| e.to_string())?;
+        Ok(wrapper.to_string_lossy().into_owned())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(exe.to_string_lossy().into_owned())
+    }
+}
+
+fn browser_display_name(id: &str) -> &'static str {
+    match id {
+        "chrome" => "Google Chrome",
+        "edge" => "Microsoft Edge",
+        "firefox" => "Mozilla Firefox",
+        "brave" => "Brave",
+        "vivaldi" => "Vivaldi",
+        "chromium" => "Chromium",
+        _ => "Browser",
+    }
+}
+
 #[tauri::command]
-fn pick_directory() -> Result<Option<String>, String> {
+fn get_browser_integrations() -> Vec<BrowserIntegrationStatus> {
+    SUPPORTED_BROWSERS
+        .iter()
+        .filter_map(|id| {
+            let path = default_nmh_manifest_path(id).ok()?;
+            Some(BrowserIntegrationStatus {
+                id: (*id).to_string(),
+                name: browser_display_name(id).to_string(),
+                enabled: path.exists(),
+                manifest_path: path.to_string_lossy().into_owned(),
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn set_browser_integration(
+    browser: String,
+    enabled: bool,
+    extension_id: Option<String>,
+) -> Result<Vec<BrowserIntegrationStatus>, String> {
+    let manifest_path = default_nmh_manifest_path(&browser)?;
+    if !enabled {
+        if manifest_path.exists() {
+            fs::remove_file(&manifest_path).map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_os = "windows")]
+        remove_windows_nmh_reg(&browser);
+        return Ok(get_browser_integrations());
+    }
+
+    let proxy_path = ensure_nmh_wrapper_script()?;
+    let ext_id = extension_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if browser.eq_ignore_ascii_case("firefox") {
+                DEFAULT_FIREFOX_EXT_ID.to_string()
+            } else {
+                DEFAULT_CHROME_EXT_ID.to_string()
+            }
+        });
+    let manifest = build_nmh_manifest(&browser, &proxy_path, &ext_id)?;
+    if let Some(parent) = manifest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    fs::write(&manifest_path, body).map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "windows")]
+    write_windows_nmh_reg(&browser, &manifest_path);
+
+    Ok(get_browser_integrations())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_nmh_reg_key(browser: &str) -> String {
+    match browser.to_ascii_lowercase().as_str() {
+        "firefox" => format!("HKCU\\Software\\Mozilla\\NativeMessagingHosts\\{NMH_HOST_NAME}"),
+        "edge" => format!("HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{NMH_HOST_NAME}"),
+        _ => format!("HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{NMH_HOST_NAME}"),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_nmh_reg(browser: &str, manifest_path: &Path) {
+    let key = windows_nmh_reg_key(browser);
+    let val = manifest_path.to_string_lossy().into_owned();
+    let _ = Command::new("reg")
+        .args(["add", &key, "/ve", "/t", "REG_SZ", "/d", &val, "/f"])
+        .output();
+}
+
+#[cfg(target_os = "windows")]
+fn remove_windows_nmh_reg(browser: &str) {
+    let key = windows_nmh_reg_key(browser);
+    let _ = Command::new("reg").args(["delete", &key, "/f"]).output();
+}
+
+fn preferred_cli_install_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    {
+        out.push(PathBuf::from("/usr/local/bin/wirepass"));
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join(".local/bin/wirepass"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            out.push(local.join("WirePass\\bin\\wirepass.cmd"));
+        }
+    }
+    out
+}
+
+fn default_skill_target_paths() -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        targets.push(home.join(".agents/skills/wirepass/SKILL.md"));
+        let claude_dir = home.join(".claude");
+        if claude_dir.exists() {
+            targets.push(claude_dir.join("skills/wirepass/SKILL.md"));
+        }
+    }
+    targets
+}
+
+#[tauri::command]
+fn get_cli_and_skill_status() -> CliAndSkillStatus {
+    let bundled = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let candidates = preferred_cli_install_paths();
+    let existing = candidates.iter().find(|p| p.exists());
+    let cli_path = existing
+        .or_else(|| candidates.last())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let cli_in_path = existing
+        .and_then(|p| p.parent())
+        .and_then(|d| d.to_str())
+        .is_some_and(|dir| {
+            path_env
+                .split(if cfg!(windows) { ';' } else { ':' })
+                .any(|p| p == dir)
+        });
+
+    let skill_targets = default_skill_target_paths();
+    let skill_installed = !skill_targets.is_empty() && skill_targets.iter().all(|p| p.exists());
+    CliAndSkillStatus {
+        cli_installed: existing.is_some(),
+        cli_path,
+        cli_in_path,
+        bundled_exe: bundled,
+        skill_installed,
+        skill_paths: skill_targets
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        skill_content: BUILTIN_SKILL_MD.to_string(),
+    }
+}
+
+#[tauri::command]
+fn install_cli_to_path() -> Result<CliAndSkillStatus, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        for target in preferred_cli_install_paths() {
+            if let Some(parent) = target.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            if target.exists() || target.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&target);
+            }
+            if std::os::unix::fs::symlink(&exe, &target).is_ok() {
+                return Ok(get_cli_and_skill_status());
+            }
+        }
+        Err("无法写入 /usr/local/bin 或 ~/.local/bin，请检查目录权限".to_string())
+    }
+    #[cfg(windows)]
+    {
+        let target = preferred_cli_install_paths()
+            .into_iter()
+            .next()
+            .ok_or_else(|| "无法定位安装目录".to_string())?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = format!("@echo off\r\n\"{}\" %*\r\n", exe.to_string_lossy());
+        fs::write(&target, body).map_err(|e| e.to_string())?;
+        Ok(get_cli_and_skill_status())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = exe;
+        Err("unsupported platform".to_string())
+    }
+}
+
+#[tauri::command]
+fn uninstall_cli() -> Result<CliAndSkillStatus, String> {
+    for target in preferred_cli_install_paths() {
+        if target.exists() || target.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&target);
+        }
+    }
+    Ok(get_cli_and_skill_status())
+}
+
+#[tauri::command]
+fn install_ai_skill() -> Result<CliAndSkillStatus, String> {
+    let targets = default_skill_target_paths();
+    if targets.is_empty() {
+        return Err("无法定位用户主目录".to_string());
+    }
+    for target in targets {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&target, BUILTIN_SKILL_MD).map_err(|e| e.to_string())?;
+    }
+    Ok(get_cli_and_skill_status())
+}
+
+#[tauri::command]
+fn pick_kdbx_file() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("osascript")
             .args([
                 "-e",
-                "POSIX path of (choose folder with prompt \"选择 WirePass 同步目录（如 OneDrive 文件夹）\")",
+                "POSIX path of (choose file with prompt \"选择 KeePass (.kdbx) 数据库文件\")",
             ])
             .output()
             .map_err(|e| e.to_string())?;
@@ -672,41 +1086,33 @@ fn pick_directory() -> Result<Option<String>, String> {
             return Ok(None);
         }
         let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if chosen.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(chosen.trim_end_matches('/').to_string()))
-        }
+        Ok((!chosen.is_empty()).then_some(chosen))
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'KeePass (*.kdbx)|*.kdbx|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
             .output()
             .map_err(|e| e.to_string())?;
         let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if chosen.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(chosen))
-        }
+        Ok((!chosen.is_empty()).then_some(chosen))
     }
     #[cfg(target_os = "linux")]
     {
         let out = Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=WirePass"])
+            .args([
+                "--file-selection",
+                "--file-filter=*.kdbx",
+                "--title=选择 .kdbx 文件",
+            ])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Ok(None);
         }
         let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if chosen.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(chosen))
-        }
+        Ok((!chosen.is_empty()).then_some(chosen))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -715,88 +1121,96 @@ fn pick_directory() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn init_and_start_vault(
-    state: tauri::State<'_, ManagedDesktopState>,
-    vault_dir: String,
-    master_password: String,
-    device_label: String,
-) -> Result<InitVaultResponse, String> {
-    if master_password.len() < 8 {
-        return Err("主密码至少需要 8 位字符".to_string());
+fn save_kdbx_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file name with prompt \"新建 WirePass (.kdbx) 数据库\" default name \"WirePass.kdbx\")",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let mut chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !chosen.is_empty() && !chosen.to_ascii_lowercase().ends_with(".kdbx") {
+            chosen.push_str(".kdbx");
+        }
+        Ok((!chosen.is_empty()).then_some(chosen))
     }
-    let path = PathBuf::from(vault_dir.trim());
-    let (_store, _session, kit) = VaultStore::init(
-        &path,
-        &master_password,
-        if device_label.trim().is_empty() {
-            "desktop"
-        } else {
-            device_label.trim()
-        },
-        KdfParams::standard(),
-        None,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let sk_path = local_secret_key_path();
-    write_restricted(&sk_path, &kit.secret_key_formatted)?;
-    save_vault_dir_pref(&path.to_string_lossy())?;
-
-    let sk = SecretKey::parse_formatted(&kit.secret_key_formatted).map_err(|e| e.to_string())?;
-    let (daemon_url, token, _ssh) =
-        start_embedded_daemon(&state, path.clone(), Some((master_password, sk)))?;
-
-    Ok(InitVaultResponse {
-        daemon_url,
-        token,
-        vault_dir: path.to_string_lossy().into_owned(),
-        secret_key_path: sk_path.to_string_lossy().into_owned(),
-        emergency_kit: kit,
-    })
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'KeePass (*.kdbx)|*.kdbx'; $d.FileName = 'WirePass.kdbx'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--save", "--filename=WirePass.kdbx"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
 }
 
 #[tauri::command]
-fn open_and_start_vault(
-    state: tauri::State<'_, ManagedDesktopState>,
-    vault_dir: String,
-    secret_key: Option<String>,
-) -> Result<BootstrapResponse, String> {
-    let path = PathBuf::from(vault_dir.trim());
-    if !path.join("manifest.json").exists() {
-        return Err(format!(
-            "该目录中没有找到 WirePass 保险库 (manifest.json): {}",
-            path.display()
-        ));
+fn pick_keyfile() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"选择本机密钥文件 (.keyx / .key)\")",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
     }
-    let sk_path = local_secret_key_path();
-    if let Some(sk_str) = secret_key.filter(|s| !s.trim().is_empty()) {
-        SecretKey::parse_formatted(&sk_str)
-            .map_err(|_| "离线安全密钥格式无效，应以 WP- 开头".to_string())?;
-        write_restricted(&sk_path, sk_str.trim())?;
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Key File (*.keyx;*.key)|*.keyx;*.key|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
     }
-    save_vault_dir_pref(&path.to_string_lossy())?;
-    let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(&state, path.clone(), None)?;
-    let prefs = load_prefs();
-    Ok(BootstrapResponse {
-        mode: "ready".to_string(),
-        daemon_url,
-        token,
-        vault_dir: path.to_string_lossy().into_owned(),
-        default_vault_dir: path.to_string_lossy().into_owned(),
-        suggested_dirs: collect_suggested_vault_dirs(),
-        secret_key_path: sk_path.to_string_lossy().into_owned(),
-        has_local_secret_key: sk_path.exists(),
-        hostname: detect_hostname(),
-        ssh_agent_socket,
-        settings: prefs.settings,
-    })
-}
-
-#[tauri::command]
-fn read_local_secret_key() -> Result<String, String> {
-    fs::read_to_string(local_secret_key_path())
-        .map(|s| s.trim().to_string())
-        .map_err(|e| e.to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--title=选择密钥文件"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
 }
 
 fn build_app_menu(
@@ -908,7 +1322,39 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn should_run_cli_mode() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(arg0) = args.first() {
+        let bin_name = Path::new(arg0)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if bin_name.eq_ignore_ascii_case("wirepass") {
+            return true;
+        }
+    }
+    let Some(first) = args.get(1) else {
+        return false;
+    };
+    !first.starts_with("-psn_")
+}
+
 fn main() {
+    if should_run_cli_mode() {
+        let cli = parse_cli();
+        let Ok(rt) = tokio::runtime::Runtime::new() else {
+            eprintln!("wirepass error: failed to initialize runtime");
+            std::process::exit(1);
+        };
+        if let Err(err) = rt.block_on(run_cli(cli)) {
+            eprintln!("wirepass error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let _ = harden_process();
+
     let _ = tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -930,12 +1376,13 @@ fn main() {
             }
             let _ = setup_tray(handle);
             let _ = apply_global_shortcut(handle, &prefs.settings.global_summon_shortcut);
-            if prefs.settings.start_minimized {
-                if let Some(win) = app.get_webview_window("main") {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_content_protected(prefs.settings.prevent_screen_capture);
+                if prefs.settings.start_minimized {
                     let _ = win.hide();
                 }
             }
-            spawn_screen_lock_watcher(handle.clone());
+            spawn_security_watcher(handle.clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -959,12 +1406,20 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap_desktop,
+            create_and_start_kdbx,
+            open_and_start_kdbx,
+            generate_local_keyfile,
             get_desktop_settings,
             save_desktop_settings,
-            pick_directory,
-            init_and_start_vault,
-            open_and_start_vault,
-            read_local_secret_key
+            get_browser_integrations,
+            set_browser_integration,
+            get_cli_and_skill_status,
+            install_cli_to_path,
+            uninstall_cli,
+            install_ai_skill,
+            pick_kdbx_file,
+            save_kdbx_file,
+            pick_keyfile
         ])
         .run(tauri::generate_context!());
 }

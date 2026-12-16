@@ -1,21 +1,34 @@
 import Foundation
 
-struct MobileEnrollmentBundle: Decodable {
-    let private_key_b64: String
-    let enrollment: MobileEnrollmentRequestDto
-    let qr_svg: String
+struct KdbxCompositeResult: Decodable {
+    let composite_key_b64: String
 }
 
-struct MobileEnrollmentRequestDto: Codable {
-    let device_id: String
-    let label: String
-    let kind: String
-    let public_key_b64: String
-    let verification_code: String
+struct KdbxEntrySummary: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let username: String
+    let url: String
+    let group: String
+    let has_totp: Bool
+}
+
+struct KdbxEntrySecret: Decodable {
+    let id: String
+    let group: String
+    let title: String
+    let username: String
+    let password: String
+    let url: String
+    let notes: String
+    let totp: String?
 }
 
 final class WirePassFfiBridge {
-    private func consume<T: Decodable>(_ ptr: UnsafeMutablePointer<CChar>?, freeFn: (UnsafeMutablePointer<CChar>?) -> Void) throws -> T {
+    private func consume<T: Decodable>(
+        _ ptr: UnsafeMutablePointer<CChar>?,
+        freeFn: (UnsafeMutablePointer<CChar>?) -> Void
+    ) throws -> T {
         guard let ptr else {
             throw NSError(domain: "wire-pass-ffi", code: -1)
         }

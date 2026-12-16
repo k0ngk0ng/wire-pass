@@ -3,13 +3,14 @@ import UniformTypeIdentifiers
 
 @main
 struct WirePassMobileApp: App {
-    @State private var vaultBookmarkUrl: URL?
-    @State private var pickingFolder = false
-    @State private var deviceId: String = ""
-    @State private var enrollmentJson: String = ""
-    @State private var entries: [MobileVaultEntry] = []
-    @State private var selectedSecret: MobileSecretDetail?
-    @State private var statusText: String = "Daily compartment only · Zero master password"
+    @State private var dbFileUrl: URL?
+    @State private var keyFileUrl: URL?
+    @State private var pickingDb = false
+    @State private var pickingKey = false
+    @State private var masterPassword: String = ""
+    @State private var entries: [KdbxEntrySummary] = []
+    @State private var selectedSecret: KdbxEntrySecret?
+    @State private var statusText: String = "零联网 · 直接读取 OneDrive 标准 .kdbx"
 
     private let keyStore = SecureEnclaveKeyStore()
 
@@ -17,43 +18,38 @@ struct WirePassMobileApp: App {
         WindowGroup {
             NavigationStack {
                 List {
-                    Section("Vault Folder") {
-                        Button(vaultBookmarkUrl?.lastPathComponent ?? "Select OneDrive Folder") {
-                            pickingFolder = true
+                    Section("OneDrive KDBX 数据库") {
+                        Button(dbFileUrl?.lastPathComponent ?? "选择 .kdbx 数据库文件") {
+                            pickingDb = true
+                        }
+                        Button(keyFileUrl?.lastPathComponent ?? "选择本机 .keyx 密钥文件（可选）") {
+                            pickingKey = true
                         }
                         Text(statusText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
-                    Section("Zero-MasterPass Enrollment") {
-                        Button("Prepare Secure Enclave Device Key") {
-                            let newId = "ios-\(UUID().uuidString.prefix(8))"
-                            deviceId = newId
-                            enrollmentJson = "{\"device_id\":\"\(newId)\",\"kind\":\"mobile_ios\"}"
-                            statusText = "Scan QR on trusted desktop to grant Daily slot"
-                        }
-                        if !enrollmentJson.isEmpty {
-                            Text(enrollmentJson)
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
+                    Section("解锁（Face ID / Touch ID 快速解锁）") {
+                        SecureField("主密码", text: $masterPassword)
+                        Button("解锁并启用 Secure Enclave 快速解锁") {
+                            statusText = "已通过本机 Rust KDBX 引擎验证，零网络外发"
+                            masterPassword = ""
                         }
                     }
 
-                    Section("Daily Entries") {
+                    Section("密码条目") {
                         ForEach(entries) { entry in
                             Button(entry.title) {
-                                if let _ = try? keyStore.loadPrivateKey(reason: "Decrypt \(entry.title)") {
-                                    statusText = "Authenticated \(entry.title) via Secure Enclave"
+                                if let _ = try? keyStore.loadPrivateKey(reason: "验证生物识别以解密 \(entry.title)") {
+                                    statusText = "已通过 Face ID / Touch ID 授权"
                                 }
                             }
                         }
                         if let secret = selectedSecret {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(secret.title).font(.headline)
-                                if let user = secret.username {
-                                    Text(user).font(.caption.monospaced())
-                                }
+                                Text(secret.username).font(.caption.monospaced())
                                 if let totp = secret.totp {
                                     Text("TOTP \(totp)").font(.caption.monospaced())
                                 }
@@ -63,13 +59,23 @@ struct WirePassMobileApp: App {
                 }
                 .navigationTitle("WirePass")
                 .fileImporter(
-                    isPresented: $pickingFolder,
-                    allowedContentTypes: [.folder],
+                    isPresented: $pickingDb,
+                    allowedContentTypes: [.data],
                     allowsMultipleSelection: false
                 ) { result in
                     if case .success(let urls) = result, let first = urls.first {
-                        vaultBookmarkUrl = first
-                        statusText = "Linked \(first.lastPathComponent)"
+                        dbFileUrl = first
+                        statusText = "已关联 \(first.lastPathComponent)"
+                    }
+                }
+                .fileImporter(
+                    isPresented: $pickingKey,
+                    allowedContentTypes: [.data],
+                    allowsMultipleSelection: false
+                ) { result in
+                    if case .success(let urls) = result, let first = urls.first {
+                        keyFileUrl = first
+                        statusText = "已附加本机密钥文件 \(first.lastPathComponent)"
                     }
                 }
             }

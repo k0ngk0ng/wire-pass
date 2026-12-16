@@ -1,6 +1,8 @@
 import { KeyboardEvent as ReactKeyboardEvent, useState } from 'react';
+import { BrowserIntegrationStatus, CliAndSkillStatus } from './api';
 import {
   BotIcon,
+  CheckIcon,
   CompassIcon,
   CopyIcon,
   FolderIcon,
@@ -21,6 +23,8 @@ export interface DesktopSettings {
   clipboard_clear_secs: number;
   lock_on_screen_lock: boolean;
   lock_on_minimize: boolean;
+  prevent_screen_capture: boolean;
+  backup_before_save: boolean;
   max_domains_per_5s: number;
   launch_at_login: boolean;
   minimize_to_tray_on_close: boolean;
@@ -37,10 +41,12 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   quick_pick_shortcut: 'CommandOrControl+K',
   lock_shortcut: 'CommandOrControl+Shift+L',
   new_entry_shortcut: 'CommandOrControl+N',
-  auto_lock_secs: 900,
+  auto_lock_secs: 300,
   clipboard_clear_secs: 20,
   lock_on_screen_lock: true,
   lock_on_minimize: false,
+  prevent_screen_capture: true,
+  backup_before_save: true,
   max_domains_per_5s: 3,
   launch_at_login: false,
   minimize_to_tray_on_close: true,
@@ -52,7 +58,7 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   ssh_agent_enabled: true
 };
 
-type SettingsTab = 'general' | 'security' | 'shortcuts' | 'generator' | 'integrations';
+type SettingsTab = 'general' | 'security' | 'shortcuts' | 'browser' | 'cli' | 'generator';
 
 const CODE_KEY_MAP: Record<string, string> = {
   Space: 'Space',
@@ -71,19 +77,6 @@ const CODE_KEY_MAP: Record<string, string> = {
   Enter: 'Enter',
   Backspace: 'Backspace'
 };
-
-const MCP_SNIPPET = JSON.stringify(
-  {
-    mcpServers: {
-      wirepass: {
-        command: 'wire-pass',
-        args: ['mcp']
-      }
-    }
-  },
-  null,
-  2
-);
 
 export function isMacPlatform(): boolean {
   return /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
@@ -298,14 +291,22 @@ function ShortcutRecorderRow({ label, tag, value, disabled, onChange }: Shortcut
 interface SettingsPageProps {
   settings: DesktopSettings;
   isTauri: boolean;
-  vaultDir: string;
+  dbPath: string;
+  keyfilePath: string | null;
   sshAgentSocket: string;
   daemonUrl: string;
   token: string;
   circuitTripped: boolean;
-  activeLeases: number;
+  quickUnlockCount: number;
+  browsers: BrowserIntegrationStatus[];
+  cliStatus: CliAndSkillStatus | null;
   onSaveSettings: (next: DesktopSettings) => Promise<void>;
   onResetCircuit: () => Promise<void>;
+  onClearQuickUnlock: () => Promise<void>;
+  onToggleBrowser: (browserId: string, enabled: boolean, extId?: string) => Promise<void>;
+  onInstallCli: () => Promise<void>;
+  onUninstallCli: () => Promise<void>;
+  onInstallSkill: () => Promise<void>;
   onPreviewPassword: (mode: 'password' | 'passphrase', s: DesktopSettings) => Promise<string>;
   onSaveConnection: (url: string, tok: string) => void;
   onOpenWizard: () => void;
@@ -346,14 +347,22 @@ const SEP_OPTIONS = [
 export function SettingsPage({
   settings,
   isTauri,
-  vaultDir,
+  dbPath,
+  keyfilePath,
   sshAgentSocket,
   daemonUrl,
   token,
   circuitTripped,
-  activeLeases,
+  quickUnlockCount,
+  browsers,
+  cliStatus,
   onSaveSettings,
   onResetCircuit,
+  onClearQuickUnlock,
+  onToggleBrowser,
+  onInstallCli,
+  onUninstallCli,
+  onInstallSkill,
   onPreviewPassword,
   onSaveConnection,
   onOpenWizard,
@@ -361,6 +370,7 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const [tab, setTab] = useState<SettingsTab>('general');
   const [saving, setSaving] = useState(false);
+  const [customExtId, setCustomExtId] = useState('');
   const [draftUrl, setDraftUrl] = useState(daemonUrl);
   const [draftToken, setDraftToken] = useState(token);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -386,8 +396,9 @@ export function SettingsPage({
     { id: 'general', label: '常规' },
     { id: 'security', label: '安全' },
     { id: 'shortcuts', label: '快捷键' },
-    { id: 'generator', label: '密码生成' },
-    { id: 'integrations', label: '集成与同步' }
+    { id: 'browser', label: '浏览器' },
+    { id: 'cli', label: 'CLI 与 Skill' },
+    { id: 'generator', label: '密码生成' }
   ];
 
   return (
@@ -409,45 +420,136 @@ export function SettingsPage({
         </div>
 
         {tab === 'general' && (
-          <div className="panel">
-            <div className="title-with-icon">
-              <SettingsIcon size={16} />
-              <h2>常规与后台运行</h2>
+          <>
+            <div className="panel">
+              <div className="title-with-icon">
+                <SettingsIcon size={16} />
+                <h2>常规与窗口</h2>
+              </div>
+              <div className="setting-list">
+                <ToggleRow
+                  label="开机自动启动 WirePass"
+                  badge={isTauri ? '系统登录项' : '仅桌面端'}
+                  checked={settings.launch_at_login}
+                  disabled={saving}
+                  onChange={(v) => void commit({ launch_at_login: v })}
+                />
+                <ToggleRow
+                  label="关闭窗口时隐藏到菜单栏后台"
+                  badge="保持全局快捷键与插件可用"
+                  checked={settings.minimize_to_tray_on_close}
+                  disabled={saving}
+                  onChange={(v) => void commit({ minimize_to_tray_on_close: v })}
+                />
+                <ToggleRow
+                  label="启动时直接隐藏到菜单栏"
+                  checked={settings.start_minimized}
+                  disabled={saving}
+                  onChange={(v) => void commit({ start_minimized: v })}
+                />
+                <ToggleRow
+                  label="防截屏与录屏保护"
+                  badge="NSWindowSharingNone / WDA"
+                  checked={settings.prevent_screen_capture}
+                  disabled={saving}
+                  onChange={(v) => void commit({ prevent_screen_capture: v })}
+                />
+                <ToggleRow
+                  label="保存 .kdbx 前自动生成 .old.kdbx 备份"
+                  checked={settings.backup_before_save}
+                  disabled={saving}
+                  onChange={(v) => void commit({ backup_before_save: v })}
+                />
+              </div>
             </div>
-            <div className="setting-list">
-              <ToggleRow
-                label="开机自动启动 WirePass"
-                badge={isTauri ? '系统登录项' : '仅桌面端'}
-                checked={settings.launch_at_login}
-                disabled={saving}
-                onChange={(v) => void commit({ launch_at_login: v })}
-              />
-              <ToggleRow
-                label="关闭窗口时隐藏到菜单栏后台"
-                badge="保持插件与全局快捷键可用"
-                checked={settings.minimize_to_tray_on_close}
-                disabled={saving}
-                onChange={(v) => void commit({ minimize_to_tray_on_close: v })}
-              />
-              <ToggleRow
-                label="启动时直接隐藏到后台菜单栏"
-                checked={settings.start_minimized}
-                disabled={saving}
-                onChange={(v) => void commit({ start_minimized: v })}
-              />
+
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <FolderIcon size={16} />
+                  <h2>当前 .kdbx 数据库</h2>
+                </div>
+                <button type="button" className="btn ghost compact-btn" onClick={onOpenWizard}>
+                  <CompassIcon size={14} />
+                  <span>切换或新建数据库</span>
+                </button>
+              </div>
+              <code className="code-box mono">{dbPath || '未打开 .kdbx 文件'}</code>
+              {keyfilePath && (
+                <div className="field-group">
+                  <span className="field-label">本机密钥文件 (.keyx)</span>
+                  <code className="code-box mono">{keyfilePath}</code>
+                </div>
+              )}
             </div>
-          </div>
+
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <SettingsIcon size={15} />
+                  <h2>高级 · 本地服务连接</h2>
+                </div>
+                <button
+                  type="button"
+                  className="btn ghost compact-btn"
+                  onClick={() => {
+                    setDraftUrl(daemonUrl);
+                    setDraftToken(token);
+                    setShowAdvanced((v) => !v);
+                  }}
+                >
+                  {showAdvanced ? '收起' : '展开'}
+                </button>
+              </div>
+              {showAdvanced && (
+                <div className="form-grid">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="set-url">
+                      本地守护进程地址
+                    </label>
+                    <input
+                      id="set-url"
+                      className="input mono"
+                      value={draftUrl}
+                      onChange={(e) => setDraftUrl(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="set-tok">
+                      会话令牌 (Bearer Token)
+                    </label>
+                    <input
+                      id="set-tok"
+                      className="input mono"
+                      type="password"
+                      value={draftToken}
+                      onChange={(e) => setDraftToken(e.target.value)}
+                    />
+                  </div>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => onSaveConnection(draftUrl.trim(), draftToken.trim())}
+                    >
+                      保存并重连
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
         )}
 
         {tab === 'security' && (
           <div className="panel">
             <div className="title-with-icon">
               <ShieldIcon size={16} />
-              <h2>自动上锁与安全策略</h2>
+              <h2>自动上锁、内存与剪贴板安全</h2>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">无操作自动上锁</span>
+              <span className="field-label">系统无操作自动上锁</span>
               <div className="choice-row">
                 {AUTO_LOCK_OPTIONS.map((opt) => (
                   <button
@@ -477,10 +579,25 @@ export function SettingsPage({
                 disabled={saving}
                 onChange={(v) => void commit({ lock_on_minimize: v })}
               />
+              <div className="setting-row">
+                <div className="setting-meta">
+                  <span className="setting-title">生物识别快速解锁（RAM 加密会话）</span>
+                  <span className="badge ok">{quickUnlockCount} 个已就绪</span>
+                </div>
+                {quickUnlockCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn danger-ghost compact-btn"
+                    onClick={() => void onClearQuickUnlock()}
+                  >
+                    清除缓存密钥
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">复制密码后自动清空剪贴板</span>
+              <span className="field-label">复制密码后自动清空剪贴板（哈希校验，仅清空自身密码）</span>
               <div className="choice-row">
                 {CLIPBOARD_OPTIONS.map((opt) => (
                   <button
@@ -489,34 +606,6 @@ export function SettingsPage({
                     disabled={saving}
                     className={`seg-btn ${settings.clipboard_clear_secs === opt.secs ? 'active choice' : ''}`}
                     onClick={() => void commit({ clipboard_clear_secs: opt.secs })}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="setting-block">
-              <div className="section-head">
-                <span className="field-label">浏览器防批量收割熔断阈值</span>
-                {circuitTripped && (
-                  <button
-                    type="button"
-                    className="btn danger-ghost compact-btn"
-                    onClick={() => void onResetCircuit()}
-                  >
-                    解除当前熔断
-                  </button>
-                )}
-              </div>
-              <div className="choice-row">
-                {DOMAIN_LIMIT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.limit}
-                    type="button"
-                    disabled={saving}
-                    className={`seg-btn ${settings.max_domains_per_5s === opt.limit ? 'active choice' : ''}`}
-                    onClick={() => void commit({ max_domains_per_5s: opt.limit })}
                   >
                     {opt.label}
                   </button>
@@ -579,39 +668,200 @@ export function SettingsPage({
                 disabled={saving}
                 onChange={(v) => void commit({ lock_shortcut: v })}
               />
+            </div>
+          </div>
+        )}
 
-              <div className="setting-row">
-                <div className="setting-meta">
-                  <span className="setting-title">浏览器插件自动填充</span>
-                  <span className="badge mono">
-                    {isMacPlatform() ? '⌘ ⇧ L' : 'Alt+Shift+L'}
-                  </span>
-                </div>
-                <div className="pill-row">
+        {tab === 'browser' && (
+          <div className="panel">
+            <div className="title-with-icon">
+              <GlobeIcon size={16} />
+              <h2>浏览器集成（自动配置 Native Messaging Host）</h2>
+            </div>
+
+            <div className="setting-list">
+              {browsers.map((b) => (
+                <div key={b.id} className="setting-row">
+                  <div className="browser-meta">
+                    <div className="setting-meta">
+                      <span className="setting-title">{b.name}</span>
+                      <span className={`badge ${b.enabled ? 'ok' : ''}`}>
+                        {b.enabled ? '已启用' : '未启用'}
+                      </span>
+                    </div>
+                    <span className="entry-sub mono">{b.manifest_path}</span>
+                  </div>
                   <button
                     type="button"
-                    className="btn ghost compact-btn"
-                    onClick={() =>
-                      void onCopyText('chrome://extensions/shortcuts', '已复制 Chrome 快捷键地址')
-                    }
+                    role="switch"
+                    aria-checked={b.enabled}
+                    aria-label={`启用 ${b.name} 集成`}
+                    className={`toggle-switch ${b.enabled ? 'on' : ''}`}
+                    onClick={() => void onToggleBrowser(b.id, !b.enabled, customExtId.trim() || undefined)}
                   >
-                    <CopyIcon size={13} />
-                    <span>Chrome</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost compact-btn"
-                    onClick={() =>
-                      void onCopyText('edge://extensions/shortcuts', '已复制 Edge 快捷键地址')
-                    }
-                  >
-                    <CopyIcon size={13} />
-                    <span>Edge</span>
+                    <span className="toggle-knob" />
                   </button>
                 </div>
+              ))}
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="ext-id">
+                自定义开发版扩展 ID（加载未打包扩展时可选填，重新开关浏览器生效）
+              </label>
+              <input
+                id="ext-id"
+                className="input mono"
+                placeholder="例如 abcdefghijklmnopqrstuvwxyz123456"
+                value={customExtId}
+                onChange={(e) => setCustomExtId(e.target.value)}
+              />
+            </div>
+
+            <div className="setting-block">
+              <div className="section-head">
+                <span className="field-label">浏览器防批量收割熔断阈值</span>
+                {circuitTripped && (
+                  <button
+                    type="button"
+                    className="btn danger-ghost compact-btn"
+                    onClick={() => void onResetCircuit()}
+                  >
+                    解除当前熔断
+                  </button>
+                )}
+              </div>
+              <div className="choice-row">
+                {DOMAIN_LIMIT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.limit}
+                    type="button"
+                    disabled={saving}
+                    className={`seg-btn ${settings.max_domains_per_5s === opt.limit ? 'active choice' : ''}`}
+                    onClick={() => void commit({ max_domains_per_5s: opt.limit })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
           </div>
+        )}
+
+        {tab === 'cli' && (
+          <>
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <BotIcon size={16} />
+                  <h2>wirepass 命令行工具（CLI）</h2>
+                </div>
+                <span className={`badge ${cliStatus?.cli_installed ? 'ok' : ''}`}>
+                  {cliStatus?.cli_installed ? '已安装' : '未安装'}
+                </span>
+              </div>
+
+              <div className="cmd-bar">
+                <code className="mono">{cliStatus?.cli_path || '/usr/local/bin/wirepass'}</code>
+                <div className="pill-row">
+                  <button
+                    type="button"
+                    className="btn primary compact-btn"
+                    onClick={() => void onInstallCli()}
+                  >
+                    {cliStatus?.cli_installed ? '重新安装' : '一键安装到 PATH'}
+                  </button>
+                  {cliStatus?.cli_installed && (
+                    <button
+                      type="button"
+                      className="btn danger-ghost compact-btn"
+                      onClick={() => void onUninstallCli()}
+                    >
+                      卸载
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <pre className="code-box mono">{`wirepass status
+wirepass unlock
+wirepass list --ai-only
+wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.com/v1/models`}</pre>
+            </div>
+
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <ShieldIcon size={16} />
+                  <h2>AI Agent Skill（SKILL.md · 无 MCP）</h2>
+                </div>
+                <span className={`badge ${cliStatus?.skill_installed ? 'ok' : ''}`}>
+                  {cliStatus?.skill_installed ? '已安装' : '未安装'}
+                </span>
+              </div>
+
+              <div className="pill-row">
+                <button
+                  type="button"
+                  className="btn primary compact-btn"
+                  onClick={() => void onInstallSkill()}
+                >
+                  <CheckIcon size={13} />
+                  <span>一键安装 Skill 到本机 Agent 目录</span>
+                </button>
+                {cliStatus?.skill_content && (
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    onClick={() =>
+                      void onCopyText(cliStatus.skill_content, '已复制 SKILL.md 全文')
+                    }
+                  >
+                    <CopyIcon size={13} />
+                    <span>复制 SKILL.md</span>
+                  </button>
+                )}
+              </div>
+
+              {cliStatus && cliStatus.skill_paths.length > 0 && (
+                <code className="code-box mono">{cliStatus.skill_paths.join('\n')}</code>
+              )}
+            </div>
+
+            <div className="panel">
+              <div className="title-with-icon">
+                <KeyIcon size={16} />
+                <h2>内置 SSH Agent</h2>
+              </div>
+              <div className="setting-list">
+                <ToggleRow
+                  label="启用内置 Ed25519 SSH Agent"
+                  badge="重启应用后生效"
+                  checked={settings.ssh_agent_enabled}
+                  disabled={saving}
+                  onChange={(v) => void commit({ ssh_agent_enabled: v })}
+                />
+              </div>
+              {sshAgentSocket && (
+                <div className="cmd-bar">
+                  <code className="mono">{`export SSH_AUTH_SOCK="${sshAgentSocket}"`}</code>
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    onClick={() =>
+                      void onCopyText(
+                        `export SSH_AUTH_SOCK="${sshAgentSocket}"`,
+                        '已复制 SSH_AUTH_SOCK 命令'
+                      )
+                    }
+                  >
+                    <CopyIcon size={13} />
+                    <span>复制</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </>
         )}
 
         {tab === 'generator' && (
@@ -702,148 +952,6 @@ export function SettingsPage({
               </div>
             </div>
           </div>
-        )}
-
-        {tab === 'integrations' && (
-          <>
-            <div className="panel">
-              <div className="section-head">
-                <div className="title-with-icon">
-                  <FolderIcon size={16} />
-                  <h2>OneDrive 同步目录</h2>
-                </div>
-                <button type="button" className="btn ghost compact-btn" onClick={onOpenWizard}>
-                  <CompassIcon size={14} />
-                  <span>切换或重新引导</span>
-                </button>
-              </div>
-              <code className="code-box mono">{vaultDir || '未关联本地保险库'}</code>
-            </div>
-
-            <div className="panel">
-              <div className="title-with-icon">
-                <KeyIcon size={16} />
-                <h2>内置 SSH Agent</h2>
-              </div>
-              <div className="setting-list">
-                <ToggleRow
-                  label="启用内置 Ed25519 SSH Agent"
-                  badge="重启应用后生效"
-                  checked={settings.ssh_agent_enabled}
-                  disabled={saving}
-                  onChange={(v) => void commit({ ssh_agent_enabled: v })}
-                />
-              </div>
-              {sshAgentSocket && (
-                <div className="cmd-bar">
-                  <code className="mono">{`export SSH_AUTH_SOCK="${sshAgentSocket}"`}</code>
-                  <button
-                    type="button"
-                    className="btn ghost compact-btn"
-                    onClick={() =>
-                      void onCopyText(
-                        `export SSH_AUTH_SOCK="${sshAgentSocket}"`,
-                        '已复制 SSH_AUTH_SOCK 命令'
-                      )
-                    }
-                  >
-                    <CopyIcon size={13} />
-                    <span>复制</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="panel">
-              <div className="title-with-icon">
-                <GlobeIcon size={16} />
-                <h2>浏览器扩展与 AI 代理 (MCP)</h2>
-              </div>
-              <div className="cmd-bar">
-                <code className="mono">wire-pass install-nmh --auto</code>
-                <button
-                  type="button"
-                  className="btn ghost compact-btn"
-                  onClick={() =>
-                    void onCopyText('wire-pass install-nmh --auto', '已复制浏览器宿主注册命令')
-                  }
-                >
-                  <CopyIcon size={13} />
-                  <span>复制注册命令</span>
-                </button>
-              </div>
-              <div className="section-head">
-                <div className="title-with-icon">
-                  <BotIcon size={15} />
-                  <span>当前活跃 AI 租约：{activeLeases}</span>
-                </div>
-                <button
-                  type="button"
-                  className="btn ghost compact-btn"
-                  onClick={() => void onCopyText(MCP_SNIPPET, '已复制 MCP 配置')}
-                >
-                  <CopyIcon size={13} />
-                  <span>复制 MCP JSON</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="panel">
-              <div className="section-head">
-                <div className="title-with-icon">
-                  <SettingsIcon size={15} />
-                  <h2>高级 · 本地服务连接</h2>
-                </div>
-                <button
-                  type="button"
-                  className="btn ghost compact-btn"
-                  onClick={() => {
-                    setDraftUrl(daemonUrl);
-                    setDraftToken(token);
-                    setShowAdvanced((v) => !v);
-                  }}
-                >
-                  {showAdvanced ? '收起' : '展开'}
-                </button>
-              </div>
-              {showAdvanced && (
-                <div className="form-grid">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="set-url">
-                      本地守护进程地址
-                    </label>
-                    <input
-                      id="set-url"
-                      className="input mono"
-                      value={draftUrl}
-                      onChange={(e) => setDraftUrl(e.target.value)}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="set-tok">
-                      会话令牌 (Bearer Token)
-                    </label>
-                    <input
-                      id="set-tok"
-                      className="input mono"
-                      type="password"
-                      value={draftToken}
-                      onChange={(e) => setDraftToken(e.target.value)}
-                    />
-                  </div>
-                  <div className="form-actions">
-                    <button
-                      type="button"
-                      className="btn primary"
-                      onClick={() => onSaveConnection(draftUrl.trim(), draftToken.trim())}
-                    >
-                      保存并重连
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </>
         )}
       </div>
     </section>

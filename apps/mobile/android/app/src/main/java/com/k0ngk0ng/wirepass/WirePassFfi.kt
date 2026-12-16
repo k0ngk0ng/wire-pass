@@ -5,19 +5,8 @@ object WirePassFfi {
         System.loadLibrary("wire_pass_ffi")
     }
 
-    external fun generateEnrollment(label: String, kind: String): String
-    external fun listDailyEntries(vaultDir: String, deviceId: String, privateKeyB64: String): String
-    external fun findByOrigin(
-        vaultDir: String,
-        deviceId: String,
-        privateKeyB64: String,
-        origin: String
-    ): String
-
-    external fun getEntryJit(
-        vaultDir: String,
-        deviceId: String,
-        privateKeyB64: String,
-        entryId: String
-    ): String
+    external fun deriveCompositeKey(password: String?, keyfilePath: String?): String
+    external fun listEntries(dbPath: String, compositeKeyB64: String): String
+    external fun findByOrigin(dbPath: String, compositeKeyB64: String, origin: String): String
+    external fun getEntry(dbPath: String, compositeKeyB64: String, entryUuid: String): String
 }

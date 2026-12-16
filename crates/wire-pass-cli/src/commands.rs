@@ -1,35 +1,25 @@
-use crate::mcp::run_mcp_stdio;
-use crate::nmh::{build_nmh_manifest, default_nmh_manifest_path, run_nmh_loop};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
+use crate::nmh::run_nmh_loop;
 use clap::{Parser, Subcommand};
-use rand::RngCore;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use wire_pass_bio::fido2::{Fido2BioProvider, HidCtap2Transport};
-use wire_pass_bio::platform::{discover_all_biometric_devices, NativeOsBiometricProvider};
-use wire_pass_bio::provider::{UnlockChallenge, UnlockProvider};
-use wire_pass_bio::usb_serial_moc::{MocConfig, SerialMocTransport, UsbSerialMocProvider};
-use wire_pass_core::crypto::SecretKey;
-use wire_pass_core::device::MobileEnrollmentRequest;
-use wire_pass_core::kdbx::import_kdbx_bytes;
+use wire_pass_bio::platform::discover_all_biometric_devices;
+use wire_pass_core::kdbx::save_kdbx4_atomic;
+use wire_pass_core::kdbx_model::{AiEntryPolicy, CompositeKey, KdbxDatabase, KdbxKdfParams};
+use wire_pass_core::keyfile::{parse_keyfile_bytes, write_keyfile_v2};
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
-use wire_pass_core::schema::{
-    AiPolicy, CompartmentId, EntryKind, EntryPayload, KdfParams, NewEntry, SecurityTier,
-};
-use wire_pass_core::storage::{HardwareEnrollParams, VaultStore};
+
+pub const BUILTIN_SKILL_MD: &str = include_str!("../../../skills/wirepass/SKILL.md");
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "wire-pass",
+    name = "wirepass",
     version,
-    about = "Zero-trust cross-platform password manager CLI"
+    about = "WirePass CLI for KeePass (.kdbx) vaults and zero-plaintext AI secret injection"
 )]
 pub struct Cli {
-    #[arg(long, default_value = "http://127.0.0.1:47891")]
-    pub daemon: String,
+    #[arg(long)]
+    pub daemon: Option<String>,
     #[arg(long)]
     pub token_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -39,890 +29,552 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     Init {
+        db: PathBuf,
+        #[arg(long, default_value = "WirePass")]
+        name: String,
         #[arg(long)]
-        vault: PathBuf,
-        #[arg(long)]
-        device: String,
-        #[arg(long)]
-        master_password_env: Option<String>,
-        #[arg(long)]
-        secret_key_out: PathBuf,
-        #[arg(long)]
-        emergency_kit_out: Option<PathBuf>,
+        keyfile: Option<PathBuf>,
+        #[arg(long, default_value = "WIREPASS_MASTER_PASSWORD")]
+        password_env: String,
         #[arg(long, default_value_t = false)]
         fast_kdf: bool,
     },
     Status,
     Unlock {
         #[arg(long)]
-        secret_key_file: PathBuf,
+        slot_id: Option<String>,
         #[arg(long)]
-        master_password_env: Option<String>,
-    },
-    Lock,
-    Genpass {
-        #[arg(long, default_value_t = false)]
-        passphrase: bool,
-        #[arg(long, default_value_t = 24)]
-        length: usize,
-        #[arg(long, default_value_t = 6)]
-        words: usize,
-        #[arg(long, default_value = "-")]
-        separator: String,
-        #[arg(long, default_value_t = false)]
-        no_symbols: bool,
-    },
-    Sync {
+        hardware_secret_hex: Option<String>,
         #[arg(long)]
-        remote: PathBuf,
-    },
-    Bio {
-        #[command(subcommand)]
-        action: BioAction,
-    },
-    ImportKdbx {
-        #[arg(long)]
-        vault: PathBuf,
-        #[arg(long)]
-        kdbx: PathBuf,
+        password_env: Option<String>,
         #[arg(long)]
         keyfile: Option<PathBuf>,
-        #[arg(long)]
-        secret_key_file: PathBuf,
-        #[arg(long)]
-        vault_password_env: Option<String>,
-        #[arg(long)]
-        kdbx_password_env: Option<String>,
-        #[arg(long, default_value = "daily")]
-        compartment: String,
     },
-    Entry {
-        #[command(subcommand)]
-        action: EntryAction,
+    Lock,
+    List {
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long, default_value_t = false)]
+        ai_only: bool,
     },
-    Device {
-        #[command(subcommand)]
-        action: DeviceAction,
+    Add {
+        #[arg(long, default_value = "日常网站")]
+        group: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        password_env: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        totp_env: Option<String>,
+        #[arg(long)]
+        ssh_key_env: Option<String>,
+        #[arg(long, default_value_t = false)]
+        ai_run: bool,
+        #[arg(long, default_value_t = false)]
+        ai_proxy: bool,
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+        #[arg(long)]
+        inject_header: Option<String>,
     },
     Run {
-        #[arg(long = "env")]
-        env_refs: Vec<String>,
-        #[arg(long, default_value = "cli-agent")]
+        #[arg(long, default_value = "cli")]
         caller: String,
         #[arg(long)]
-        lease_id: Option<String>,
+        lease: Option<String>,
+        #[arg(long = "env")]
+        env_bindings: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
     Proxy {
+        #[arg(long, default_value = "cli")]
+        caller: String,
         #[arg(long)]
-        handle: String,
+        lease: Option<String>,
+        #[arg(long)]
+        entry: String,
         #[arg(long, default_value = "GET")]
         method: String,
         #[arg(long)]
         url: String,
+        #[arg(long = "header")]
+        headers: Vec<String>,
         #[arg(long)]
         body: Option<String>,
-        #[arg(long, default_value = "cli-agent")]
-        caller: String,
-        #[arg(long)]
-        lease_id: Option<String>,
     },
-    Mcp,
-    Nmh,
-    InstallNmh {
-        #[arg(long)]
-        browser: String,
-        #[arg(long)]
-        extension_id: String,
-        #[arg(long)]
-        binary_path: Option<PathBuf>,
-        #[arg(long)]
-        out: Option<PathBuf>,
+    Totp {
+        entry: String,
+    },
+    Merge,
+    Genpass {
+        #[arg(long, default_value_t = 24)]
+        length: usize,
         #[arg(long, default_value_t = false)]
-        auto: bool,
+        no_symbols: bool,
+        #[arg(long, default_value_t = false)]
+        passphrase: bool,
+        #[arg(long, default_value_t = 6)]
+        words: usize,
+        #[arg(long, default_value = "-")]
+        separator: String,
     },
+    Bio {
+        #[command(subcommand)]
+        action: BioCommand,
+    },
+    Skill,
+    Nmh,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum BioAction {
+pub enum BioCommand {
     List,
-    Enroll {
-        #[arg(long)]
-        vault: PathBuf,
-        #[arg(long)]
-        slot_id: String,
-        #[arg(long)]
-        label: String,
-        #[arg(long)]
-        provider: String,
-        #[arg(long)]
-        device_path: Option<String>,
-        #[arg(long, default_value_t = 1)]
-        moc_slot: u16,
-        #[arg(long)]
-        device_secret_file: PathBuf,
-        #[arg(long)]
-        secret_key_file: PathBuf,
-        #[arg(long)]
-        master_password_env: Option<String>,
-    },
-    Unlock {
-        #[arg(long)]
-        vault: PathBuf,
-        #[arg(long)]
-        slot_id: String,
-        #[arg(long)]
-        provider: String,
-        #[arg(long)]
-        device_path: Option<String>,
-        #[arg(long, default_value_t = 1)]
-        moc_slot: u16,
-        #[arg(long)]
-        device_secret_file: PathBuf,
-    },
 }
 
-#[derive(Debug, clap::Args)]
-pub struct EntryAddArgs {
-    #[arg(long, default_value = "daily")]
-    pub compartment: String,
-    #[arg(long)]
-    pub title: String,
-    #[arg(long)]
-    pub handle: String,
-    #[arg(long)]
-    pub username: Option<String>,
-    #[arg(long)]
-    pub password_env: Option<String>,
-    #[arg(long)]
-    pub ssh_key_env: Option<String>,
-    #[arg(long)]
-    pub totp_secret: Option<String>,
-    #[arg(long)]
-    pub url: Vec<String>,
-    #[arg(long, default_value_t = false)]
-    pub allow_run_inject: bool,
-    #[arg(long, default_value_t = false)]
-    pub allow_proxy_inject: bool,
-    #[arg(long)]
-    pub allowed_host: Vec<String>,
-    #[arg(long)]
-    pub inject_header: Option<String>,
-    #[arg(long)]
-    pub allowed_cmd: Vec<String>,
+fn default_token_path() -> PathBuf {
+    dirs::runtime_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wire-pass")
+        .join("daemon.token")
 }
 
-#[derive(Debug, Subcommand)]
-pub enum EntryAction {
-    Add(Box<EntryAddArgs>),
-    List {
-        #[arg(long, default_value = "daily")]
-        compartment: String,
-    },
-    Delete {
-        #[arg(long, default_value = "daily")]
-        compartment: String,
-        #[arg(long)]
-        id: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum DeviceAction {
-    List,
-    EnrollMobile {
-        #[arg(long)]
-        vault: PathBuf,
-        #[arg(long)]
-        request_json: PathBuf,
-        #[arg(long)]
-        secret_key_file: PathBuf,
-        #[arg(long)]
-        master_password_env: Option<String>,
-    },
-    Revoke {
-        #[arg(long)]
-        device_id: String,
-        #[arg(long)]
-        secret_key_file: PathBuf,
-        #[arg(long)]
-        master_password_env: Option<String>,
-    },
-}
-
-fn read_secret_from_env_or_stdin(env_name: Option<&str>) -> Result<String, String> {
-    if let Some(name) = env_name {
-        return std::env::var(name).map_err(|_| format!("environment variable {name} is not set"));
-    }
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
-}
-
-fn read_daemon_token(token_file: Option<&PathBuf>) -> Result<String, String> {
-    let path = token_file.cloned().unwrap_or_else(|| {
-        dirs::runtime_dir()
-            .or_else(dirs::data_local_dir)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("wire-pass")
-            .join("daemon.token")
-    });
+fn read_token(token_file: Option<&PathBuf>) -> Result<String, String> {
+    let path = token_file
+        .cloned()
+        .or_else(|| std::env::var("WIREPASS_TOKEN_FILE").ok().map(PathBuf::from))
+        .unwrap_or_else(default_token_path);
     fs::read_to_string(&path)
         .map(|s| s.trim().to_string())
-        .map_err(|e| format!("failed to read daemon token {}: {e}", path.display()))
+        .map_err(|e| format!("failed to read daemon token at {}: {e}", path.display()))
 }
 
-fn write_restricted(path: &PathBuf, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(path, content).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+fn resolve_daemon_url(arg: Option<&str>) -> String {
+    arg.map(str::to_string)
+        .or_else(|| std::env::var("WIREPASS_DAEMON").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:47891".to_string())
 }
 
-fn load_or_create_device_secret(path: &PathBuf) -> Result<[u8; 32], String> {
-    if path.exists() {
-        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let bytes = hex::decode(raw.trim()).map_err(|e| e.to_string())?;
-        bytes
-            .try_into()
-            .map_err(|_| "device secret must be 32 bytes".to_string())
-    } else {
-        let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        write_restricted(path, &hex::encode(bytes))?;
-        Ok(bytes)
-    }
-}
-
-fn local_daemon_client() -> Result<reqwest::Client, String> {
+fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())
 }
 
-fn run_bio_provider_auth(
-    provider_kind: &str,
-    device_path: Option<&str>,
-    moc_slot: u16,
-    device_secret: [u8; 32],
-    challenge: &UnlockChallenge,
-) -> Result<Vec<u8>, String> {
-    match provider_kind {
-        "native" | "macos-touchid" | "windows-hello" | "linux-fprintd" => {
-            let p = NativeOsBiometricProvider::new(device_secret);
-            let assertion = p.authenticate(challenge).map_err(|e| e.to_string())?;
-            Ok(assertion.secret_material.to_vec())
-        }
-        "fido2-hid" => {
-            let path =
-                device_path.ok_or_else(|| "--device-path is required for fido2-hid".to_string())?;
-            let transport = HidCtap2Transport::new(path.to_string());
-            let p = Fido2BioProvider::with_transport("fido2-hid", "External FIDO2 Key", transport);
-            let assertion = p.authenticate(challenge).map_err(|e| e.to_string())?;
-            Ok(assertion.secret_material.to_vec())
-        }
-        "serial-moc" => {
-            let path = device_path
-                .ok_or_else(|| "--device-path is required for serial-moc".to_string())?;
-            let cfg = MocConfig {
-                port_path: path.to_string(),
-                device_secret,
-                allowed_slots: vec![moc_slot],
-                min_confidence: 50,
-            };
-            let transport = SerialMocTransport::new(path.to_string(), 57_600);
-            let p = UsbSerialMocProvider::with_transport(cfg, transport);
-            let assertion = p.authenticate(challenge).map_err(|e| e.to_string())?;
-            Ok(assertion.secret_material.to_vec())
-        }
-        other => Err(format!("unsupported bio provider: {other}")),
+async fn daemon_get(daemon: &str, token: &str, path: &str) -> Result<Value, String> {
+    let client = http_client()?;
+    let url = format!("{}{}", daemon.trim_end_matches('/'), path);
+    let resp = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon error")
+            .to_string());
     }
+    Ok(val)
 }
 
-pub async fn execute(cli: Cli) -> Result<Value, String> {
+async fn daemon_post(daemon: &str, token: &str, path: &str, body: Value) -> Result<Value, String> {
+    let client = http_client()?;
+    let url = format!("{}{}", daemon.trim_end_matches('/'), path);
+    let resp = client
+        .post(url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.as_u16() == 204 {
+        return Ok(json!({ "ok": true }));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon error")
+            .to_string());
+    }
+    Ok(val)
+}
+
+fn parse_kv_pairs(items: &[String], sep: char) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some((k, v)) = item.split_once(sep) else {
+            return Err(format!("expected KEY{sep}VALUE format, got: {item}"));
+        };
+        out.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    Ok(out)
+}
+
+pub fn parse_cli() -> Cli {
+    Cli::parse()
+}
+
+pub async fn run_cli(cli: Cli) -> Result<(), String> {
+    let daemon_url = resolve_daemon_url(cli.daemon.as_deref());
     match cli.command {
         Commands::Init {
-            vault,
-            device,
-            master_password_env,
-            secret_key_out,
-            emergency_kit_out,
+            db,
+            name,
+            keyfile,
+            password_env,
             fast_kdf,
         } => {
-            let pw = read_secret_from_env_or_stdin(master_password_env.as_deref())?;
-            let params = if fast_kdf {
-                KdfParams::fast_test()
-            } else {
-                KdfParams::standard()
+            let pw = std::env::var(&password_env)
+                .map_err(|_| format!("master password env var '{password_env}' is not set"))?;
+            let kf_bytes = match &keyfile {
+                Some(kf_path) => {
+                    let xml = if kf_path.exists() {
+                        fs::read_to_string(kf_path).map_err(|e| e.to_string())?
+                    } else {
+                        write_keyfile_v2(kf_path).map_err(|e| e.to_string())?
+                    };
+                    Some(parse_keyfile_bytes(xml.as_bytes()).map_err(|e| e.to_string())?)
+                }
+                None => None,
             };
-            let (_store, _session, kit) =
-                VaultStore::init(&vault, &pw, &device, params, None).map_err(|e| e.to_string())?;
-            write_restricted(&secret_key_out, &kit.secret_key_formatted)?;
-            if let Some(kit_path) = emergency_kit_out {
-                let kit_json = serde_json::to_string_pretty(&kit).map_err(|e| e.to_string())?;
-                write_restricted(&kit_path, &kit_json)?;
-            }
-            Ok(json!({
-                "initialized": true,
-                "vault_id": kit.vault_id,
-                "vault_dir": vault,
-                "secret_key_file": secret_key_out
-            }))
+            let composite = CompositeKey::from_credentials(Some(&pw), kf_bytes.as_deref())
+                .map_err(|e| e.to_string())?;
+            let kdf = if fast_kdf {
+                KdbxKdfParams::fast_for_tests()
+            } else {
+                KdbxKdfParams::standard()
+            };
+            let database = KdbxDatabase::new(&name, kdf);
+            save_kdbx4_atomic(&db, &database, &composite, false).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "db_path": db.to_string_lossy(),
+                    "keyfile_path": keyfile.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "format": "KDBX 4.0",
+                    "name": name
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         Commands::Status => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            let resp = local_daemon_client()?
-                .get(format!("{}/v1/status", cli.daemon.trim_end_matches('/')))
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            parse_json_response(resp).await
+            let token = read_token(cli.token_file.as_ref())?;
+            let st = daemon_get(&daemon_url, &token, "/v1/status").await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         Commands::Unlock {
-            secret_key_file,
-            master_password_env,
+            slot_id,
+            hardware_secret_hex,
+            password_env,
+            keyfile,
         } => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            let pw = read_secret_from_env_or_stdin(master_password_env.as_deref())?;
-            let sk = fs::read_to_string(&secret_key_file)
-                .map_err(|e| e.to_string())?
-                .trim()
-                .to_string();
-            let resp = local_daemon_client()?
-                .post(format!("{}/v1/unlock", cli.daemon.trim_end_matches('/')))
-                .bearer_auth(token)
-                .json(&json!({ "master_password": pw, "secret_key": sk }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            parse_json_response(resp).await
+            let token = read_token(cli.token_file.as_ref())?;
+            let res = if let Some(pw_env) = password_env {
+                let pw =
+                    std::env::var(&pw_env).map_err(|_| format!("env var '{pw_env}' is not set"))?;
+                daemon_post(
+                    &daemon_url,
+                    &token,
+                    "/v1/unlock",
+                    json!({
+                        "master_password": pw,
+                        "keyfile_path": keyfile,
+                        "enable_quick_unlock": true
+                    }),
+                )
+                .await?
+            } else {
+                let target_slot = match slot_id {
+                    Some(id) => id,
+                    None => {
+                        let st = daemon_get(&daemon_url, &token, "/v1/status").await?;
+                        st.get("quick_unlock_slots")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|s| s.get("slot_id"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                "no quick unlock slot enrolled; unlock once in WirePass desktop app first"
+                                    .to_string()
+                            })?
+                            .to_string()
+                    }
+                };
+                daemon_post(
+                    &daemon_url,
+                    &token,
+                    "/v1/unlock/quick",
+                    json!({
+                        "slot_id": target_slot,
+                        "hardware_secret_hex": hardware_secret_hex
+                    }),
+                )
+                .await?
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         Commands::Lock => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            let resp = local_daemon_client()?
-                .post(format!("{}/v1/lock", cli.daemon.trim_end_matches('/')))
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            parse_json_response(resp).await
+            let token = read_token(cli.token_file.as_ref())?;
+            let res = daemon_post(&daemon_url, &token, "/v1/lock", json!({})).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::List {
+            group,
+            search,
+            ai_only,
+        } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let mut query = Vec::new();
+            if let Some(g) = group {
+                query.push(format!(
+                    "group={}",
+                    url::form_urlencoded::byte_serialize(g.as_bytes()).collect::<String>()
+                ));
+            }
+            if let Some(s) = search {
+                query.push(format!(
+                    "search={}",
+                    url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>()
+                ));
+            }
+            if ai_only {
+                query.push("ai_only=true".to_string());
+            }
+            let path = if query.is_empty() {
+                "/v1/cli/entries".to_string()
+            } else {
+                format!("/v1/cli/entries?{}", query.join("&"))
+            };
+            let res = daemon_get(&daemon_url, &token, &path).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Add {
+            group,
+            title,
+            username,
+            password_env,
+            url,
+            notes,
+            totp_env,
+            ssh_key_env,
+            ai_run,
+            ai_proxy,
+            allowed_hosts,
+            inject_header,
+        } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let password = match password_env {
+                Some(var) => Some(std::env::var(&var).map_err(|_| format!("missing env {var}"))?),
+                None => None,
+            };
+            let totp_secret = match totp_env {
+                Some(var) => Some(std::env::var(&var).map_err(|_| format!("missing env {var}"))?),
+                None => None,
+            };
+            let ssh_private_key = match ssh_key_env {
+                Some(var) => Some(std::env::var(&var).map_err(|_| format!("missing env {var}"))?),
+                None => None,
+            };
+            let policy = AiEntryPolicy {
+                allow_run: ai_run,
+                allow_proxy: ai_proxy,
+                allowed_hosts,
+                inject_header,
+                require_biometric: false,
+            };
+            let res = daemon_post(
+                &daemon_url,
+                &token,
+                "/v1/entries",
+                json!({
+                    "group_name": group,
+                    "title": title,
+                    "username": username,
+                    "password": password,
+                    "url": url,
+                    "notes": notes,
+                    "totp_secret": totp_secret,
+                    "ssh_private_key": ssh_private_key,
+                    "ai_policy": policy
+                }),
+            )
+            .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "uuid": res.get("uuid"),
+                    "reference": res.get("reference"),
+                    "title": res.get("title"),
+                    "group_path": res.get("group_path")
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Run {
+            caller,
+            lease,
+            env_bindings,
+            command,
+        } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let env_refs = parse_kv_pairs(&env_bindings, '=')?;
+            let res = daemon_post(
+                &daemon_url,
+                &token,
+                "/v1/cli/run",
+                json!({
+                    "caller": caller,
+                    "command": command,
+                    "env_refs": env_refs,
+                    "lease_id": lease
+                }),
+            )
+            .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Proxy {
+            caller,
+            lease,
+            entry,
+            method,
+            url,
+            headers,
+            body,
+        } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let parsed_headers = parse_kv_pairs(&headers, ':')?;
+            let res = daemon_post(
+                &daemon_url,
+                &token,
+                "/v1/cli/proxy",
+                json!({
+                    "caller": caller,
+                    "entry": entry,
+                    "method": method,
+                    "url": url,
+                    "headers": parsed_headers,
+                    "body": body,
+                    "lease_id": lease
+                }),
+            )
+            .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Totp { entry } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let res = daemon_post(
+                &daemon_url,
+                &token,
+                "/v1/cli/totp",
+                json!({ "entry": entry }),
+            )
+            .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Merge => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let res = daemon_post(&daemon_url, &token, "/v1/database/merge", json!({})).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         Commands::Genpass {
-            passphrase,
             length,
+            no_symbols,
+            passphrase,
             words,
             separator,
-            no_symbols,
         } => {
             let value = if passphrase {
-                generate_passphrase(words, &separator).map_err(|e| e.to_string())?
+                generate_passphrase(words, &separator)
             } else {
-                generate_password(&PasswordOptions {
+                let opts = PasswordOptions {
                     length,
                     symbols: !no_symbols,
                     ..PasswordOptions::default()
-                })
-                .map_err(|e| e.to_string())?
-            };
-            Ok(json!({ "value": value }))
-        }
-        Commands::Sync { remote } => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            let resp = local_daemon_client()?
-                .post(format!(
-                    "{}/v1/sync/merge",
-                    cli.daemon.trim_end_matches('/')
-                ))
-                .bearer_auth(token)
-                .json(&json!({ "remote_dir": remote }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            parse_json_response(resp).await
+                };
+                generate_password(&opts)
+            }
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "value": value }))
+                    .map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         Commands::Bio { action } => match action {
-            BioAction::List => {
+            BioCommand::List => {
                 let devices = discover_all_biometric_devices();
-                Ok(json!({
-                    "platform": std::env::consts::OS,
-                    "devices": devices
-                }))
-            }
-            BioAction::Enroll {
-                vault,
-                slot_id,
-                label,
-                provider,
-                device_path,
-                moc_slot,
-                device_secret_file,
-                secret_key_file,
-                master_password_env,
-            } => {
-                let pw = read_secret_from_env_or_stdin(master_password_env.as_deref())?;
-                let sk_raw = fs::read_to_string(&secret_key_file).map_err(|e| e.to_string())?;
-                let sk = SecretKey::parse_formatted(&sk_raw).map_err(|e| e.to_string())?;
-                let store = VaultStore::open(&vault).map_err(|e| e.to_string())?;
-                let manifest = store.verify_integrity(None).map_err(|e| e.to_string())?;
-                let session = store
-                    .unlock_with_root(&pw, &sk, None)
-                    .map_err(|e| e.to_string())?;
-
-                let mut salt = [0u8; 32];
-                rand::thread_rng().fill_bytes(&mut salt);
-                let mut cred_id = Vec::new();
-                if provider == "fido2-hid" {
-                    let path = device_path
-                        .as_deref()
-                        .ok_or_else(|| "--device-path required for fido2-hid".to_string())?;
-                    let transport = HidCtap2Transport::new(path.to_string());
-                    cred_id = transport
-                        .make_hmac_credential("wire-pass.local", manifest.vault_id.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                }
-                let dev_secret = load_or_create_device_secret(&device_secret_file)?;
-                let challenge = UnlockChallenge {
-                    challenge_id: format!("enroll-{slot_id}"),
-                    vault_id: manifest.vault_id.to_string(),
-                    slot_id: slot_id.clone(),
-                    compartment: CompartmentId::Daily,
-                    prompt: format!("Verify fingerprint to enroll {label}"),
-                    salt: salt.to_vec(),
-                    credential_id: cred_id.clone(),
-                };
-                let hw_secret = run_bio_provider_auth(
-                    &provider,
-                    device_path.as_deref(),
-                    moc_slot,
-                    dev_secret,
-                    &challenge,
-                )?;
-                let slot = store
-                    .enroll_hardware_slot(
-                        &session,
-                        &HardwareEnrollParams {
-                            slot_id: &slot_id,
-                            label: &label,
-                            provider: &provider,
-                            credential_id_b64: &B64.encode(&cred_id),
-                            salt: &salt,
-                            hardware_secret: &hw_secret,
-                            compartments: &[CompartmentId::Daily, CompartmentId::Agent],
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(json!(slot))
-            }
-            BioAction::Unlock {
-                vault,
-                slot_id,
-                provider,
-                device_path,
-                moc_slot,
-                device_secret_file,
-            } => {
-                let token = read_daemon_token(cli.token_file.as_ref())?;
-                let store = VaultStore::open(&vault).map_err(|e| e.to_string())?;
-                let manifest = store.verify_integrity(None).map_err(|e| e.to_string())?;
-                let slot = manifest
-                    .hardware_slots
-                    .iter()
-                    .find(|s| s.slot_id == slot_id)
-                    .ok_or_else(|| format!("hardware slot not found: {slot_id}"))?;
-                let salt = B64.decode(&slot.salt_b64).map_err(|e| e.to_string())?;
-                let cred_id = B64
-                    .decode(&slot.credential_id_b64)
-                    .map_err(|e| e.to_string())?;
-                let dev_secret = load_or_create_device_secret(&device_secret_file)?;
-                let challenge = UnlockChallenge {
-                    challenge_id: format!("unlock-{slot_id}"),
-                    vault_id: manifest.vault_id.to_string(),
-                    slot_id: slot_id.clone(),
-                    compartment: CompartmentId::Daily,
-                    prompt: format!("Touch fingerprint to unlock wire-pass ({})", slot.label),
-                    salt,
-                    credential_id: cred_id,
-                };
-                let hw_secret = run_bio_provider_auth(
-                    &provider,
-                    device_path.as_deref(),
-                    moc_slot,
-                    dev_secret,
-                    &challenge,
-                )?;
-                let resp = local_daemon_client()?
-                    .post(format!(
-                        "{}/v1/unlock/hardware",
-                        cli.daemon.trim_end_matches('/')
-                    ))
-                    .bearer_auth(token)
-                    .json(&json!({
-                        "slot_id": slot_id,
-                        "hardware_secret_hex": hex::encode(hw_secret)
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "platform": std::env::consts::OS,
+                        "devices": devices
                     }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                parse_json_response(resp).await
-            }
-        },
-        Commands::ImportKdbx {
-            vault,
-            kdbx,
-            keyfile,
-            secret_key_file,
-            vault_password_env,
-            kdbx_password_env,
-            compartment,
-        } => {
-            let comp: CompartmentId = compartment.parse()?;
-            let vault_pw = read_secret_from_env_or_stdin(vault_password_env.as_deref())?;
-            let kdbx_pw = read_secret_from_env_or_stdin(kdbx_password_env.as_deref())?;
-            let sk_raw = fs::read_to_string(&secret_key_file).map_err(|e| e.to_string())?;
-            let sk = SecretKey::parse_formatted(&sk_raw).map_err(|e| e.to_string())?;
-            let store = VaultStore::open(&vault).map_err(|e| e.to_string())?;
-            let session = store
-                .unlock_with_root(&vault_pw, &sk, None)
-                .map_err(|e| e.to_string())?;
-            let kdbx_bytes = fs::read(&kdbx).map_err(|e| e.to_string())?;
-            let keyfile_bytes = match keyfile {
-                Some(kf_path) => Some(fs::read(&kf_path).map_err(|e| e.to_string())?),
-                None => None,
-            };
-            let imported = import_kdbx_bytes(&kdbx_bytes, &kdbx_pw, keyfile_bytes.as_deref())
-                .map_err(|e| e.to_string())?;
-            let mut count = 0usize;
-            for item in imported {
-                let slug: String = item
-                    .title
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() {
-                            c.to_ascii_lowercase()
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect();
-                store
-                    .put_entry(
-                        &session,
-                        NewEntry {
-                            id: None,
-                            compartment: comp,
-                            kind: EntryKind::Login,
-                            title: item.title,
-                            handle: format!("vault://{}/{slug}-{count}", comp.as_str()),
-                            tags: if item.group.is_empty() {
-                                vec!["kdbx-import".to_string()]
-                            } else {
-                                vec!["kdbx-import".to_string(), item.group]
-                            },
-                            tier: if comp == CompartmentId::Critical {
-                                SecurityTier::HardwareOnly
-                            } else {
-                                SecurityTier::Standard
-                            },
-                            payload: EntryPayload {
-                                username: Some(item.username),
-                                password: Some(item.password),
-                                totp_secret: item.totp_secret,
-                                urls: if item.url.is_empty() {
-                                    vec![]
-                                } else {
-                                    vec![item.url]
-                                },
-                                notes: if item.notes.is_empty() {
-                                    None
-                                } else {
-                                    Some(item.notes)
-                                },
-                                custom_fields: BTreeMap::new(),
-                                ssh_private_key: None,
-                                ai_policy: AiPolicy::default(),
-                            },
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                count += 1;
-            }
-            Ok(json!({ "imported": count, "compartment": comp }))
-        }
-        Commands::Entry { action } => match action {
-            EntryAction::Add(add_args) => {
-                let EntryAddArgs {
-                    compartment,
-                    title,
-                    handle,
-                    username,
-                    password_env,
-                    ssh_key_env,
-                    totp_secret,
-                    url,
-                    allow_run_inject,
-                    allow_proxy_inject,
-                    allowed_host,
-                    inject_header,
-                    allowed_cmd,
-                } = *add_args;
-                let comp: CompartmentId = compartment.parse()?;
-                let token = read_daemon_token(cli.token_file.as_ref())?;
-                let password = match password_env.as_deref() {
-                    Some(env) => Some(read_secret_from_env_or_stdin(Some(env))?),
-                    None => None,
-                };
-                let ssh_private_key = match ssh_key_env.as_deref() {
-                    Some(env) => Some(read_secret_from_env_or_stdin(Some(env))?),
-                    None => None,
-                };
-                let kind = if ssh_private_key.is_some() {
-                    EntryKind::SshKey
-                } else if allow_proxy_inject || allow_run_inject {
-                    EntryKind::ApiToken
-                } else {
-                    EntryKind::Login
-                };
-                let resp = local_daemon_client()?
-                    .post(format!("{}/v1/entries", cli.daemon.trim_end_matches('/')))
-                    .bearer_auth(token)
-                    .json(&json!({
-                        "compartment": comp,
-                        "kind": kind,
-                        "title": title,
-                        "handle": handle,
-                        "tags": [],
-                        "tier": if comp == CompartmentId::Critical { "hardware_only" } else { "standard" },
-                        "username": username,
-                        "password": password,
-                        "totp_secret": totp_secret,
-                        "urls": url,
-                        "notes": null,
-                        "ssh_private_key": ssh_private_key,
-                        "ai_policy": {
-                            "allow_run_inject": allow_run_inject,
-                            "allow_proxy_inject": allow_proxy_inject,
-                            "allow_plaintext_read": false,
-                            "allowed_hosts": allowed_host,
-                            "inject_header": inject_header,
-                            "allowed_commands": allowed_cmd
-                        }
-                    }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                parse_json_response(resp).await
-            }
-            EntryAction::List { compartment } => {
-                let token = read_daemon_token(cli.token_file.as_ref())?;
-                let resp = local_daemon_client()?
-                    .get(format!(
-                        "{}/v1/entries/{compartment}",
-                        cli.daemon.trim_end_matches('/')
-                    ))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                parse_json_response(resp).await
-            }
-            EntryAction::Delete { compartment, id } => {
-                let token = read_daemon_token(cli.token_file.as_ref())?;
-                let resp = local_daemon_client()?
-                    .delete(format!(
-                        "{}/v1/entries/{compartment}/{id}",
-                        cli.daemon.trim_end_matches('/')
-                    ))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if resp.status().is_success() {
-                    Ok(json!({ "deleted": id }))
-                } else {
-                    parse_json_response(resp).await
-                }
-            }
-        },
-        Commands::Device { action } => match action {
-            DeviceAction::List => {
-                let token = read_daemon_token(cli.token_file.as_ref())?;
-                let resp = local_daemon_client()?
-                    .get(format!("{}/v1/devices", cli.daemon.trim_end_matches('/')))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                parse_json_response(resp).await
-            }
-            DeviceAction::EnrollMobile {
-                vault,
-                request_json,
-                secret_key_file,
-                master_password_env,
-            } => {
-                let pw = read_secret_from_env_or_stdin(master_password_env.as_deref())?;
-                let sk_raw = fs::read_to_string(&secret_key_file).map_err(|e| e.to_string())?;
-                let sk = SecretKey::parse_formatted(&sk_raw).map_err(|e| e.to_string())?;
-                let req_raw = fs::read_to_string(&request_json).map_err(|e| e.to_string())?;
-                let req: MobileEnrollmentRequest =
-                    serde_json::from_str(&req_raw).map_err(|e| e.to_string())?;
-                let store = VaultStore::open(&vault).map_err(|e| e.to_string())?;
-                let session = store
-                    .unlock_with_root(&pw, &sk, None)
-                    .map_err(|e| e.to_string())?;
-                let slot = store
-                    .enroll_mobile_device(&session, &req)
-                    .map_err(|e| e.to_string())?;
-                Ok(json!(slot))
-            }
-            DeviceAction::Revoke {
-                device_id,
-                secret_key_file,
-                master_password_env,
-            } => {
-                let token = read_daemon_token(cli.token_file.as_ref())?;
-                let pw = read_secret_from_env_or_stdin(master_password_env.as_deref())?;
-                let sk = fs::read_to_string(&secret_key_file)
                     .map_err(|e| e.to_string())?
-                    .trim()
-                    .to_string();
-                let resp = local_daemon_client()?
-                    .post(format!(
-                        "{}/v1/devices/{device_id}/revoke",
-                        cli.daemon.trim_end_matches('/')
-                    ))
-                    .bearer_auth(token)
-                    .json(&json!({ "master_password": pw, "secret_key": sk }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if resp.status().is_success() {
-                    Ok(json!({ "revoked": device_id, "keys_rotated": true }))
-                } else {
-                    parse_json_response(resp).await
-                }
+                );
+                Ok(())
             }
         },
-        Commands::Run {
-            env_refs,
-            caller,
-            lease_id,
-            command,
-        } => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            let mut pairs = Vec::with_capacity(env_refs.len());
-            for item in env_refs {
-                let (k, v) = item
-                    .split_once('=')
-                    .ok_or_else(|| format!("--env must be NAME=vault://..., got {item}"))?;
-                pairs.push((k.to_string(), v.to_string()));
-            }
-            let resp = local_daemon_client()?
-                .post(format!("{}/v1/agent/run", cli.daemon.trim_end_matches('/')))
-                .bearer_auth(token)
-                .json(&json!({
-                    "caller": caller,
-                    "command": command,
-                    "env_refs": pairs,
-                    "lease_id": lease_id
-                }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            parse_json_response(resp).await
-        }
-        Commands::Proxy {
-            handle,
-            method,
-            url,
-            body,
-            caller,
-            lease_id,
-        } => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            let resp = local_daemon_client()?
-                .post(format!(
-                    "{}/v1/agent/proxy",
-                    cli.daemon.trim_end_matches('/')
-                ))
-                .bearer_auth(token)
-                .json(&json!({
-                    "caller": caller,
-                    "handle": handle,
-                    "method": method,
-                    "url": url,
-                    "headers": [],
-                    "body": body,
-                    "lease_id": lease_id
-                }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            parse_json_response(resp).await
-        }
-        Commands::Mcp => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            run_mcp_stdio(&cli.daemon, &token).await?;
-            Ok(json!({ "mcp": "exited" }))
+        Commands::Skill => {
+            print!("{BUILTIN_SKILL_MD}");
+            Ok(())
         }
         Commands::Nmh => {
-            let token = read_daemon_token(cli.token_file.as_ref())?;
-            run_nmh_loop(&cli.daemon, &token).await?;
-            Ok(json!({ "nmh": "exited" }))
+            let token = read_token(cli.token_file.as_ref())?;
+            run_nmh_loop(&daemon_url, &token).await
         }
-        Commands::InstallNmh {
-            browser,
-            extension_id,
-            binary_path,
-            out,
-            auto,
-        } => {
-            let bin = binary_path
-                .or_else(|| std::env::current_exe().ok())
-                .unwrap_or_else(|| PathBuf::from("wire-pass"));
-            let manifest = build_nmh_manifest(&browser, &bin.to_string_lossy(), &extension_id)?;
-            let target_path = if let Some(dest) = out {
-                Some(dest)
-            } else if auto {
-                Some(default_nmh_manifest_path(&browser)?)
-            } else {
-                None
-            };
-            if let Some(dest) = target_path {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-                fs::write(&dest, text).map_err(|e| e.to_string())?;
-                return Ok(json!({ "installed_path": dest, "manifest": manifest }));
-            }
-            Ok(manifest)
-        }
-    }
-}
-
-async fn parse_json_response(resp: reqwest::Response) -> Result<Value, String> {
-    let status = resp.status();
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-    if status.is_success() {
-        Ok(val)
-    } else {
-        Err(val
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon HTTP {status}")))
     }
 }

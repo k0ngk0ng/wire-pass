@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod error;
 pub mod hardening;
 pub mod hitl;
+pub mod quick_unlock;
 pub mod server;
 pub mod ssh_agent;
 pub mod state;

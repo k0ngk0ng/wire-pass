@@ -4,9 +4,9 @@ use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
-use wire_pass_core::device::{generate_mobile_enrollment, DevicePrivateKey};
-use wire_pass_core::schema::{CompartmentId, DeviceKind};
-use wire_pass_core::storage::VaultStore;
+use wire_pass_core::kdbx::open_kdbx_file;
+use wire_pass_core::kdbx_model::CompositeKey;
+use wire_pass_core::keyfile::load_keyfile;
 use wire_pass_core::totp::{generate_totp, TotpAlgorithm};
 use zeroize::Zeroize;
 
@@ -37,101 +37,113 @@ fn read_c_str(ptr: *const c_char) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-fn decode_private_key(b64: &str) -> Result<DevicePrivateKey, String> {
+#[allow(unsafe_code)]
+fn read_opt_c_str(ptr: *const c_char) -> Result<Option<String>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| "invalid utf-8 argument".to_string())?;
+    if s.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s.to_string()))
+    }
+}
+
+fn decode_composite_key(b64: &str) -> Result<CompositeKey, String> {
     let mut raw = B64
         .decode(b64.trim())
-        .map_err(|_| "invalid private key base64".to_string())?;
+        .map_err(|_| "invalid composite key base64".to_string())?;
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| "private key must be 32 bytes".to_string())?;
+        .map_err(|_| "composite key must be 32 bytes".to_string())?;
     raw.zeroize();
-    Ok(DevicePrivateKey::from_bytes(arr))
+    Ok(CompositeKey::from_raw(arr))
 }
 
 #[no_mangle]
 #[allow(unsafe_code)]
-pub extern "C" fn wire_pass_mobile_generate_enrollment(
-    label: *const c_char,
-    kind: *const c_char,
+pub extern "C" fn wire_pass_kdbx_derive_composite(
+    password: *const c_char,
+    keyfile_path: *const c_char,
 ) -> *mut c_char {
-    let label = match read_c_str(label) {
+    let pw = match read_opt_c_str(password) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    let kind_str = match read_c_str(kind) {
+    let kf_path = match read_opt_c_str(keyfile_path) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    let device_kind = match kind_str.as_str() {
-        "mobile_ios" => DeviceKind::MobileIos,
-        "mobile_android" => DeviceKind::MobileAndroid,
-        _ => return err_json("kind must be mobile_ios or mobile_android"),
+    let kf_bytes = match kf_path {
+        Some(p) => match load_keyfile(Path::new(&p)) {
+            Ok(b) => Some(b),
+            Err(e) => return err_json(e.to_string()),
+        },
+        None => None,
     };
-    let (priv_key, req) = generate_mobile_enrollment(&label, device_kind);
-    let priv_b64 = B64.encode(priv_key.as_bytes());
-    let qr_svg = req.to_qr_svg().unwrap_or_default();
-    ok_json(json!({
-        "private_key_b64": priv_b64,
-        "enrollment": req,
-        "qr_svg": qr_svg
-    }))
-}
-
-#[no_mangle]
-#[allow(unsafe_code)]
-pub extern "C" fn wire_pass_mobile_list_daily(
-    vault_dir: *const c_char,
-    device_id: *const c_char,
-    private_key_b64: *const c_char,
-) -> *mut c_char {
-    let vault_dir = match read_c_str(vault_dir) {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let device_id = match read_c_str(device_id) {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let priv_b64 = match read_c_str(private_key_b64) {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let priv_key = match decode_private_key(&priv_b64) {
-        Ok(k) => k,
-        Err(e) => return err_json(e),
-    };
-    let store = match VaultStore::open(Path::new(&vault_dir)) {
-        Ok(s) => s,
-        Err(e) => return err_json(e.to_string()),
-    };
-    let session = match store.unlock_with_device(&device_id, &priv_key) {
-        Ok(s) => s,
-        Err(e) => return err_json(e.to_string()),
-    };
-    match store.list_index(&session, CompartmentId::Daily) {
-        Ok(items) => ok_json(json!(items)),
+    match CompositeKey::from_credentials(pw.as_deref(), kf_bytes.as_deref()) {
+        Ok(composite) => ok_json(json!({
+            "composite_key_b64": B64.encode(composite.as_bytes())
+        })),
         Err(e) => err_json(e.to_string()),
     }
 }
 
 #[no_mangle]
 #[allow(unsafe_code)]
-pub extern "C" fn wire_pass_mobile_find_by_origin(
-    vault_dir: *const c_char,
-    device_id: *const c_char,
-    private_key_b64: *const c_char,
+pub extern "C" fn wire_pass_kdbx_list_entries(
+    db_path: *const c_char,
+    composite_key_b64: *const c_char,
+) -> *mut c_char {
+    let db_path = match read_c_str(db_path) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let key_b64 = match read_c_str(composite_key_b64) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let composite = match decode_composite_key(&key_b64) {
+        Ok(k) => k,
+        Err(e) => return err_json(e),
+    };
+    let (db, _) = match open_kdbx_file(Path::new(&db_path), &composite) {
+        Ok(pair) => pair,
+        Err(e) => return err_json(e.to_string()),
+    };
+    let entries: Vec<Value> = db
+        .all_entries(false)
+        .into_iter()
+        .map(|(entry, _, group_path)| {
+            json!({
+                "id": entry.uuid.to_string(),
+                "title": entry.title(),
+                "username": entry.username(),
+                "url": entry.url(),
+                "group": group_path,
+                "has_totp": entry.totp_secret().is_some()
+            })
+        })
+        .collect();
+    ok_json(json!(entries))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_kdbx_find_by_origin(
+    db_path: *const c_char,
+    composite_key_b64: *const c_char,
     origin: *const c_char,
 ) -> *mut c_char {
-    let vault_dir = match read_c_str(vault_dir) {
+    let db_path = match read_c_str(db_path) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    let device_id = match read_c_str(device_id) {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let priv_b64 = match read_c_str(private_key_b64) {
+    let key_b64 = match read_c_str(composite_key_b64) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
@@ -139,45 +151,47 @@ pub extern "C" fn wire_pass_mobile_find_by_origin(
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    let priv_key = match decode_private_key(&priv_b64) {
+    let composite = match decode_composite_key(&key_b64) {
         Ok(k) => k,
         Err(e) => return err_json(e),
     };
-    let store = match VaultStore::open(Path::new(&vault_dir)) {
-        Ok(s) => s,
+    let (db, _) = match open_kdbx_file(Path::new(&db_path), &composite) {
+        Ok(pair) => pair,
         Err(e) => return err_json(e.to_string()),
     };
-    let session = match store.unlock_with_device(&device_id, &priv_key) {
-        Ok(s) => s,
-        Err(e) => return err_json(e.to_string()),
-    };
-    match store.find_by_origin(&session, CompartmentId::Daily, &origin) {
-        Ok(items) => ok_json(json!(items)),
-        Err(e) => err_json(e.to_string()),
-    }
+    let matches: Vec<Value> = db
+        .all_entries(false)
+        .into_iter()
+        .filter(|(entry, _, _)| entry.matches_origin(&origin))
+        .map(|(entry, _, group_path)| {
+            json!({
+                "id": entry.uuid.to_string(),
+                "title": entry.title(),
+                "username": entry.username(),
+                "url": entry.url(),
+                "group": group_path
+            })
+        })
+        .collect();
+    ok_json(json!(matches))
 }
 
 #[no_mangle]
 #[allow(unsafe_code)]
-pub extern "C" fn wire_pass_mobile_get_entry(
-    vault_dir: *const c_char,
-    device_id: *const c_char,
-    private_key_b64: *const c_char,
-    entry_id: *const c_char,
+pub extern "C" fn wire_pass_kdbx_get_entry(
+    db_path: *const c_char,
+    composite_key_b64: *const c_char,
+    entry_uuid: *const c_char,
 ) -> *mut c_char {
-    let vault_dir = match read_c_str(vault_dir) {
+    let db_path = match read_c_str(db_path) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    let device_id = match read_c_str(device_id) {
+    let key_b64 = match read_c_str(composite_key_b64) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    let priv_b64 = match read_c_str(private_key_b64) {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let entry_id_str = match read_c_str(entry_id) {
+    let entry_id_str = match read_c_str(entry_uuid) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
@@ -185,39 +199,35 @@ pub extern "C" fn wire_pass_mobile_get_entry(
         Ok(u) => u,
         Err(_) => return err_json("invalid entry uuid"),
     };
-    let priv_key = match decode_private_key(&priv_b64) {
+    let composite = match decode_composite_key(&key_b64) {
         Ok(k) => k,
         Err(e) => return err_json(e),
     };
-    let store = match VaultStore::open(Path::new(&vault_dir)) {
-        Ok(s) => s,
+    let (db, _) = match open_kdbx_file(Path::new(&db_path), &composite) {
+        Ok(pair) => pair,
         Err(e) => return err_json(e.to_string()),
     };
-    let session = match store.unlock_with_device(&device_id, &priv_key) {
-        Ok(s) => s,
-        Err(e) => return err_json(e.to_string()),
+    let Some((entry, _, group_path)) = db.root.find_entry(uuid) else {
+        return err_json("entry not found");
     };
-    match store.get_entry_jit(&session, CompartmentId::Daily, uuid) {
-        Ok((meta, payload)) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let totp = payload
-                .totp_secret
-                .as_deref()
-                .and_then(|s| generate_totp(s, now, 6, 30, TotpAlgorithm::Sha1).ok());
-            ok_json(json!({
-                "id": meta.id,
-                "title": meta.title,
-                "username": payload.username,
-                "password": payload.password,
-                "urls": payload.urls,
-                "totp": totp
-            }))
-        }
-        Err(e) => err_json(e.to_string()),
-    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let totp = entry
+        .totp_secret()
+        .as_deref()
+        .and_then(|s| generate_totp(s, now, 6, 30, TotpAlgorithm::Sha1).ok());
+    ok_json(json!({
+        "id": entry.uuid.to_string(),
+        "group": group_path,
+        "title": entry.title(),
+        "username": entry.username(),
+        "password": entry.password(),
+        "url": entry.url(),
+        "notes": entry.notes(),
+        "totp": totp
+    }))
 }
 
 #[no_mangle]

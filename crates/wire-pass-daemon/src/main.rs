@@ -6,16 +6,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use wire_pass_core::memory::ZeroingSystemAlloc;
 use wire_pass_daemon::hardening::apply_process_hardening;
 use wire_pass_daemon::hitl::{HitlApprover, NativeOsHitlApprover, StaticHitlApprover};
 use wire_pass_daemon::server::{build_router, AppState};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
 
+#[global_allocator]
+static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
+
 #[derive(Debug, Parser)]
-#[command(name = "wire-passd", about = "wire-pass local security daemon")]
+#[command(name = "wire-passd", about = "WirePass local KDBX security daemon")]
 struct Args {
     #[arg(long)]
-    vault: PathBuf,
+    db: PathBuf,
+    #[arg(long)]
+    keyfile: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:47891")]
     bind: SocketAddr,
     #[arg(long)]
@@ -54,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warm_ttl_secs: args.warm_ttl_secs,
         ..DaemonConfig::default()
     };
-    let core = DaemonCore::new(args.vault, config, approver)?;
+    let core = DaemonCore::new(args.db, args.keyfile, config, approver)?;
     let daemon_arc = Arc::new(Mutex::new(core));
 
     let sweep_daemon = Arc::clone(&daemon_arc);
@@ -122,22 +128,25 @@ fn spawn_unix_ssh_agent(
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
     }
     tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let daemon_conn = Arc::clone(&daemon);
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let d_ref = Arc::clone(&daemon);
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
                 while stream.read_exact(&mut len_buf).await.is_ok() {
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    if len == 0 || len > 256 * 1024 {
+                    let msg_len = u32::from_be_bytes(len_buf) as usize;
+                    if msg_len == 0 || msg_len > 262_144 {
                         break;
                     }
-                    let mut body = vec![0u8; len];
+                    let mut body = vec![0u8; msg_len];
                     if stream.read_exact(&mut body).await.is_err() {
                         break;
                     }
                     let reply = {
-                        let mut guard = daemon_conn.lock().await;
-                        wire_pass_daemon::ssh_agent::handle_ssh_agent_message(&mut guard, &body)
+                        let mut d = d_ref.lock().await;
+                        wire_pass_daemon::ssh_agent::handle_ssh_agent_message(&mut d, &body)
                             .unwrap_or_else(|_| {
                                 vec![wire_pass_daemon::ssh_agent::SSH_AGENT_FAILURE]
                             })
