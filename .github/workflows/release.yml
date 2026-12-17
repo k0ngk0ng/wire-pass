@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -173,6 +174,7 @@ jobs:
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1"
           fi
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
       - name: Build Rust FFI static libs
         run: |
@@ -203,6 +205,7 @@ jobs:
             WirePass-android-sync.apk
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-binaries, build-desktop-installers, build-web-and-extensions, build-ios, build-android]
     runs-on: ubuntu-latest
     steps:
