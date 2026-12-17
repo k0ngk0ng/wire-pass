@@ -1,14 +1,18 @@
 #![allow(clippy::unwrap_used, unsafe_code)]
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
 use tempfile::tempdir;
 use wire_pass_core::kdbx::save_kdbx4_atomic;
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxKdfParams};
 use wire_pass_core::keyfile::{parse_keyfile_bytes, write_keyfile_v2};
 use wire_pass_ffi::{
-    wire_pass_free_string, wire_pass_kdbx_derive_composite, wire_pass_kdbx_find_by_origin,
-    wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries,
+    wire_pass_free_string, wire_pass_generate_password, wire_pass_kdbx_derive_composite,
+    wire_pass_kdbx_find_by_origin, wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries,
+    wire_pass_session_create_db, wire_pass_session_delete_entry, wire_pass_session_find_by_origin,
+    wire_pass_session_get_entry, wire_pass_session_list, wire_pass_session_lock,
+    wire_pass_session_open, wire_pass_session_open_with_key, wire_pass_session_save_entry,
+    wire_pass_session_totp,
 };
 
 fn consume(ptr: *mut std::os::raw::c_char) -> Value {
@@ -25,6 +29,7 @@ fn ffi_opens_standard_kdbx_with_keyfile_and_handles_null_pointers() {
         std::ptr::null(),
     ));
     assert_eq!(null_err["ok"], false);
+    unsafe { wire_pass_free_string(std::ptr::null_mut()) };
 
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("mobile.kdbx");
@@ -77,4 +82,123 @@ fn ffi_opens_standard_kdbx_with_keyfile_and_handles_null_pointers() {
     assert_eq!(detail["ok"], true);
     assert_eq!(detail["data"]["password"], "gh-mobile-pass-123");
     assert_eq!(detail["data"]["totp"].as_str().unwrap().len(), 6);
+}
+
+#[test]
+fn ffi_session_lifecycle_crud_totp_lock_and_error_cases() {
+    let _ = consume(wire_pass_session_lock());
+    let locked = consume(wire_pass_session_list());
+    assert_eq!(locked["ok"], false);
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("session.kdbx");
+    let kf_path = dir.path().join("session.keyx");
+    let c_db = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+    let c_kf = CString::new(kf_path.to_string_lossy().as_ref()).unwrap();
+    let c_name = CString::new("WirePass").unwrap();
+    let c_pw = CString::new("Session-Pass-2026!").unwrap();
+
+    let created = consume(wire_pass_session_create_db(
+        c_db.as_ptr(),
+        c_name.as_ptr(),
+        c_pw.as_ptr(),
+        c_kf.as_ptr(),
+        1,
+    ));
+    assert_eq!(created["ok"], true, "{created}");
+    let comp_b64 = created["data"]["composite_key_b64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bad_entry = CString::new(json!({ "title": "  " }).to_string()).unwrap();
+    assert_eq!(
+        consume(wire_pass_session_save_entry(bad_entry.as_ptr()))["ok"],
+        false
+    );
+
+    let new_entry = CString::new(
+        json!({
+            "group": "日常网站",
+            "title": "Mail",
+            "username": "u@example.com",
+            "password": "initial-password",
+            "url": "https://mail.example.com",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "notes": "primary"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let saved = consume(wire_pass_session_save_entry(new_entry.as_ptr()));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let uuid = saved["data"]["id"].as_str().unwrap().to_string();
+
+    let c_uuid = CString::new(uuid.clone()).unwrap();
+    let totp = consume(wire_pass_session_totp(c_uuid.as_ptr()));
+    assert_eq!(totp["ok"], true);
+    assert_eq!(totp["data"]["code"].as_str().unwrap().len(), 6);
+
+    let updated_entry = CString::new(
+        json!({
+            "id": uuid,
+            "title": "Mail",
+            "username": "u@example.com",
+            "password": "rotated-password",
+            "url": "https://mail.example.com"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let upd = consume(wire_pass_session_save_entry(updated_entry.as_ptr()));
+    assert_eq!(upd["ok"], true);
+    assert_eq!(upd["data"]["history_count"], 1);
+
+    let _ = consume(wire_pass_session_lock());
+    assert_eq!(consume(wire_pass_session_list())["ok"], false);
+
+    let bad_pw = CString::new("wrong").unwrap();
+    assert_eq!(
+        consume(wire_pass_session_open(
+            c_db.as_ptr(),
+            bad_pw.as_ptr(),
+            c_kf.as_ptr()
+        ))["ok"],
+        false
+    );
+
+    let c_key = CString::new(comp_b64).unwrap();
+    let reopened = consume(wire_pass_session_open_with_key(
+        c_db.as_ptr(),
+        c_key.as_ptr(),
+    ));
+    assert_eq!(reopened["ok"], true);
+    let detail = consume(wire_pass_session_get_entry(c_uuid.as_ptr()));
+    assert_eq!(detail["data"]["password"], "rotated-password");
+
+    let origin = CString::new("https://mail.example.com/inbox").unwrap();
+    let matched = consume(wire_pass_session_find_by_origin(origin.as_ptr()));
+    assert_eq!(matched["data"].as_array().unwrap().len(), 1);
+
+    assert_eq!(
+        consume(wire_pass_session_delete_entry(c_uuid.as_ptr(), 1))["ok"],
+        true
+    );
+    assert_eq!(
+        consume(wire_pass_session_list())["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let gen = consume(wire_pass_generate_password(24, 1, 0, 0));
+    assert_eq!(gen["ok"], true);
+    assert_eq!(gen["data"]["value"].as_str().unwrap().len(), 24);
+    assert_eq!(
+        consume(wire_pass_generate_password(0, 1, 0, 0))["ok"],
+        false
+    );
+
+    let _ = consume(wire_pass_session_lock());
 }

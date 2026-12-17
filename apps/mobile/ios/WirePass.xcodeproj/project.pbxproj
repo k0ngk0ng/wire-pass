@@ -1,0 +1,279 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+		AA0000010000000000000001 = {isa = PBXBuildFile; fileRef = BB0000010000000000000001; };
+		AA0000020000000000000002 = {isa = PBXBuildFile; fileRef = BB0000020000000000000002; };
+		AA0000030000000000000003 = {isa = PBXBuildFile; fileRef = BB0000030000000000000003; };
+		AA0000040000000000000004 = {isa = PBXBuildFile; fileRef = BB0000040000000000000004; };
+		AA0000050000000000000005 = {isa = PBXBuildFile; fileRef = BB0000050000000000000005; };
+		AA0000060000000000000006 = {isa = PBXBuildFile; fileRef = BB0000060000000000000006; };
+		AA0000070000000000000007 = {isa = PBXBuildFile; fileRef = BB0000070000000000000007; };
+
+		BB0000010000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultModels.swift; sourceTree = "<group>"; };
+		BB0000020000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureEnclaveKeyStore.swift; sourceTree = "<group>"; };
+		BB0000030000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WirePassFfiBridge.swift; sourceTree = "<group>"; };
+		BB0000040000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSettingsView.swift; sourceTree = "<group>"; };
+		BB0000050000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WirePassMobileApp.swift; sourceTree = "<group>"; };
+		BB0000060000000000000006 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BB0000070000000000000007 = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = WirePassFfi.xcframework; path = Frameworks/WirePassFfi.xcframework; sourceTree = "<group>"; };
+		BB0000080000000000000008 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0000090000000000000009 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WirePass.app; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		CC0000010000000000000001 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000070000000000000007,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		DD0000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				DD0000020000000000000002,
+				BB0000060000000000000006,
+				BB0000080000000000000008,
+				DD0000030000000000000003,
+				DD0000040000000000000004,
+			);
+			sourceTree = "<group>";
+		};
+		DD0000020000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				BB0000010000000000000001,
+				BB0000020000000000000002,
+				BB0000030000000000000003,
+				BB0000040000000000000004,
+				BB0000050000000000000005,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		DD0000030000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				BB0000070000000000000007,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		DD0000040000000000000004 = {
+			isa = PBXGroup;
+			children = (
+				BB0000090000000000000009,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+		EE0000010000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FF0000020000000000000002;
+			buildPhases = (
+				EE0000020000000000000002,
+				CC0000010000000000000001,
+				EE0000030000000000000003,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WirePass;
+			productName = WirePass;
+			productReference = BB0000090000000000000009;
+			productType = "com.apple.product-type.application";
+		};
+		EE0000020000000000000002 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000010000000000000001,
+				AA0000020000000000000002,
+				AA0000030000000000000003,
+				AA0000040000000000000004,
+				AA0000050000000000000005,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0000030000000000000003 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000060000000000000006,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		110000010000000000000001 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					EE0000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = FF0000010000000000000001;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh-Hans;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = DD0000010000000000000001;
+			productRefGroup = DD0000040000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				EE0000010000000000000001,
+			);
+		};
+
+		220000010000000000000001 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		220000020000000000000002 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		220000030000000000000003 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					LocalAuthentication,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wirepass.iphone.k0ngk0ng;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		220000040000000000000004 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					LocalAuthentication,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wirepass.iphone.k0ngk0ng;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+
+		FF0000010000000000000001 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				220000010000000000000001,
+				220000020000000000000002,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FF0000020000000000000002 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				220000030000000000000003,
+				220000040000000000000004,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = 110000010000000000000001;
+}

@@ -13,5 +13,10 @@ apps/desktop/src-tauri/gen/
 apps/mobile/android/.gradle/
 apps/mobile/android/build/
 apps/mobile/android/app/build/
+apps/mobile/android/app/src/*/rustLibs/
+apps/mobile/android/app/.cxx/
 apps/mobile/ios/.build/
 apps/mobile/ios/DerivedData/
+apps/mobile/ios/build/
+apps/mobile/ios/Payload/
+apps/mobile/ios/Frameworks/

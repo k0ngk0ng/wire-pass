@@ -28,6 +28,7 @@ use wire_pass_ipc::error::IpcError;
 use wire_pass_ipc::limiter::DomainRateLimiter;
 use wire_pass_ipc::protocol::{BrowserOriginCandidate, BrowserRequest, BrowserResponse};
 use wire_pass_ipc::session::EphemeralSession;
+use wire_pass_sync::{discover_cloud_folders, CloudFolderInfo, SyncTarget};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone)]
@@ -160,6 +161,17 @@ pub struct ResolvedProxyCredential {
     pub secret_value: Zeroizing<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncStatusDto {
+    pub kind: String,
+    pub enabled: bool,
+    pub summary: String,
+    pub last_etag: Option<String>,
+    pub last_synced_at: Option<String>,
+    pub target: SyncTarget,
+    pub cloud_folders: Vec<CloudFolderInfo>,
+}
+
 pub struct DaemonCore {
     db_path: PathBuf,
     keyfile_path: Option<PathBuf>,
@@ -175,6 +187,9 @@ pub struct DaemonCore {
     paired_browser_sessions: BTreeMap<String, EphemeralSession>,
     leases: BTreeMap<String, AgentLease>,
     audit: AuditLog,
+    sync_target: SyncTarget,
+    last_sync_etag: Option<String>,
+    last_synced_at: Option<String>,
 }
 
 impl DaemonCore {
@@ -210,11 +225,86 @@ impl DaemonCore {
             paired_browser_sessions: BTreeMap::new(),
             leases: BTreeMap::new(),
             audit: AuditLog::default(),
+            sync_target: SyncTarget::None,
+            last_sync_etag: None,
+            last_synced_at: None,
         })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn set_sync_target(&mut self, target: SyncTarget) -> Result<SyncStatusDto, DaemonError> {
+        target
+            .validate()
+            .map_err(|e| DaemonError::InvalidRequest(e.to_string()))?;
+        self.sync_target = target;
+        self.last_sync_etag = None;
+        self.audit
+            .record("admin", "sync_config", self.sync_target.kind_name(), "ok");
+        Ok(self.sync_status())
+    }
+
+    pub fn sync_status(&self) -> SyncStatusDto {
+        SyncStatusDto {
+            kind: self.sync_target.kind_name().to_string(),
+            enabled: self.sync_target.is_enabled(),
+            summary: self.sync_target.redacted_summary(),
+            last_etag: self.last_sync_etag.clone(),
+            last_synced_at: self.last_synced_at.clone(),
+            target: self.sync_target.clone(),
+            cloud_folders: discover_cloud_folders(),
+        }
+    }
+
+    pub fn prepare_remote_sync(
+        &mut self,
+    ) -> Result<(PathBuf, SyncTarget, CompositeKey, Option<String>, bool), DaemonError> {
+        self.check_idle_timeout();
+        let composite = self
+            .active_composite
+            .clone()
+            .ok_or(DaemonError::VaultLocked)?;
+        Ok((
+            self.db_path.clone(),
+            self.sync_target.clone(),
+            composite,
+            self.last_sync_etag.clone(),
+            self.config.backup_before_save,
+        ))
+    }
+
+    pub fn finish_remote_sync(
+        &mut self,
+        etag: Option<String>,
+        synced_at: String,
+        updated_access_token: Option<String>,
+        reload_from_disk: bool,
+    ) -> Result<(), DaemonError> {
+        if let Some(new_tok) = updated_access_token {
+            match &mut self.sync_target {
+                SyncTarget::OneDrive { access_token, .. }
+                | SyncTarget::GoogleDrive { access_token, .. }
+                | SyncTarget::Dropbox { access_token, .. } => {
+                    *access_token = new_tok;
+                }
+                _ => {}
+            }
+        }
+        if reload_from_disk {
+            if let Some(composite) = &self.active_composite {
+                let (db, hash) = open_kdbx_file(&self.db_path, composite)?;
+                self.open_db = Some(db);
+                self.last_file_hash = Some(hash);
+            }
+        }
+        self.last_sync_etag = etag;
+        self.last_synced_at = Some(synced_at);
+        self.touch_activity();
+        self.audit
+            .record("user", "database_sync", self.sync_target.kind_name(), "ok");
+        Ok(())
     }
 
     pub fn unlock(

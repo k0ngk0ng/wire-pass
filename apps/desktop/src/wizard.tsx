@@ -102,7 +102,7 @@ export function SetupWizard({
   async function handleStep1Submit() {
     setStepErr(null);
     if (!dbPath.trim()) {
-      setStepErr('请选择或输入 .kdbx 数据库文件路径');
+      setStepErr('请选择或输入数据库文件路径');
       return;
     }
     setBusy(true);
@@ -140,7 +140,6 @@ export function SetupWizard({
             </span>
             <div>
               <h1>WirePass</h1>
-              <span className="wizard-sub">标准 KeePass (.kdbx) · 与 KeePassXC 完全互通</span>
             </div>
           </div>
           {canDismiss && (
@@ -157,7 +156,7 @@ export function SetupWizard({
             onClick={() => setStep(1)}
           >
             <span className="step-num">{step > 1 ? <CheckIcon size={12} /> : '1'}</span>
-            <span>选择或新建 .kdbx 数据库</span>
+            <span>数据库</span>
           </button>
           <button
             type="button"
@@ -170,7 +169,7 @@ export function SetupWizard({
             }}
           >
             <span className="step-num">2</span>
-            <span>一键启用浏览器、CLI 与 AI Skill</span>
+            <span>快捷集成</span>
           </button>
         </nav>
 
@@ -193,7 +192,7 @@ export function SetupWizard({
                   setStepErr(null);
                 }}
               >
-                打开已有 .kdbx（直接兼容 KeePassXC）
+                打开已有
               </button>
               <button
                 type="button"
@@ -205,12 +204,12 @@ export function SetupWizard({
                   setStepErr(null);
                 }}
               >
-                新建 .kdbx 数据库
+                新建数据库
               </button>
             </div>
 
             {mode === 'open' && suggestedKdbxFiles.length > 0 && (
-              <div className="chip-row" aria-label="OneDrive 中发现的 .kdbx">
+              <div className="chip-row" aria-label="已发现的数据库">
                 {suggestedKdbxFiles.map((file) => (
                   <button
                     key={file}
@@ -228,13 +227,13 @@ export function SetupWizard({
 
             <div className="field-group">
               <label className="field-label" htmlFor="wiz-db">
-                .kdbx 数据库路径（建议放在 OneDrive 同步目录）
+                数据库路径
               </label>
               <div className="input-row">
                 <input
                   id="wiz-db"
                   className="input mono"
-                  placeholder="~/OneDrive/passwords.kdbx"
+                  placeholder="~/WirePass.kdbx"
                   value={dbPath}
                   onChange={(e) => setDbPath(e.target.value)}
                 />
@@ -257,13 +256,13 @@ export function SetupWizard({
 
             <div className="field-group">
               <label className="field-label" htmlFor="wiz-kf">
-                本机密钥文件 .keyx（可选，不上传 OneDrive，等效 1Password Secret Key）
+                密钥文件
               </label>
               <div className="input-row">
                 <input
                   id="wiz-kf"
                   className="input mono"
-                  placeholder="留空则仅使用主密码"
+                  placeholder="留空则不使用"
                   value={keyfilePath}
                   onChange={(e) => setKeyfilePath(e.target.value)}
                 />
@@ -290,7 +289,7 @@ export function SetupWizard({
                           })
                         }
                       >
-                        生成 .keyx
+                        生成
                       </button>
                     )}
                   </>
@@ -314,14 +313,14 @@ export function SetupWizard({
 
                 <div className="field-group">
                   <label className="field-label" htmlFor="wiz-pw">
-                    主密码（至少 8 位）
+                    主密码
                   </label>
                   <div className="input-row">
                     <input
                       id="wiz-pw"
                       className="input"
                       type={showPass ? 'text' : 'password'}
-                      placeholder="输入高强度主密码"
+                      placeholder="至少 8 位字符"
                       value={masterPass}
                       onChange={(e) => setMasterPass(e.target.value)}
                     />
@@ -378,7 +377,7 @@ export function SetupWizard({
                 disabled={busy}
                 onClick={() => void handleStep1Submit()}
               >
-                {busy ? '正在处理...' : mode === 'open' ? '打开数据库并继续' : '创建 KDBX 4.0 并继续'}
+                {busy ? '正在处理…' : mode === 'open' ? '继续' : '创建并继续'}
               </button>
             </div>
           </div>
@@ -389,7 +388,7 @@ export function SetupWizard({
             <div className="mini-card">
               <div className="title-with-icon">
                 <GlobeIcon size={16} />
-                <h3>一键启用浏览器自动填充（全自动写入配置）</h3>
+                <h3>浏览器自动填充</h3>
               </div>
               <div className="chip-row">
                 {browsers.slice(0, 4).map((b) => (
@@ -410,7 +409,7 @@ export function SetupWizard({
               <div className="mini-card">
                 <div className="title-with-icon">
                   <BotIcon size={16} />
-                  <h3>CLI 与 AI Skill（无 MCP）</h3>
+                  <h3>命令行与 AI 技能</h3>
                 </div>
                 <div className="pill-row">
                   <button
@@ -418,14 +417,14 @@ export function SetupWizard({
                     className={`btn ${cliStatus?.cli_installed ? 'ghost' : 'primary'} compact-btn`}
                     onClick={() => void onInstallCli()}
                   >
-                    {cliStatus?.cli_installed ? 'CLI 已安装' : '一键安装 wirepass CLI'}
+                    {cliStatus?.cli_installed ? 'CLI 已安装' : '安装 CLI'}
                   </button>
                   <button
                     type="button"
                     className={`btn ${cliStatus?.skill_installed ? 'ghost' : 'primary'} compact-btn`}
                     onClick={() => void onInstallSkill()}
                   >
-                    {cliStatus?.skill_installed ? 'AI Skill 已安装' : '一键安装 AI Skill'}
+                    {cliStatus?.skill_installed ? '技能已安装' : '安装技能'}
                   </button>
                 </div>
               </div>
@@ -433,7 +432,7 @@ export function SetupWizard({
               <div className="mini-card">
                 <div className="title-with-icon">
                   <FingerprintIcon size={16} />
-                  <h3>指纹快速解锁</h3>
+                  <h3>指纹解锁</h3>
                 </div>
                 <div className="pill-row">
                   {bioDevices.length === 0 ? (

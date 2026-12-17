@@ -1,7 +1,9 @@
 package com.k0ngk0ng.wirepass
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -9,7 +11,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class StrongBoxKeyWrapper {
-    private val keyAlias = "wire_pass_device_wrap_key"
+    private val keyAlias = "wire_pass_quick_unlock_aes_key"
 
     fun ensureKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -17,7 +19,17 @@ class StrongBoxKeyWrapper {
         if (existing != null) {
             return existing
         }
-        val spec = KeyGenParameterSpec.Builder(
+        return try {
+            generateKey(useStrongBox = true)
+        } catch (_: StrongBoxUnavailableException) {
+            generateKey(useStrongBox = false)
+        } catch (_: Exception) {
+            generateKey(useStrongBox = false)
+        }
+    }
+
+    private fun generateKey(useStrongBox: Boolean): SecretKey {
+        val builder = KeyGenParameterSpec.Builder(
             keyAlias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
@@ -25,12 +37,29 @@ class StrongBoxKeyWrapper {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
             .setUserAuthenticationRequired(true)
-            .setIsStrongBoxBacked(true)
-            .build()
+            .setInvalidatedByBiometricEnrollment(true)
+            .setIsStrongBoxBacked(useStrongBox)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        }
 
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(spec)
+        gen.init(builder.build())
         return gen.generateKey()
+    }
+
+    fun deleteKey() {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (ks.containsAlias(keyAlias)) {
+            ks.deleteEntry(keyAlias)
+        }
+    }
+
+    fun wrapCipher(): Cipher {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, ensureKey())
+        return cipher
     }
 
     fun unwrapCipher(iv: ByteArray): Cipher {

@@ -797,10 +797,13 @@ try {
           ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', uiUrl],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(dom.includes('.kdbx 分组'), 'Desktop KDBX group tree rendered');
+        assert.ok(dom.includes('分组'), 'Desktop group tree rendered');
         assert.ok(dom.includes('设置'), 'Desktop Settings navigation rendered');
         assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state');
         assert.ok(dom.includes('GitHub Web'), 'Desktop UI rendered KDBX entry');
+        assert.ok(!dom.includes('KeePassXC'), 'Desktop UI must not mention competitor KeePassXC');
+        assert.ok(!dom.includes('1Password'), 'Desktop UI must not mention competitor 1Password');
+        assert.ok(!dom.includes('（'), 'Desktop UI must not contain full-width parenthetical clutter');
 
         const wizardUrl = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&wizard=1`;
         const { stdout: wizardDom } = await execFileAsync(
@@ -808,8 +811,11 @@ try {
           ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', wizardUrl],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(wizardDom.includes('.kdbx 数据库'), 'Wizard step 1 rendered');
-        assert.ok(wizardDom.includes('CLI 与 AI Skill'), 'Wizard step 2 rendered');
+        assert.ok(wizardDom.includes('数据库路径'), 'Wizard step 1 rendered');
+        assert.ok(wizardDom.includes('快捷集成'), 'Wizard step 2 rendered');
+        assert.ok(!wizardDom.includes('KeePassXC'), 'Wizard must not mention KeePassXC');
+        assert.ok(!wizardDom.includes('1Password'), 'Wizard must not mention 1Password');
+        assert.ok(!wizardDom.includes('（'), 'Wizard must not contain redundant parenthetical text');
         return { corsVerified: true, headlessChromeDomVerified: true, setupWizardVerified: true };
       }
       return { corsVerified: true, headlessChromeDomVerified: false };
@@ -899,6 +905,95 @@ try {
     assert.equal(verified, true, 'Node crypto verified wire-passd Ed25519 SSH signature');
     return { sshAgentSignedAndVerified: true };
   });
+
+  await scenario('Remote WebDAV sync (upload, auth check, up-to-date) via wirepass sync', async () => {
+    let davBlob = null;
+    let davVersion = 0;
+    const davPort = await findFreePort();
+    const davServer = http.createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer dav-secret') {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.method === 'HEAD' || req.method === 'GET') {
+        if (!davBlob) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { ETag: `"v${davVersion}"`, 'Content-Length': String(davBlob.length) });
+        res.end(req.method === 'GET' ? davBlob : undefined);
+        return;
+      }
+      if (req.method === 'PUT') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          davBlob = Buffer.concat(chunks);
+          davVersion += 1;
+          res.writeHead(201, { ETag: `"v${davVersion}"` });
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(405);
+      res.end();
+    });
+    await new Promise((resolve) => davServer.listen(davPort, '127.0.0.1', resolve));
+
+    try {
+      const badProbe = await fetch(`${daemonUrl}/v1/sync/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`
+        },
+        body: JSON.stringify({
+          kind: 'webdav',
+          url: `http://127.0.0.1:${davPort}/WirePass.kdbx`,
+          bearer_token: 'wrong',
+          allow_insecure_http: true
+        })
+      });
+      assert.equal(badProbe.status, 502);
+
+      const cfgResp = await fetch(`${daemonUrl}/v1/sync/config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`
+        },
+        body: JSON.stringify({
+          kind: 'webdav',
+          url: `http://127.0.0.1:${davPort}/WirePass.kdbx`,
+          bearer_token: 'dav-secret',
+          allow_insecure_http: true
+        })
+      });
+      assert.equal(cfgResp.status, 200);
+
+      const first = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'sync']);
+      assert.equal(first.action, 'uploaded');
+      assert.ok(davBlob && davBlob.length > 64);
+
+      const second = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'sync']);
+      assert.equal(second.action, 'up_to_date');
+
+      assert.ok(
+        fs.existsSync(path.join(ROOT, 'apps', 'mobile', 'ios', 'WirePass.xcodeproj', 'project.pbxproj')),
+        'iOS Xcode project exists'
+      );
+      assert.ok(
+        fs.existsSync(path.join(ROOT, 'apps', 'mobile', 'android', 'app', 'src', 'main', 'cpp', 'wirepass_jni.c')),
+        'Android JNI C bridge exists'
+      );
+      return { uploadedBytes: davBlob.length, etag: first.etag, mobileProjectsPresent: true };
+    } finally {
+      davServer.closeAllConnections?.();
+      davServer.close();
+    }
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -924,7 +1019,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.0 E2E Verification Report',
+  '# WirePass v0.2.1 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

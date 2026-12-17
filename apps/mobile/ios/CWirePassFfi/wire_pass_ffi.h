@@ -1,0 +1,32 @@
+#ifndef WIRE_PASS_FFI_H
+#define WIRE_PASS_FFI_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+char *wire_pass_kdbx_derive_composite(const char *password, const char *keyfile_path);
+char *wire_pass_kdbx_list_entries(const char *db_path, const char *composite_key_b64);
+char *wire_pass_kdbx_find_by_origin(const char *db_path, const char *composite_key_b64, const char *origin);
+char *wire_pass_kdbx_get_entry(const char *db_path, const char *composite_key_b64, const char *entry_uuid);
+
+char *wire_pass_session_create_db(const char *db_path, const char *db_name, const char *password, const char *keyfile_path, int fast_kdf);
+char *wire_pass_session_open(const char *db_path, const char *password, const char *keyfile_path);
+char *wire_pass_session_open_with_key(const char *db_path, const char *composite_key_b64);
+char *wire_pass_session_list(void);
+char *wire_pass_session_get_entry(const char *entry_uuid);
+char *wire_pass_session_totp(const char *entry_uuid);
+char *wire_pass_session_find_by_origin(const char *origin);
+char *wire_pass_session_save_entry(const char *entry_json);
+char *wire_pass_session_delete_entry(const char *entry_uuid, int permanent);
+char *wire_pass_session_sync(const char *target_json, const char *last_etag);
+char *wire_pass_sync_test(const char *target_json);
+char *wire_pass_session_lock(void);
+char *wire_pass_generate_password(int length, int include_symbols, int passphrase, int words);
+void wire_pass_free_string(char *ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

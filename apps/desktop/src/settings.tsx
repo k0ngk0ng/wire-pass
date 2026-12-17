@@ -1,5 +1,13 @@
-import { KeyboardEvent as ReactKeyboardEvent, useState } from 'react';
-import { BrowserIntegrationStatus, CliAndSkillStatus } from './api';
+import { KeyboardEvent as ReactKeyboardEvent, useEffect, useState } from 'react';
+import {
+  BrowserIntegrationStatus,
+  CliAndSkillStatus,
+  ConnectionProbe,
+  RemoteSyncResult,
+  SyncStatusDto,
+  SyncTarget,
+  SyncTargetKind
+} from './api';
 import {
   BotIcon,
   CheckIcon,
@@ -58,7 +66,7 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   ssh_agent_enabled: true
 };
 
-type SettingsTab = 'general' | 'security' | 'shortcuts' | 'browser' | 'cli' | 'generator';
+type SettingsTab = 'general' | 'security' | 'sync' | 'shortcuts' | 'browser' | 'cli' | 'generator';
 
 const CODE_KEY_MAP: Record<string, string> = {
   Space: 'Space',
@@ -300,9 +308,14 @@ interface SettingsPageProps {
   quickUnlockCount: number;
   browsers: BrowserIntegrationStatus[];
   cliStatus: CliAndSkillStatus | null;
+  syncStatus: SyncStatusDto | null;
   onSaveSettings: (next: DesktopSettings) => Promise<void>;
   onResetCircuit: () => Promise<void>;
   onClearQuickUnlock: () => Promise<void>;
+  onSaveSync: (target: SyncTarget) => Promise<void>;
+  onTestSync: (target: SyncTarget) => Promise<ConnectionProbe>;
+  onRunSync: () => Promise<RemoteSyncResult>;
+  onMountShare: (url: string) => Promise<void>;
   onToggleBrowser: (browserId: string, enabled: boolean, extId?: string) => Promise<void>;
   onInstallCli: () => Promise<void>;
   onUninstallCli: () => Promise<void>;
@@ -330,7 +343,7 @@ const CLIPBOARD_OPTIONS = [
 ];
 
 const DOMAIN_LIMIT_OPTIONS = [
-  { limit: 3, label: '3 域名 / 5秒（严格）' },
+  { limit: 3, label: '3 域名 / 5秒' },
   { limit: 5, label: '5 域名 / 5秒' },
   { limit: 10, label: '10 域名 / 5秒' }
 ];
@@ -356,9 +369,14 @@ export function SettingsPage({
   quickUnlockCount,
   browsers,
   cliStatus,
+  syncStatus,
   onSaveSettings,
   onResetCircuit,
   onClearQuickUnlock,
+  onSaveSync,
+  onTestSync,
+  onRunSync,
+  onMountShare,
   onToggleBrowser,
   onInstallCli,
   onUninstallCli,
@@ -375,6 +393,95 @@ export function SettingsPage({
   const [draftToken, setDraftToken] = useState(token);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [previewVal, setPreviewVal] = useState('');
+  const [syncKind, setSyncKind] = useState<SyncTargetKind>(syncStatus?.kind ?? 'none');
+  const [syncDraft, setSyncDraft] = useState<Record<string, string | number | boolean>>({});
+  const [shareUrl, setShareUrl] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncNote, setSyncNote] = useState('');
+
+  useEffect(() => {
+    if (!syncStatus) {
+      return;
+    }
+    setSyncKind(syncStatus.kind);
+    const t = syncStatus.target as unknown as Record<string, string | number | boolean>;
+    setSyncDraft(t);
+  }, [syncStatus]);
+
+  function buildSyncTarget(): SyncTarget {
+    const str = (k: string, fb = '') => String(syncDraft[k] ?? fb);
+    const bool = (k: string, fb = false) => Boolean(syncDraft[k] ?? fb);
+    switch (syncKind) {
+      case 'none':
+        return { kind: 'none' };
+      case 'local_mirror':
+        return { kind: 'local_mirror', path: str('path') };
+      case 'webdav':
+        return {
+          kind: 'webdav',
+          url: str('url'),
+          username: str('username'),
+          password: str('password'),
+          bearer_token: str('bearer_token'),
+          allow_insecure_http: bool('allow_insecure_http', false)
+        };
+      case 's3':
+        return {
+          kind: 's3',
+          endpoint: str('endpoint'),
+          region: str('region', 'auto'),
+          bucket: str('bucket'),
+          key: str('key', 'WirePass.kdbx'),
+          access_key_id: str('access_key_id'),
+          secret_access_key: str('secret_access_key'),
+          session_token: str('session_token'),
+          path_style: bool('path_style', true),
+          allow_insecure_http: bool('allow_insecure_http', false)
+        };
+      case 'onedrive':
+        return {
+          kind: 'onedrive',
+          remote_path: str('remote_path', 'WirePass.kdbx'),
+          client_id: str('client_id'),
+          access_token: str('access_token'),
+          refresh_token: str('refresh_token'),
+          api_base_url: str('api_base_url')
+        };
+      case 'google_drive':
+        return {
+          kind: 'google_drive',
+          file_name: str('file_name', 'WirePass.kdbx'),
+          folder_id: str('folder_id'),
+          client_id: str('client_id'),
+          access_token: str('access_token'),
+          refresh_token: str('refresh_token'),
+          api_base_url: str('api_base_url')
+        };
+      case 'dropbox':
+        return {
+          kind: 'dropbox',
+          remote_path: str('remote_path', '/WirePass.kdbx'),
+          client_id: str('client_id'),
+          access_token: str('access_token'),
+          refresh_token: str('refresh_token'),
+          content_base_url: str('content_base_url'),
+          api_base_url: str('api_base_url')
+        };
+      case 'sftp':
+        return {
+          kind: 'sftp',
+          host: str('host'),
+          port: Number(syncDraft['port'] ?? 22) || 22,
+          username: str('username'),
+          remote_path: str('remote_path', '/WirePass.kdbx'),
+          identity_file: str('identity_file')
+        };
+    }
+  }
+
+  function setDraftField(key: string, value: string | number | boolean) {
+    setSyncDraft((prev) => ({ ...prev, [key]: value }));
+  }
 
   async function commit(patch: Partial<DesktopSettings>) {
     setSaving(true);
@@ -395,9 +502,10 @@ export function SettingsPage({
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '常规' },
     { id: 'security', label: '安全' },
+    { id: 'sync', label: '同步' },
     { id: 'shortcuts', label: '快捷键' },
     { id: 'browser', label: '浏览器' },
-    { id: 'cli', label: 'CLI 与 Skill' },
+    { id: 'cli', label: '命令行' },
     { id: 'generator', label: '密码生成' }
   ];
 
@@ -428,34 +536,31 @@ export function SettingsPage({
               </div>
               <div className="setting-list">
                 <ToggleRow
-                  label="开机自动启动 WirePass"
-                  badge={isTauri ? '系统登录项' : '仅桌面端'}
+                  label="开机自动启动"
                   checked={settings.launch_at_login}
                   disabled={saving}
                   onChange={(v) => void commit({ launch_at_login: v })}
                 />
                 <ToggleRow
-                  label="关闭窗口时隐藏到菜单栏后台"
-                  badge="保持全局快捷键与插件可用"
+                  label="关闭窗口时最小化到菜单栏"
                   checked={settings.minimize_to_tray_on_close}
                   disabled={saving}
                   onChange={(v) => void commit({ minimize_to_tray_on_close: v })}
                 />
                 <ToggleRow
-                  label="启动时直接隐藏到菜单栏"
+                  label="启动时隐藏窗口"
                   checked={settings.start_minimized}
                   disabled={saving}
                   onChange={(v) => void commit({ start_minimized: v })}
                 />
                 <ToggleRow
-                  label="防截屏与录屏保护"
-                  badge="NSWindowSharingNone / WDA"
+                  label="防截屏与录屏"
                   checked={settings.prevent_screen_capture}
                   disabled={saving}
                   onChange={(v) => void commit({ prevent_screen_capture: v })}
                 />
                 <ToggleRow
-                  label="保存 .kdbx 前自动生成 .old.kdbx 备份"
+                  label="保存前自动备份"
                   checked={settings.backup_before_save}
                   disabled={saving}
                   onChange={(v) => void commit({ backup_before_save: v })}
@@ -467,17 +572,17 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <FolderIcon size={16} />
-                  <h2>当前 .kdbx 数据库</h2>
+                  <h2>当前数据库</h2>
                 </div>
                 <button type="button" className="btn ghost compact-btn" onClick={onOpenWizard}>
                   <CompassIcon size={14} />
-                  <span>切换或新建数据库</span>
+                  <span>切换或新建</span>
                 </button>
               </div>
-              <code className="code-box mono">{dbPath || '未打开 .kdbx 文件'}</code>
+              <code className="code-box mono">{dbPath || '未打开数据库'}</code>
               {keyfilePath && (
                 <div className="field-group">
-                  <span className="field-label">本机密钥文件 (.keyx)</span>
+                  <span className="field-label">密钥文件</span>
                   <code className="code-box mono">{keyfilePath}</code>
                 </div>
               )}
@@ -487,7 +592,7 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <SettingsIcon size={15} />
-                  <h2>高级 · 本地服务连接</h2>
+                  <h2>本地服务连接</h2>
                 </div>
                 <button
                   type="button"
@@ -505,7 +610,7 @@ export function SettingsPage({
                 <div className="form-grid">
                   <div className="field-group">
                     <label className="field-label" htmlFor="set-url">
-                      本地守护进程地址
+                      服务地址
                     </label>
                     <input
                       id="set-url"
@@ -516,7 +621,7 @@ export function SettingsPage({
                   </div>
                   <div className="field-group">
                     <label className="field-label" htmlFor="set-tok">
-                      会话令牌 (Bearer Token)
+                      访问令牌
                     </label>
                     <input
                       id="set-tok"
@@ -545,11 +650,11 @@ export function SettingsPage({
           <div className="panel">
             <div className="title-with-icon">
               <ShieldIcon size={16} />
-              <h2>自动上锁、内存与剪贴板安全</h2>
+              <h2>锁定与剪贴板</h2>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">系统无操作自动上锁</span>
+              <span className="field-label">无操作自动上锁</span>
               <div className="choice-row">
                 {AUTO_LOCK_OPTIONS.map((opt) => (
                   <button
@@ -567,21 +672,20 @@ export function SettingsPage({
 
             <div className="setting-list">
               <ToggleRow
-                label="系统锁屏或休眠时立即自动上锁"
-                badge="推荐开启"
+                label="锁屏或休眠时自动上锁"
                 checked={settings.lock_on_screen_lock}
                 disabled={saving}
                 onChange={(v) => void commit({ lock_on_screen_lock: v })}
               />
               <ToggleRow
-                label="关闭 / 隐藏主窗口时立即上锁"
+                label="隐藏窗口时立即上锁"
                 checked={settings.lock_on_minimize}
                 disabled={saving}
                 onChange={(v) => void commit({ lock_on_minimize: v })}
               />
               <div className="setting-row">
                 <div className="setting-meta">
-                  <span className="setting-title">生物识别快速解锁（RAM 加密会话）</span>
+                  <span className="setting-title">生物识别快速解锁</span>
                   <span className="badge ok">{quickUnlockCount} 个已就绪</span>
                 </div>
                 {quickUnlockCount > 0 && (
@@ -590,14 +694,14 @@ export function SettingsPage({
                     className="btn danger-ghost compact-btn"
                     onClick={() => void onClearQuickUnlock()}
                   >
-                    清除缓存密钥
+                    清除缓存
                   </button>
                 )}
               </div>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">复制密码后自动清空剪贴板（哈希校验，仅清空自身密码）</span>
+              <span className="field-label">复制后自动清空剪贴板</span>
               <div className="choice-row">
                 {CLIPBOARD_OPTIONS.map((opt) => (
                   <button
@@ -613,6 +717,457 @@ export function SettingsPage({
               </div>
             </div>
           </div>
+        )}
+
+        {tab === 'sync' && (
+          <>
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <RefreshIcon size={16} />
+                  <h2>远程同步</h2>
+                </div>
+                <span className={`badge ${syncStatus?.enabled ? 'ok' : ''}`}>
+                  {syncStatus?.enabled ? syncStatus.kind.toUpperCase() : '未启用'}
+                </span>
+              </div>
+
+              <div className="choice-row">
+                {(
+                  [
+                    ['none', '关闭'],
+                    ['webdav', 'WebDAV'],
+                    ['s3', 'S3'],
+                    ['onedrive', 'OneDrive'],
+                    ['google_drive', 'Google Drive'],
+                    ['dropbox', 'Dropbox'],
+                    ['sftp', 'SFTP'],
+                    ['local_mirror', '镜像目录']
+                  ] as [SyncTargetKind, string][]
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`seg-btn ${syncKind === id ? 'active choice' : ''}`}
+                    onClick={() => {
+                      setSyncKind(id);
+                      setSyncNote('');
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {syncKind === 'webdav' && (
+                <div className="form-grid">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="dav-url">
+                      地址
+                    </label>
+                    <input
+                      id="dav-url"
+                      className="input mono"
+                      placeholder="https://dav.example.com/WirePass.kdbx"
+                      value={String(syncDraft['url'] ?? '')}
+                      onChange={(e) => setDraftField('url', e.target.value)}
+                    />
+                  </div>
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="dav-user">
+                        用户名
+                      </label>
+                      <input
+                        id="dav-user"
+                        className="input"
+                        value={String(syncDraft['username'] ?? '')}
+                        onChange={(e) => setDraftField('username', e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="dav-pass">
+                        密码
+                      </label>
+                      <input
+                        id="dav-pass"
+                        type="password"
+                        className="input"
+                        value={String(syncDraft['password'] ?? '')}
+                        onChange={(e) => setDraftField('password', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="dav-tok">
+                      Bearer 令牌
+                    </label>
+                    <input
+                      id="dav-tok"
+                      type="password"
+                      className="input mono"
+                      placeholder="留空则使用账号密码"
+                      value={String(syncDraft['bearer_token'] ?? '')}
+                      onChange={(e) => setDraftField('bearer_token', e.target.value)}
+                    />
+                  </div>
+                  <div className="setting-list">
+                    <ToggleRow
+                      label="允许局域网 HTTP"
+                      checked={Boolean(syncDraft['allow_insecure_http'] ?? false)}
+                      onChange={(v) => setDraftField('allow_insecure_http', v)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {syncKind === 's3' && (
+                <div className="form-grid">
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="s3-ep">
+                        Endpoint
+                      </label>
+                      <input
+                        id="s3-ep"
+                        className="input mono"
+                        placeholder="https://s3.amazonaws.com"
+                        value={String(syncDraft['endpoint'] ?? '')}
+                        onChange={(e) => setDraftField('endpoint', e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="s3-reg">
+                        Region
+                      </label>
+                      <input
+                        id="s3-reg"
+                        className="input mono"
+                        placeholder="auto"
+                        value={String(syncDraft['region'] ?? 'auto')}
+                        onChange={(e) => setDraftField('region', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="s3-bucket">
+                        Bucket
+                      </label>
+                      <input
+                        id="s3-bucket"
+                        className="input mono"
+                        value={String(syncDraft['bucket'] ?? '')}
+                        onChange={(e) => setDraftField('bucket', e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="s3-key">
+                        对象路径
+                      </label>
+                      <input
+                        id="s3-key"
+                        className="input mono"
+                        placeholder="WirePass.kdbx"
+                        value={String(syncDraft['key'] ?? 'WirePass.kdbx')}
+                        onChange={(e) => setDraftField('key', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="s3-ak">
+                        Access Key ID
+                      </label>
+                      <input
+                        id="s3-ak"
+                        className="input mono"
+                        value={String(syncDraft['access_key_id'] ?? '')}
+                        onChange={(e) => setDraftField('access_key_id', e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="s3-sk">
+                        Secret Access Key
+                      </label>
+                      <input
+                        id="s3-sk"
+                        type="password"
+                        className="input mono"
+                        value={String(syncDraft['secret_access_key'] ?? '')}
+                        onChange={(e) => setDraftField('secret_access_key', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {(syncKind === 'onedrive' || syncKind === 'google_drive' || syncKind === 'dropbox') && (
+                <div className="form-grid">
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="cloud-path">
+                        {syncKind === 'google_drive' ? '文件名' : '远程路径'}
+                      </label>
+                      <input
+                        id="cloud-path"
+                        className="input mono"
+                        placeholder={syncKind === 'dropbox' ? '/WirePass.kdbx' : 'WirePass.kdbx'}
+                        value={String(
+                          syncKind === 'google_drive'
+                            ? syncDraft['file_name'] ?? 'WirePass.kdbx'
+                            : syncDraft['remote_path'] ??
+                                (syncKind === 'dropbox' ? '/WirePass.kdbx' : 'WirePass.kdbx')
+                        )}
+                        onChange={(e) =>
+                          setDraftField(
+                            syncKind === 'google_drive' ? 'file_name' : 'remote_path',
+                            e.target.value
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="cloud-cid">
+                        Client ID
+                      </label>
+                      <input
+                        id="cloud-cid"
+                        className="input mono"
+                        value={String(syncDraft['client_id'] ?? '')}
+                        onChange={(e) => setDraftField('client_id', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="cloud-at">
+                      Access Token
+                    </label>
+                    <input
+                      id="cloud-at"
+                      type="password"
+                      className="input mono"
+                      value={String(syncDraft['access_token'] ?? '')}
+                      onChange={(e) => setDraftField('access_token', e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="cloud-rt">
+                      Refresh Token
+                    </label>
+                    <input
+                      id="cloud-rt"
+                      type="password"
+                      className="input mono"
+                      value={String(syncDraft['refresh_token'] ?? '')}
+                      onChange={(e) => setDraftField('refresh_token', e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {syncKind === 'sftp' && (
+                <div className="form-grid">
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="sftp-host">
+                        主机
+                      </label>
+                      <input
+                        id="sftp-host"
+                        className="input mono"
+                        placeholder="nas.local"
+                        value={String(syncDraft['host'] ?? '')}
+                        onChange={(e) => setDraftField('host', e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="sftp-port">
+                        端口
+                      </label>
+                      <input
+                        id="sftp-port"
+                        type="number"
+                        className="input mono"
+                        value={Number(syncDraft['port'] ?? 22)}
+                        onChange={(e) => setDraftField('port', Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div className="two-col">
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="sftp-user">
+                        用户名
+                      </label>
+                      <input
+                        id="sftp-user"
+                        className="input"
+                        value={String(syncDraft['username'] ?? '')}
+                        onChange={(e) => setDraftField('username', e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="sftp-id">
+                        私钥路径
+                      </label>
+                      <input
+                        id="sftp-id"
+                        className="input mono"
+                        placeholder="~/.ssh/id_ed25519"
+                        value={String(syncDraft['identity_file'] ?? '')}
+                        onChange={(e) => setDraftField('identity_file', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="sftp-path">
+                      远程路径
+                    </label>
+                    <input
+                      id="sftp-path"
+                      className="input mono"
+                      placeholder="/volume1/sync/WirePass.kdbx"
+                      value={String(syncDraft['remote_path'] ?? '/WirePass.kdbx')}
+                      onChange={(e) => setDraftField('remote_path', e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {syncKind === 'local_mirror' && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="mir-path">
+                    目标路径
+                  </label>
+                  <input
+                    id="mir-path"
+                    className="input mono"
+                    placeholder="/Volumes/NAS/WirePass.kdbx"
+                    value={String(syncDraft['path'] ?? '')}
+                    onChange={(e) => setDraftField('path', e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div className="pill-row">
+                {syncKind !== 'none' && (
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={syncBusy}
+                    onClick={() => {
+                      setSyncBusy(true);
+                      setSyncNote('');
+                      void onTestSync(buildSyncTarget())
+                        .then((p) =>
+                          setSyncNote(
+                            p.reachable
+                              ? p.remote_exists
+                                ? '连接正常，远端文件已存在'
+                                : '连接正常，首次同步将上传'
+                              : '无法访问目标'
+                          )
+                        )
+                        .catch((err) =>
+                          setSyncNote(err instanceof Error ? err.message : '连接失败')
+                        )
+                        .finally(() => setSyncBusy(false));
+                    }}
+                  >
+                    测试连接
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn primary compact-btn"
+                  disabled={syncBusy}
+                  onClick={() => {
+                    setSyncBusy(true);
+                    setSyncNote('');
+                    void onSaveSync(buildSyncTarget())
+                      .then(() => setSyncNote('已保存同步配置'))
+                      .catch((err) => setSyncNote(err instanceof Error ? err.message : '保存失败'))
+                      .finally(() => setSyncBusy(false));
+                  }}
+                >
+                  保存配置
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost compact-btn"
+                  disabled={syncBusy}
+                  onClick={() => {
+                    setSyncBusy(true);
+                    setSyncNote('');
+                    void onRunSync()
+                      .then((r) =>
+                        setSyncNote(
+                          `${r.action} · 新增 ${r.entries_added} 更新 ${r.entries_updated} 删除 ${r.entries_deleted}`
+                        )
+                      )
+                      .catch((err) => setSyncNote(err instanceof Error ? err.message : '同步失败'))
+                      .finally(() => setSyncBusy(false));
+                  }}
+                >
+                  <RefreshIcon size={13} />
+                  <span>立即同步</span>
+                </button>
+              </div>
+              {syncNote && <span className="entry-sub mono">{syncNote}</span>}
+            </div>
+
+            <div className="panel">
+              <div className="title-with-icon">
+                <FolderIcon size={16} />
+                <h2>网盘与共享目录</h2>
+              </div>
+              <div className="chip-row">
+                {(syncStatus?.cloud_folders ?? []).length === 0 ? (
+                  <span className="badge">未检测到本地网盘目录</span>
+                ) : (
+                  (syncStatus?.cloud_folders ?? []).map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      className="dir-chip"
+                      title={f.path}
+                      onClick={() => {
+                        setSyncKind('local_mirror');
+                        setDraftField('path', `${f.path.replace(/[/\\]+$/, '')}/WirePass.kdbx`);
+                      }}
+                    >
+                      <FolderIcon size={12} />
+                      <span>{f.label}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+              {isTauri && (
+                <div className="input-row">
+                  <input
+                    className="input mono"
+                    placeholder="smb://nas.local/share"
+                    value={shareUrl}
+                    onChange={(e) => setShareUrl(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    onClick={() => {
+                      if (!shareUrl.trim()) return;
+                      void onMountShare(shareUrl.trim())
+                        .then(() => setSyncNote('已请求系统挂载共享目录'))
+                        .catch((err) =>
+                          setSyncNote(typeof err === 'string' ? err : '挂载失败')
+                        );
+                    }}
+                  >
+                    挂载
+                  </button>
+                </div>
+              )}
+            </div>
+          </>
         )}
 
         {tab === 'shortcuts' && (
@@ -641,28 +1196,28 @@ export function SettingsPage({
 
             <div className="setting-list">
               <ShortcutRecorderRow
-                label="全局呼出 WirePass"
-                tag={isTauri ? '系统全局' : '仅桌面端'}
+                label="全局呼出"
+                tag={isTauri ? '全局' : '桌面端'}
                 value={settings.global_summon_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ global_summon_shortcut: v })}
               />
               <ShortcutRecorderRow
-                label="快速搜索复制"
+                label="快速搜索"
                 tag="应用内"
                 value={settings.quick_pick_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ quick_pick_shortcut: v })}
               />
               <ShortcutRecorderRow
-                label="新建密码条目"
+                label="新建条目"
                 tag="应用内"
                 value={settings.new_entry_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ new_entry_shortcut: v })}
               />
               <ShortcutRecorderRow
-                label="立即锁定保险库"
+                label="立即锁定"
                 tag="应用内"
                 value={settings.lock_shortcut}
                 disabled={saving}
@@ -676,7 +1231,7 @@ export function SettingsPage({
           <div className="panel">
             <div className="title-with-icon">
               <GlobeIcon size={16} />
-              <h2>浏览器集成（自动配置 Native Messaging Host）</h2>
+              <h2>浏览器集成</h2>
             </div>
 
             <div className="setting-list">
@@ -707,12 +1262,12 @@ export function SettingsPage({
 
             <div className="field-group">
               <label className="field-label" htmlFor="ext-id">
-                自定义开发版扩展 ID（加载未打包扩展时可选填，重新开关浏览器生效）
+                自定义扩展 ID
               </label>
               <input
                 id="ext-id"
                 className="input mono"
-                placeholder="例如 abcdefghijklmnopqrstuvwxyz123456"
+                placeholder="留空使用默认扩展 ID"
                 value={customExtId}
                 onChange={(e) => setCustomExtId(e.target.value)}
               />
@@ -720,14 +1275,14 @@ export function SettingsPage({
 
             <div className="setting-block">
               <div className="section-head">
-                <span className="field-label">浏览器防批量收割熔断阈值</span>
+                <span className="field-label">异常请求熔断阈值</span>
                 {circuitTripped && (
                   <button
                     type="button"
                     className="btn danger-ghost compact-btn"
                     onClick={() => void onResetCircuit()}
                   >
-                    解除当前熔断
+                    解除熔断
                   </button>
                 )}
               </div>
@@ -754,7 +1309,7 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <BotIcon size={16} />
-                  <h2>wirepass 命令行工具（CLI）</h2>
+                  <h2>wirepass 命令行</h2>
                 </div>
                 <span className={`badge ${cliStatus?.cli_installed ? 'ok' : ''}`}>
                   {cliStatus?.cli_installed ? '已安装' : '未安装'}
@@ -769,7 +1324,7 @@ export function SettingsPage({
                     className="btn primary compact-btn"
                     onClick={() => void onInstallCli()}
                   >
-                    {cliStatus?.cli_installed ? '重新安装' : '一键安装到 PATH'}
+                    {cliStatus?.cli_installed ? '重新安装' : '安装到 PATH'}
                   </button>
                   {cliStatus?.cli_installed && (
                     <button
@@ -793,7 +1348,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
               <div className="section-head">
                 <div className="title-with-icon">
                   <ShieldIcon size={16} />
-                  <h2>AI Agent Skill（SKILL.md · 无 MCP）</h2>
+                  <h2>AI 技能</h2>
                 </div>
                 <span className={`badge ${cliStatus?.skill_installed ? 'ok' : ''}`}>
                   {cliStatus?.skill_installed ? '已安装' : '未安装'}
@@ -807,7 +1362,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                   onClick={() => void onInstallSkill()}
                 >
                   <CheckIcon size={13} />
-                  <span>一键安装 Skill 到本机 Agent 目录</span>
+                  <span>安装到 Agent 目录</span>
                 </button>
                 {cliStatus?.skill_content && (
                   <button
@@ -831,12 +1386,12 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
             <div className="panel">
               <div className="title-with-icon">
                 <KeyIcon size={16} />
-                <h2>内置 SSH Agent</h2>
+                <h2>SSH 密钥代理</h2>
               </div>
               <div className="setting-list">
                 <ToggleRow
-                  label="启用内置 Ed25519 SSH Agent"
-                  badge="重启应用后生效"
+                  label="启用内置代理"
+                  badge="重启生效"
                   checked={settings.ssh_agent_enabled}
                   disabled={saving}
                   onChange={(v) => void commit({ ssh_agent_enabled: v })}
@@ -868,11 +1423,11 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
           <div className="panel">
             <div className="title-with-icon">
               <LockIcon size={16} />
-              <h2>默认密码生成规则</h2>
+              <h2>密码生成</h2>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">随机强密码长度</span>
+              <span className="field-label">随机密码长度</span>
               <div className="choice-row">
                 {PASS_LENGTH_OPTIONS.map((len) => (
                   <button
@@ -890,7 +1445,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
 
             <div className="setting-list">
               <ToggleRow
-                label="包含特殊符号 (!@#$%...)"
+                label="包含特殊符号"
                 checked={settings.gen_include_symbols}
                 disabled={saving}
                 onChange={(v) => void commit({ gen_include_symbols: v })}
@@ -898,7 +1453,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
             </div>
 
             <div className="setting-block">
-              <span className="field-label">词组密码词数</span>
+              <span className="field-label">词组词数</span>
               <div className="choice-row">
                 {WORD_COUNT_OPTIONS.map((w) => (
                   <button

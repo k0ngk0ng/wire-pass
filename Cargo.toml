@@ -4,6 +4,7 @@ members = [
     "crates/wire-pass-core",
     "crates/wire-pass-bio",
     "crates/wire-pass-ipc",
+    "crates/wire-pass-sync",
     "crates/wire-pass-daemon",
     "crates/wire-pass-cli",
     "crates/wire-pass-ffi",
@@ -11,7 +12,7 @@ members = [
 exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/k0ngk0ng/wire-pass"

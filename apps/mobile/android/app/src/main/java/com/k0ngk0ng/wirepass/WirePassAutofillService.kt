@@ -13,6 +13,7 @@ import android.view.View
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
+import org.json.JSONArray
 
 class WirePassAutofillService : AutofillService() {
     override fun onFillRequest(
@@ -20,8 +21,7 @@ class WirePassAutofillService : AutofillService() {
         cancellationSignal: CancellationSignal,
         callback: FillCallback
     ) {
-        val contexts = request.fillContexts
-        val structure = contexts.lastOrNull()?.structure
+        val structure = request.fillContexts.lastOrNull()?.structure
         if (structure == null) {
             callback.onSuccess(null)
             return
@@ -48,26 +48,53 @@ class WirePassAutofillService : AutofillService() {
         }
 
         val targetDomain = webDomain
-        if (targetDomain == null || passwordId == null) {
+        val passField = passwordId
+        if (targetDomain.isNullOrBlank() || passField == null) {
             callback.onSuccess(null)
             return
         }
 
-        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-            setTextViewText(android.R.id.text1, "WirePass · $targetDomain")
+        val raw = try {
+            WirePassFfi.sessionFindByOrigin("https://$targetDomain")
+        } catch (_: Throwable) {
+            callback.onSuccess(null)
+            return
         }
-        val datasetBuilder = Dataset.Builder(presentation)
-        usernameId?.let { datasetBuilder.setValue(it, AutofillValue.forText("")) }
-        passwordId?.let { datasetBuilder.setValue(it, AutofillValue.forText("")) }
+        val list = WirePassFfi.unwrap(raw).getOrNull() as? JSONArray
+        if (list == null || list.length() == 0) {
+            callback.onSuccess(null)
+            return
+        }
 
-        val response = FillResponse.Builder()
-            .addDataset(datasetBuilder.build())
-            .build()
-        callback.onSuccess(response)
+        val responseBuilder = FillResponse.Builder()
+        var added = 0
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            val title = item.optString("title", targetDomain)
+            val user = item.optString("username", "")
+            val pass = item.optString("password", "")
+            if (pass.isEmpty()) {
+                continue
+            }
+            val label = if (user.isNotEmpty()) "$title · $user" else title
+            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+                setTextViewText(android.R.id.text1, label)
+            }
+            val dsBuilder = Dataset.Builder(presentation)
+            usernameId?.let { dsBuilder.setValue(it, AutofillValue.forText(user)) }
+            dsBuilder.setValue(passField, AutofillValue.forText(pass))
+            responseBuilder.addDataset(dsBuilder.build())
+            added += 1
+        }
+        if (added == 0) {
+            callback.onSuccess(null)
+        } else {
+            callback.onSuccess(responseBuilder.build())
+        }
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-        callback.onFailure("Add new entries from desktop root client")
+        callback.onFailure("请在 WirePass 中保存条目")
     }
 
     private fun traverseNode(node: AssistStructure.ViewNode, visit: (AssistStructure.ViewNode) -> Unit) {

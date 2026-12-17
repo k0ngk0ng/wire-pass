@@ -2,7 +2,7 @@
 
 [package]
 name = "wire-pass-desktop"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [build-dependencies]
@@ -21,3 +21,4 @@ tokio = { version = "1.42", features = ["full"] }
 wire-pass-cli = { path = "../../../crates/wire-pass-cli" }
 wire-pass-core = { path = "../../../crates/wire-pass-core" }
 wire-pass-daemon = { path = "../../../crates/wire-pass-daemon" }
+wire-pass-sync = { path = "../../../crates/wire-pass-sync" }

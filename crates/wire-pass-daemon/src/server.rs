@@ -6,7 +6,7 @@ use crate::clipboard::copy_concealed_with_auto_clear;
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
     AgentLease, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySummaryDto,
-    GroupNodeDto,
+    GroupNodeDto, SyncStatusDto,
 };
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -23,6 +23,10 @@ use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx_model::MergeReport;
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
 use wire_pass_ipc::protocol::{BrowserRequest, BrowserResponse};
+use wire_pass_sync::{
+    sync_database_with_remote, test_sync_connection, ConnectionProbe, RemoteSyncResult, SyncAction,
+    SyncTarget,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -235,6 +239,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/entries/{id}/totp", get(handle_entry_totp))
         .route("/v1/database/merge", post(handle_merge_external))
+        .route("/v1/sync/status", get(handle_sync_status))
+        .route("/v1/sync/config", post(handle_sync_config))
+        .route("/v1/sync/test", post(handle_sync_test))
+        .route("/v1/sync/run", post(handle_sync_run))
         .route("/v1/browser", post(handle_browser))
         .route("/v1/cli/entries", get(handle_cli_list))
         .route("/v1/cli/run", post(handle_cli_run))
@@ -444,6 +452,92 @@ async fn handle_merge_external(
         .merge_external_changes()
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(report))
+}
+
+async fn handle_sync_status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SyncStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let daemon = st.daemon.lock().await;
+    Ok(Json(daemon.sync_status()))
+}
+
+async fn handle_sync_config(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(target): Json<SyncTarget>,
+) -> Result<Json<SyncStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let status = daemon
+        .set_sync_target(target)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(status))
+}
+
+async fn handle_sync_test(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(target): Json<SyncTarget>,
+) -> Result<Json<ConnectionProbe>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let probe = test_sync_connection(&target)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(probe))
+}
+
+async fn handle_sync_run(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<RemoteSyncResult>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let (db_path, target, composite, last_etag, backup) = {
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .prepare_remote_sync()
+            .map_err(|e| err_resp(StatusCode::LOCKED, e.to_string()))?
+    };
+    if !target.is_enabled() {
+        let report = {
+            let mut daemon = st.daemon.lock().await;
+            daemon
+                .merge_external_changes()
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?
+        };
+        return Ok(Json(RemoteSyncResult {
+            action: if report.entries_added + report.entries_updated + report.entries_deleted > 0 {
+                SyncAction::Merged
+            } else {
+                SyncAction::UpToDate
+            },
+            entries_added: report.entries_added,
+            entries_updated: report.entries_updated,
+            entries_deleted: report.entries_deleted,
+            groups_added: report.groups_added,
+            etag: None,
+            updated_access_token: None,
+            synced_at: chrono::Utc::now().to_rfc3339(),
+        }));
+    }
+    let result =
+        sync_database_with_remote(&db_path, &target, &composite, last_etag.as_deref(), backup)
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let reload = matches!(result.action, SyncAction::Merged | SyncAction::Downloaded);
+    {
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .finish_remote_sync(
+                result.etag.clone(),
+                result.synced_at.clone(),
+                result.updated_access_token.clone(),
+                reload,
+            )
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(Json(result))
 }
 
 async fn handle_browser(

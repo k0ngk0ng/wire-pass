@@ -36,6 +36,7 @@ uuid.workspace = true
 wire-pass-bio = { path = "../wire-pass-bio" }
 wire-pass-core = { path = "../wire-pass-core" }
 wire-pass-ipc = { path = "../wire-pass-ipc" }
+wire-pass-sync = { path = "../wire-pass-sync" }
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -2,34 +2,29 @@ import Foundation
 import LocalAuthentication
 import Security
 
-struct MobileVaultEntry: Decodable, Identifiable {
-    let id: String
-    let title: String
-    let handle: String
-}
-
-struct MobileSecretDetail: Decodable {
-    let id: String
-    let title: String
-    let username: String?
-    let password: String?
-    let totp: String?
-}
-
-struct FfiEnvelope<T: Decodable>: Decodable {
-    let ok: Bool
-    let data: T?
-    let error: String?
-}
-
 final class SecureEnclaveKeyStore {
-    private let service = "com.k0ngk0ng.wirepass.mobile"
-    private let account = "device-x25519-private"
+    private let service = "com.wirepass.iphone.k0ngk0ng"
+    private let account = "quick-unlock-composite"
+    private let syncAccount = "remote-sync-config"
 
-    func savePrivateKey(_ privateKeyB64: String) throws {
-        guard let data = privateKeyB64.data(using: .utf8) else {
+    func hasQuickUnlockKey() -> Bool {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseAuthenticationContext as String: context
+        ]
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
+    }
+
+    func saveQuickUnlockKey(_ compositeKeyB64: String) throws {
+        guard let data = compositeKeyB64.data(using: .utf8) else {
             throw NSError(domain: service, code: -1)
         }
+        deleteQuickUnlockKey()
         guard let access = SecAccessControlCreateWithFlags(
             nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -38,13 +33,6 @@ final class SecureEnclaveKeyStore {
         ) else {
             throw NSError(domain: service, code: -2)
         }
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -58,7 +46,7 @@ final class SecureEnclaveKeyStore {
         }
     }
 
-    func loadPrivateKey(reason: String) throws -> String {
+    func loadQuickUnlockKey(reason: String) throws -> String {
         let context = LAContext()
         context.localizedReason = reason
         let query: [String: Any] = [
@@ -76,5 +64,51 @@ final class SecureEnclaveKeyStore {
             throw NSError(domain: service, code: Int(status))
         }
         return key
+    }
+
+    func deleteQuickUnlockKey() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    func saveSyncConfig(_ config: SyncConfig) {
+        guard let data = try? JSONEncoder().encode(config) else {
+            return
+        }
+        let del: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: syncAccount
+        ]
+        SecItemDelete(del as CFDictionary)
+        let add: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: syncAccount,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    func loadSyncConfig() -> SyncConfig {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: syncAccount,
+            kSecReturnData as String: true
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let cfg = try? JSONDecoder().decode(SyncConfig.self, from: data) else {
+            return SyncConfig()
+        }
+        return cfg
     }
 }

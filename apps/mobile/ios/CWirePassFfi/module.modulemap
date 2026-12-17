@@ -1,5 +1,5 @@
 module CWirePassFfi {
-    header "../../../../crates/wire-pass-ffi/include/wire_pass_ffi.h"
+    header "wire_pass_ffi.h"
     link "wire_pass_ffi"
     export *
 }

@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-bio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5521,7 +5521,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "argon2",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5581,12 +5581,13 @@ dependencies = [
  "wire-pass-bio",
  "wire-pass-core",
  "wire-pass-ipc",
+ "wire-pass-sync",
  "zeroize",
 ]
 
 [[package]]
 name = "wire-pass-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "dirs 5.0.1",
@@ -5601,11 +5602,12 @@ dependencies = [
  "wire-pass-cli",
  "wire-pass-core",
  "wire-pass-daemon",
+ "wire-pass-sync",
 ]
 
 [[package]]
 name = "wire-pass-ipc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5624,6 +5626,25 @@ dependencies = [
  "uuid",
  "wire-pass-core",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "wire-pass-sync"
+version = "0.2.1"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "dirs 5.0.1",
+ "hex",
+ "hmac",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "url",
+ "wire-pass-core",
  "zeroize",
 ]
 

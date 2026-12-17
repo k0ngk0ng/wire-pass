@@ -139,6 +139,107 @@ export interface MergeReport {
   groups_added: number;
 }
 
+export interface CloudFolderInfo {
+  provider: string;
+  label: string;
+  path: string;
+}
+
+export type SyncTargetKind =
+  | 'none'
+  | 'webdav'
+  | 's3'
+  | 'onedrive'
+  | 'google_drive'
+  | 'dropbox'
+  | 'sftp'
+  | 'local_mirror';
+
+export type SyncTarget =
+  | { kind: 'none' }
+  | { kind: 'local_mirror'; path: string }
+  | {
+      kind: 'webdav';
+      url: string;
+      username: string;
+      password: string;
+      bearer_token: string;
+      allow_insecure_http: boolean;
+    }
+  | {
+      kind: 's3';
+      endpoint: string;
+      region: string;
+      bucket: string;
+      key: string;
+      access_key_id: string;
+      secret_access_key: string;
+      session_token: string;
+      path_style: boolean;
+      allow_insecure_http: boolean;
+    }
+  | {
+      kind: 'onedrive';
+      remote_path: string;
+      client_id: string;
+      access_token: string;
+      refresh_token: string;
+      api_base_url: string;
+    }
+  | {
+      kind: 'google_drive';
+      file_name: string;
+      folder_id: string;
+      client_id: string;
+      access_token: string;
+      refresh_token: string;
+      api_base_url: string;
+    }
+  | {
+      kind: 'dropbox';
+      remote_path: string;
+      client_id: string;
+      access_token: string;
+      refresh_token: string;
+      content_base_url: string;
+      api_base_url: string;
+    }
+  | {
+      kind: 'sftp';
+      host: string;
+      port: number;
+      username: string;
+      remote_path: string;
+      identity_file: string;
+    };
+
+export interface SyncStatusDto {
+  kind: SyncTargetKind;
+  enabled: boolean;
+  summary: string;
+  last_etag: string | null;
+  last_synced_at: string | null;
+  target: SyncTarget;
+  cloud_folders: CloudFolderInfo[];
+}
+
+export interface ConnectionProbe {
+  reachable: boolean;
+  remote_exists: boolean;
+  etag: string | null;
+  size_bytes: number | null;
+}
+
+export interface RemoteSyncResult {
+  action: 'disabled' | 'up_to_date' | 'uploaded' | 'downloaded' | 'merged';
+  entries_added: number;
+  entries_updated: number;
+  entries_deleted: number;
+  groups_added: number;
+  etag: string | null;
+  synced_at: string;
+}
+
 export interface BrowserIntegrationStatus {
   id: string;
   name: string;
@@ -288,6 +389,28 @@ export class DaemonClient {
 
   mergeExternal(): Promise<MergeReport> {
     return this.request<MergeReport>('/v1/database/merge', { method: 'POST' });
+  }
+
+  syncStatus(): Promise<SyncStatusDto> {
+    return this.request<SyncStatusDto>('/v1/sync/status');
+  }
+
+  saveSyncConfig(target: SyncTarget): Promise<SyncStatusDto> {
+    return this.request<SyncStatusDto>('/v1/sync/config', {
+      method: 'POST',
+      body: JSON.stringify(target)
+    });
+  }
+
+  testSyncConnection(target: SyncTarget): Promise<ConnectionProbe> {
+    return this.request<ConnectionProbe>('/v1/sync/test', {
+      method: 'POST',
+      body: JSON.stringify(target)
+    });
+  }
+
+  runSync(): Promise<RemoteSyncResult> {
+    return this.request<RemoteSyncResult>('/v1/sync/run', { method: 'POST' });
   }
 
   clearQuickUnlock(): Promise<void> {

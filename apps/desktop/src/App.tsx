@@ -11,7 +11,9 @@ import {
   EntryDetailDto,
   EntryMutationInput,
   EntrySummaryDto,
-  GroupNodeDto
+  GroupNodeDto,
+  SyncStatusDto,
+  SyncTarget
 } from './api';
 import {
   BotIcon,
@@ -128,7 +130,7 @@ const ACTION_LABELS: Record<string, string> = {
   entry_update: '编辑条目',
   entry_read: '查看条目',
   entry_delete: '删除条目',
-  database_merge: 'OneDrive 合并同步',
+  database_merge: '合并同步',
   browser_fill: '浏览器填充',
   browser_totp: '浏览器验证码',
   cli_run: 'CLI 命令注入',
@@ -261,6 +263,7 @@ export function App() {
   const [settings, setSettings] = useState<DesktopSettings>(DEFAULT_SETTINGS);
   const [browsers, setBrowsers] = useState<BrowserIntegrationStatus[]>(DEFAULT_BROWSERS);
   const [cliStatus, setCliStatus] = useState<CliAndSkillStatus | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusDto | null>(null);
 
   const client = useMemo(() => new DaemonClient(daemonUrl, token), [daemonUrl, token]);
 
@@ -340,6 +343,8 @@ export function App() {
       setError(null);
       const devices = await client.biometricDevices().catch(() => []);
       setBioDevices(devices);
+      const sStat = await client.syncStatus().catch(() => null);
+      setSyncStatus(sStat);
 
       if (!st.locked) {
         const [groups, list, leaseList, audit] = await Promise.all([
@@ -647,7 +652,7 @@ export function App() {
     try {
       if (concealed && token) {
         await client.copyConcealed(text, settings.clipboard_clear_secs);
-        notify(`${label}（${settings.clipboard_clear_secs} 秒后自动清空）`);
+        notify(`${label}，${settings.clipboard_clear_secs} 秒后清空`);
       } else {
         await navigator.clipboard.writeText(text);
         notify(label);
@@ -664,7 +669,7 @@ export function App() {
 
   async function handleUnlock() {
     if (!masterPass && !unlockKeyfile.trim()) {
-      setError('请输入主密码或选择 .keyx 密钥文件');
+      setError('请输入主密码或选择密钥文件');
       return;
     }
     setUnlocking(true);
@@ -738,7 +743,7 @@ export function App() {
       await refresh();
       setSelectedUuid(saved.uuid);
       setDetail(saved);
-      notify(editorMode === 'edit' ? '已更新并写入 .kdbx' : '已新建并写入 .kdbx');
+      notify(editorMode === 'edit' ? '已更新' : '已新建');
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存条目失败');
     }
@@ -777,11 +782,19 @@ export function App() {
 
   async function handleMergeExternal() {
     try {
-      const report = await client.mergeExternal();
+      const report = await client.runSync();
       await refresh();
-      notify(
-        `OneDrive 合并完成：+${report.entries_added} 新增，${report.entries_updated} 更新，${report.entries_deleted} 删除`
-      );
+      if (report.action === 'up_to_date') {
+        notify('已是最新');
+      } else if (report.action === 'uploaded') {
+        notify('已上传至远端');
+      } else if (report.action === 'downloaded') {
+        notify('已从远端更新');
+      } else {
+        notify(
+          `同步完成：新增 ${report.entries_added}，更新 ${report.entries_updated}，删除 ${report.entries_deleted}`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '合并同步失败');
     }
@@ -846,7 +859,7 @@ export function App() {
         extensionId: extId ?? null
       });
       setBrowsers(updated);
-      notify(enabled ? `已自动写入 ${browserId} Native Messaging 配置` : `已移除 ${browserId} 配置`);
+      notify(enabled ? `已启用 ${browserId}` : `已停用 ${browserId}`);
     } catch (err) {
       setError(typeof err === 'string' ? err : '配置浏览器集成失败');
     }
@@ -887,7 +900,7 @@ export function App() {
     try {
       const updated = await tauriInvoke<CliAndSkillStatus>('install_ai_skill');
       setCliStatus(updated);
-      notify(`已写入 SKILL.md（${updated.skill_paths.length} 个目录）`);
+      notify(`已安装技能至 ${updated.skill_paths.length} 个目录`);
     } catch (err) {
       setError(typeof err === 'string' ? err : '安装 AI Skill 失败');
     }
@@ -1056,7 +1069,7 @@ export function App() {
               <div className="nav-divider" />
               <div className="nav-group">
                 <div className="group-header">
-                  <span>.kdbx 分组</span>
+                  <span>分组</span>
                   <button
                     type="button"
                     className="group-add-btn"
@@ -1199,6 +1212,7 @@ export function App() {
             quickUnlockCount={status?.quick_unlock_slots.length ?? 0}
             browsers={browsers}
             cliStatus={cliStatus}
+            syncStatus={syncStatus}
             onSaveSettings={handleSaveSettings}
             onResetCircuit={async () => {
               await client.updateConfig({ reset_circuit: true });
@@ -1208,7 +1222,27 @@ export function App() {
             onClearQuickUnlock={async () => {
               await client.clearQuickUnlock();
               await refresh();
-              notify('已清除 RAM 中的快速解锁密钥');
+              notify('已清除快速解锁缓存');
+            }}
+            onSaveSync={async (target: SyncTarget) => {
+              const updated = await client.saveSyncConfig(target);
+              setSyncStatus(updated);
+              if (tauriInvoke) {
+                await tauriInvoke('save_sync_target_pref', { target }).catch(() => null);
+              }
+              notify('同步配置已保存');
+            }}
+            onTestSync={(target: SyncTarget) => client.testSyncConnection(target)}
+            onRunSync={async () => {
+              const res = await client.runSync();
+              await refresh();
+              return res;
+            }}
+            onMountShare={async (url: string) => {
+              if (tauriInvoke) {
+                await tauriInvoke('mount_network_share', { url });
+                await refresh();
+              }
             }}
             onToggleBrowser={handleToggleBrowser}
             onInstallCli={handleInstallCli}
@@ -1245,7 +1279,7 @@ export function App() {
               <div className="section-head">
                 <div className="title-with-icon">
                   <FingerprintIcon size={16} />
-                  <h2>检测到的生物识别设备</h2>
+                  <h2>生物识别设备</h2>
                 </div>
                 <button
                   type="button"
@@ -1279,7 +1313,7 @@ export function App() {
               {status && status.quick_unlock_slots.length > 0 && (
                 <>
                   <div className="section-head">
-                    <h3>RAM 快速解锁会话（关机自动清空）</h3>
+                    <h3>快速解锁会话</h3>
                     <button
                       type="button"
                       className="btn danger-ghost compact-btn"
@@ -1356,7 +1390,7 @@ export function App() {
               <div className="section-head">
                 <div className="title-with-icon">
                   <ListIcon size={16} />
-                  <h2>安全审计日志（SHA-256 哈希链）</h2>
+                  <h2>安全日志</h2>
                 </div>
                 <button
                   type="button"
@@ -1400,7 +1434,7 @@ export function App() {
               <div className="unlock-icon">
                 <LockIcon size={24} />
               </div>
-              <h2>{dbPath ? basenameOf(dbPath) : 'WirePass (.kdbx)'}</h2>
+              <h2>{dbPath ? basenameOf(dbPath) : 'WirePass'}</h2>
 
               {status && status.quick_unlock_slots.length > 0 && (
                 <div className="form-grid full">
@@ -1429,7 +1463,7 @@ export function App() {
                       id="unlock-pass"
                       className="input"
                       type={showMasterPass ? 'text' : 'password'}
-                      placeholder="输入 .kdbx 主密码"
+                      placeholder="输入主密码"
                       value={masterPass}
                       onChange={(e) => setMasterPass(e.target.value)}
                       onKeyDown={(e) => {
@@ -1452,13 +1486,13 @@ export function App() {
                 {(unlockKeyfile || isTauri) && (
                   <div className="field-group">
                     <label className="field-label" htmlFor="unlock-kf">
-                      本机密钥文件 (.keyx，可选)
+                      密钥文件
                     </label>
                     <div className="input-row">
                       <input
                         id="unlock-kf"
                         className="input mono"
-                        placeholder="留空则不使用密钥文件"
+                        placeholder="留空则不使用"
                         value={unlockKeyfile}
                         onChange={(e) => setUnlockKeyfile(e.target.value)}
                       />
@@ -1486,7 +1520,7 @@ export function App() {
                   onClick={() => void handleUnlock()}
                 >
                   <KeyIcon size={15} />
-                  <span>{unlocking ? '正在解密 KDBX…' : '解锁数据库'}</span>
+                  <span>{unlocking ? '正在解锁…' : '解锁'}</span>
                 </button>
               </div>
 
@@ -1498,7 +1532,7 @@ export function App() {
                   setShowWizard(true);
                 }}
               >
-                打开其他 .kdbx 或新建数据库
+                切换或新建数据库
               </button>
             </div>
           </section>
@@ -1531,8 +1565,8 @@ export function App() {
                 <button
                   type="button"
                   className="btn ghost icon-only"
-                  aria-label="合并 OneDrive 外部更改"
-                  title="合并 OneDrive 外部更改"
+                  aria-label="同步外部更改"
+                  title="同步外部更改"
                   onClick={() => void handleMergeExternal()}
                 >
                   <RefreshIcon size={14} />
@@ -1599,7 +1633,7 @@ export function App() {
               {editorMode !== 'view' ? (
                 <div className="detail-scroll">
                   <div className="detail-header">
-                    <h2>{editorMode === 'edit' ? '编辑条目' : '新建 .kdbx 条目'}</h2>
+                    <h2>{editorMode === 'edit' ? '编辑条目' : '新建条目'}</h2>
                     <div className="pill-row">
                       <button
                         type="button"
@@ -1614,7 +1648,7 @@ export function App() {
                         onClick={() => void handleSaveEntry()}
                       >
                         <CheckIcon size={14} />
-                        <span>保存并写入 .kdbx</span>
+                        <span>保存</span>
                       </button>
                     </div>
                   </div>
@@ -1635,7 +1669,7 @@ export function App() {
                       </div>
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-group">
-                          所属 .kdbx 分组
+                          分组
                         </label>
                         <select
                           id="ed-group"
@@ -1644,7 +1678,7 @@ export function App() {
                           onChange={(e) => setForm((f) => ({ ...f, groupUuid: e.target.value }))}
                         >
                           {groupRoot && (
-                            <option value={groupRoot.uuid}>{groupRoot.name} (根目录)</option>
+                            <option value={groupRoot.uuid}>{groupRoot.name}</option>
                           )}
                           {flatGroups.map((g) => (
                             <option key={g.uuid} value={g.uuid}>
@@ -1658,7 +1692,7 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-user">
-                        账号 / 用户名
+                        账号
                       </label>
                       <input
                         id="ed-user"
@@ -1670,7 +1704,7 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-pass">
-                        密码 / Token
+                        密码
                       </label>
                       <div className="input-row">
                         <input
@@ -1708,7 +1742,7 @@ export function App() {
                     <div className="two-col">
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-url">
-                          网址 (URL)
+                          网址
                         </label>
                         <input
                           id="ed-url"
@@ -1720,12 +1754,12 @@ export function App() {
                       </div>
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-totp">
-                          {'动态验证码密钥 (Base32 / otpauth://)'}
+                          动态验证码
                         </label>
                         <input
                           id="ed-totp"
                           className="input mono"
-                          placeholder="可选"
+                          placeholder="密钥"
                           value={form.totpSecret}
                           onChange={(e) => setForm((f) => ({ ...f, totpSecret: e.target.value }))}
                         />
@@ -1734,12 +1768,12 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-tags">
-                        标签（逗号分隔）
+                        标签
                       </label>
                       <input
                         id="ed-tags"
                         className="input"
-                        placeholder="work, api"
+                        placeholder="逗号分隔"
                         value={form.tagsText}
                         onChange={(e) => setForm((f) => ({ ...f, tagsText: e.target.value }))}
                       />
@@ -1760,11 +1794,11 @@ export function App() {
                     <div className="panel">
                       <div className="title-with-icon">
                         <BotIcon size={15} />
-                        <h3>AI CLI 授权策略（存储在 .kdbx 标准自定义字段）</h3>
+                        <h3>AI 授权</h3>
                       </div>
                       <div className="setting-list">
                         <div className="setting-row">
-                          <span className="setting-title">允许 wirepass run 环境变量注入</span>
+                          <span className="setting-title">允许 run 注入</span>
                           <button
                             type="button"
                             role="switch"
@@ -1777,7 +1811,7 @@ export function App() {
                           </button>
                         </div>
                         <div className="setting-row">
-                          <span className="setting-title">允许 wirepass proxy 请求头注入</span>
+                          <span className="setting-title">允许 proxy 注入</span>
                           <button
                             type="button"
                             role="switch"
@@ -1790,7 +1824,7 @@ export function App() {
                           </button>
                         </div>
                         <div className="setting-row">
-                          <span className="setting-title">调用前需要人工生物识别确认</span>
+                          <span className="setting-title">调用前验证生物识别</span>
                           <button
                             type="button"
                             role="switch"
@@ -1809,7 +1843,7 @@ export function App() {
                         <div className="two-col">
                           <div className="field-group">
                             <label className="field-label" htmlFor="ed-hosts">
-                              代理白名单域名（逗号分隔）
+                              允许域名
                             </label>
                             <input
                               id="ed-hosts"
@@ -1823,7 +1857,7 @@ export function App() {
                           </div>
                           <div className="field-group">
                             <label className="field-label" htmlFor="ed-header">
-                              自定义注入 Header 模板
+                              注入请求头
                             </label>
                             <input
                               id="ed-header"
@@ -1841,7 +1875,7 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-ssh">
-                        OpenSSH Ed25519 私钥（可选，由内置 SSH Agent 代理签名）
+                        SSH 私钥
                       </label>
                       <textarea
                         id="ed-ssh"
@@ -1860,7 +1894,7 @@ export function App() {
               ) : !detail ? (
                 <div className="empty-detail">
                   <ShieldIcon size={32} className="muted-ico" />
-                  <span>选择左侧条目查看详情，或新建 .kdbx 条目</span>
+                  <span>选择左侧条目，或新建一条</span>
                 </div>
               ) : (
                 <div className="detail-scroll">
@@ -2008,7 +2042,7 @@ export function App() {
                       <div className="field-row">
                         <span className="kv-k">SSH 密钥</span>
                         <span className="field-val">
-                          <span className="badge warn">Ed25519 · 内置 SSH Agent 代理签名</span>
+                          <span className="badge warn">已配置代理签名</span>
                         </span>
                         <span />
                       </div>
@@ -2069,7 +2103,7 @@ export function App() {
                   {detail.history.length > 0 && (
                     <div className="panel">
                       <div className="section-head">
-                        <h3>.kdbx 历史版本（{detail.history.length}）</h3>
+                        <h3>历史版本 · {detail.history.length}</h3>
                         <button
                           type="button"
                           className="btn ghost compact-btn"
@@ -2127,7 +2161,7 @@ export function App() {
               <input
                 className="search-input"
                 autoFocus
-                placeholder="输入关键词，按 Enter 立即复制密码…"
+                placeholder="搜索并按 Enter 复制密码…"
                 value={quickPickQuery}
                 onChange={(e) => setQuickPickQuery(e.target.value)}
                 onKeyDown={(e) => {

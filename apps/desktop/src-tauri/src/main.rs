@@ -24,6 +24,7 @@ use wire_pass_core::memory::{harden_process, ZeroingSystemAlloc};
 use wire_pass_daemon::hitl::NativeOsHitlApprover;
 use wire_pass_daemon::server::{build_router, AppState};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
+use wire_pass_sync::{discover_cloud_databases, discover_cloud_folders, SyncTarget};
 
 #[global_allocator]
 static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
@@ -88,6 +89,8 @@ struct DesktopPrefs {
     db_path: String,
     keyfile_path: Option<String>,
     settings: DesktopSettings,
+    #[serde(default)]
+    sync_target: SyncTarget,
 }
 
 #[derive(Default)]
@@ -187,35 +190,10 @@ fn write_prefs(prefs: &DesktopPrefs) -> Result<(), String> {
 }
 
 fn discover_kdbx_files() -> (String, Vec<String>) {
-    let mut found = Vec::new();
-    let mut default_dir: Option<PathBuf> = None;
-
-    if let Some(home) = dirs::home_dir() {
-        let mut scan_roots = Vec::new();
-        let cloud_dir = home.join("Library/CloudStorage");
-        if let Ok(entries) = fs::read_dir(&cloud_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("OneDrive") {
-                    if default_dir.is_none() {
-                        default_dir = Some(entry.path());
-                    }
-                    scan_roots.push(entry.path());
-                }
-            }
-        }
-        let legacy_od = home.join("OneDrive");
-        if legacy_od.exists() {
-            if default_dir.is_none() {
-                default_dir = Some(legacy_od.clone());
-            }
-            scan_roots.push(legacy_od);
-        }
-        for root in scan_roots {
-            scan_kdbx_shallow(&root, 2, &mut found);
-        }
-    }
-
+    let folders = discover_cloud_folders();
+    let dbs = discover_cloud_databases();
+    let found: Vec<String> = dbs.into_iter().map(|d| d.path).collect();
+    let default_dir = folders.first().map(|f| PathBuf::from(&f.path));
     let default_path = default_dir
         .unwrap_or_else(|| {
             dirs::data_local_dir()
@@ -226,35 +204,6 @@ fn discover_kdbx_files() -> (String, Vec<String>) {
         .to_string_lossy()
         .into_owned();
     (default_path, found)
-}
-
-fn scan_kdbx_shallow(dir: &Path, depth: usize, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= 12 {
-            return;
-        }
-        let path = entry.path();
-        if path.is_file() {
-            if path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("kdbx"))
-            {
-                let s = path.to_string_lossy().into_owned();
-                if !s.ends_with(".old.kdbx") && !out.contains(&s) {
-                    out.push(s);
-                }
-            }
-        } else if depth > 0 && path.is_dir() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') {
-                scan_kdbx_shallow(&path, depth - 1, out);
-            }
-        }
-    }
 }
 
 fn dispatch_window_event(app: &tauri::AppHandle, event_name: &str, focus_window: bool) {
@@ -523,6 +472,10 @@ fn start_embedded_daemon(
     )
     .map_err(|e| e.to_string())?;
 
+    if prefs.sync_target.is_enabled() {
+        let _ = core.set_sync_target(prefs.sync_target.clone());
+    }
+
     if let Some(pw) = initial_password {
         core.unlock(Some(&pw), None, true)
             .map_err(|e| e.to_string())?;
@@ -723,7 +676,7 @@ fn open_and_start_kdbx(
 ) -> Result<BootstrapResponse, String> {
     let path = PathBuf::from(db_path.trim());
     if !path.exists() {
-        return Err(format!("找不到 .kdbx 数据库文件：{}", path.display()));
+        return Err(format!("找不到数据库文件：{}", path.display()));
     }
     let kf_opt = keyfile_path
         .map(|s| s.trim().to_string())
@@ -766,6 +719,57 @@ fn generate_local_keyfile(target_path: Option<String>) -> Result<String, String>
 #[tauri::command]
 fn get_desktop_settings() -> DesktopSettings {
     load_prefs().settings
+}
+
+#[tauri::command]
+fn save_sync_target_pref(target: SyncTarget) -> Result<(), String> {
+    target.validate().map_err(|e| e.to_string())?;
+    let mut prefs = load_prefs();
+    prefs.sync_target = target;
+    write_prefs(&prefs)
+}
+
+#[tauri::command]
+fn mount_network_share(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("smb://")
+        || trimmed.starts_with("afp://")
+        || trimmed.starts_with("nfs://")
+        || trimmed.starts_with("sftp://")
+        || trimmed.starts_with("davs://")
+        || trimmed.starts_with("dav://"))
+    {
+        return Err("仅支持 smb / nfs / sftp / dav / davs / afp 协议地址".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("open")
+            .arg(trimmed)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("无法发起系统挂载".to_string())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = Command::new("gio")
+            .args(["mount", trimmed])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("无法发起系统挂载".to_string())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = trimmed;
+        Err("请在系统文件管理器中映射网络驱动器".to_string())
+    }
 }
 
 #[tauri::command]
@@ -1078,7 +1082,7 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
         let out = Command::new("osascript")
             .args([
                 "-e",
-                "POSIX path of (choose file with prompt \"选择 KeePass (.kdbx) 数据库文件\")",
+                "POSIX path of (choose file with prompt \"选择数据库文件\")",
             ])
             .output()
             .map_err(|e| e.to_string())?;
@@ -1090,7 +1094,7 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'KeePass (*.kdbx)|*.kdbx|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'WirePass (*.kdbx)|*.kdbx|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
             .output()
@@ -1104,7 +1108,7 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
             .args([
                 "--file-selection",
                 "--file-filter=*.kdbx",
-                "--title=选择 .kdbx 文件",
+                "--title=选择数据库文件",
             ])
             .output()
             .map_err(|e| e.to_string())?;
@@ -1127,7 +1131,7 @@ fn save_kdbx_file() -> Result<Option<String>, String> {
         let out = Command::new("osascript")
             .args([
                 "-e",
-                "POSIX path of (choose file name with prompt \"新建 WirePass (.kdbx) 数据库\" default name \"WirePass.kdbx\")",
+                "POSIX path of (choose file name with prompt \"新建数据库\" default name \"WirePass.kdbx\")",
             ])
             .output()
             .map_err(|e| e.to_string())?;
@@ -1142,7 +1146,7 @@ fn save_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'KeePass (*.kdbx)|*.kdbx'; $d.FileName = 'WirePass.kdbx'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'WirePass (*.kdbx)|*.kdbx'; $d.FileName = 'WirePass.kdbx'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
             .output()
@@ -1175,7 +1179,7 @@ fn pick_keyfile() -> Result<Option<String>, String> {
         let out = Command::new("osascript")
             .args([
                 "-e",
-                "POSIX path of (choose file with prompt \"选择本机密钥文件 (.keyx / .key)\")",
+                "POSIX path of (choose file with prompt \"选择密钥文件\")",
             ])
             .output()
             .map_err(|e| e.to_string())?;
@@ -1410,6 +1414,8 @@ fn main() {
             open_and_start_kdbx,
             generate_local_keyfile,
             get_desktop_settings,
+            save_sync_target_pref,
+            mount_network_share,
             save_desktop_settings,
             get_browser_integrations,
             set_browser_integration,
