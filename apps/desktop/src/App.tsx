@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AgentLease,
   AiEntryPolicy,
@@ -16,8 +16,11 @@ import {
   SyncTarget
 } from './api';
 import {
+  ArrowLeftIcon,
   BotIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CompassIcon,
   CopyIcon,
   EyeIcon,
@@ -33,7 +36,8 @@ import {
   SearchIcon,
   SettingsIcon,
   ShieldIcon,
-  TrashIcon
+  TrashIcon,
+  XIcon
 } from './icons';
 import {
   DEFAULT_SETTINGS,
@@ -170,6 +174,19 @@ function formatTotpCode(code: string): string {
   return code;
 }
 
+function maskPassword(password: string): string {
+  const len = Array.from(password).length;
+  return len > 0 ? '•'.repeat(len) : '';
+}
+
+function formatGroupPath(raw: string): string {
+  const parts = raw.split('/').filter(Boolean);
+  if (parts.length > 1) {
+    return parts.slice(1).join(' / ');
+  }
+  return raw;
+}
+
 function flattenGroups(node: GroupNodeDto | null): FlatGroup[] {
   if (!node) {
     return [];
@@ -195,31 +212,36 @@ function flattenGroups(node: GroupNodeDto | null): FlatGroup[] {
   return out;
 }
 
-function collectGroupSubtreeUuids(node: GroupNodeDto | null, targetUuid: string): Set<string> {
-  const result = new Set<string>();
+function findGroupByUuid(node: GroupNodeDto | null, targetUuid: string): GroupNodeDto | null {
   if (!node) {
-    return result;
+    return null;
   }
-  const collectAll = (g: GroupNodeDto) => {
-    result.add(g.uuid);
-    for (const child of g.children) {
-      collectAll(child);
+  if (node.uuid === targetUuid) {
+    return node;
+  }
+  for (const child of node.children) {
+    const found = findGroupByUuid(child, targetUuid);
+    if (found) {
+      return found;
     }
-  };
-  const find = (g: GroupNodeDto): boolean => {
-    if (g.uuid === targetUuid) {
-      collectAll(g);
-      return true;
+  }
+  return null;
+}
+
+function findGroupAncestors(node: GroupNodeDto | null, targetUuid: string): string[] {
+  if (!node) {
+    return [];
+  }
+  if (node.uuid === targetUuid) {
+    return [node.uuid];
+  }
+  for (const child of node.children) {
+    const path = findGroupAncestors(child, targetUuid);
+    if (path.length > 0) {
+      return [node.uuid, ...path];
     }
-    for (const child of g.children) {
-      if (find(child)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  find(node);
-  return result;
+  }
+  return [];
 }
 
 function formFromDetail(d: EntryDetailDto): EntryFormState {
@@ -277,9 +299,13 @@ export function App() {
   const [liveTotp, setLiveTotp] = useState<{ code: string; remaining: number } | null>(null);
 
   const [nav, setNav] = useState<NavView>('all');
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const wasUnlockedRef = useRef(false);
   const [query, setQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<EntrySummaryDto[] | null>(null);
   const [quickPickOpen, setQuickPickOpen] = useState(false);
   const [quickPickQuery, setQuickPickQuery] = useState('');
+  const [quickPickSearch, setQuickPickSearch] = useState<EntrySummaryDto[] | null>(null);
 
   const [editorMode, setEditorMode] = useState<'view' | 'create' | 'edit'>('view');
   const [form, setForm] = useState<EntryFormState>(EMPTY_FORM);
@@ -291,6 +317,7 @@ export function App() {
   const [masterPass, setMasterPass] = useState('');
   const [showMasterPass, setShowMasterPass] = useState(false);
   const [unlockKeyfile, setUnlockKeyfile] = useState('');
+  const [unlockReadOnly, setUnlockReadOnly] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
 
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
@@ -299,6 +326,11 @@ export function App() {
 
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [clipboardTimer, setClipboardTimer] = useState<{
+    expiresAt: number;
+    totalMs: number;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -311,6 +343,21 @@ export function App() {
     const timer = window.setTimeout(() => setToast(null), 2600);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (!clipboardTimer) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      if (now >= clipboardTimer.expiresAt) {
+        setClipboardTimer(null);
+      } else {
+        setNowMs(now);
+      }
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, [clipboardTimer]);
 
   const refreshIntegrations = useCallback(async () => {
     if (!tauriInvoke) {
@@ -357,13 +404,22 @@ export function App() {
         setEntries(list);
         setLeases(leaseList);
         setAuditEvents(audit);
+        if (!wasUnlockedRef.current) {
+          wasUnlockedRef.current = true;
+          setNav(`group:${groups.uuid}`);
+          setExpandedGroups(new Set());
+        }
       } else {
+        wasUnlockedRef.current = false;
         setGroupRoot(null);
         setEntries([]);
+        setSearchResults(null);
+        setQuickPickSearch(null);
         setSelectedUuid(null);
         setDetail(null);
         setLiveTotp(null);
         setEditorMode('view');
+        setAddingGroup(false);
         const audit = await client.auditEvents().catch(() => []);
         setAuditEvents(audit);
       }
@@ -479,6 +535,54 @@ export function App() {
   }, [detail, liveTotp, client]);
 
   const flatGroups = useMemo(() => flattenGroups(groupRoot), [groupRoot]);
+  const isReadOnly = Boolean(status?.read_only);
+  const isSearching = query.trim().length > 0;
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || !token || !status || status.locked) {
+      setSearchResults(null);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void client
+        .listEntries(true, trimmed)
+        .then((hits) => {
+          if (active) {
+            setSearchResults(hits);
+          }
+        })
+        .catch(() => null);
+    }, 100);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, token, status, client]);
+
+  useEffect(() => {
+    const trimmed = quickPickQuery.trim();
+    if (!quickPickOpen || !trimmed || !token || !status || status.locked) {
+      setQuickPickSearch(null);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void client
+        .listEntries(false, trimmed)
+        .then((hits) => {
+          if (active) {
+            setQuickPickSearch(hits.slice(0, 16));
+          }
+        })
+        .catch(() => null);
+    }, 80);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [quickPickOpen, quickPickQuery, token, status, client]);
 
   const counts = useMemo(() => {
     let active = 0;
@@ -497,58 +601,104 @@ export function App() {
     return { active, ai, trash };
   }, [entries]);
 
+  const currentGroup = useMemo(() => {
+    if (!nav.startsWith('group:')) {
+      return null;
+    }
+    return findGroupByUuid(groupRoot, nav.slice(6));
+  }, [nav, groupRoot]);
+
+  const currentAncestors = useMemo(() => {
+    if (!currentGroup || !groupRoot) {
+      return [];
+    }
+    return findGroupAncestors(groupRoot, currentGroup.uuid);
+  }, [currentGroup, groupRoot]);
+
+  const currentChildFolders = useMemo(() => {
+    if (isSearching || !currentGroup) {
+      return [];
+    }
+    return currentGroup.children.filter((c) => !c.is_recycle_bin);
+  }, [isSearching, currentGroup]);
+
   const visibleEntries = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    let subtree: Set<string> | null = null;
-    if (nav.startsWith('group:')) {
-      subtree = collectGroupSubtreeUuids(groupRoot, nav.slice(6));
+    if (isSearching) {
+      const hits = searchResults ?? [];
+      return hits.filter((e) => {
+        if (nav === 'trash') {
+          return e.in_recycle_bin;
+        }
+        if (e.in_recycle_bin) {
+          return false;
+        }
+        if (nav === 'ai') {
+          return e.ai_policy.allow_run || e.ai_policy.allow_proxy;
+        }
+        return true;
+      });
     }
     return entries.filter((e) => {
       if (nav === 'trash') {
-        if (!e.in_recycle_bin) return false;
-      } else {
-        if (e.in_recycle_bin) return false;
-        if (nav === 'ai' && !e.ai_policy.allow_run && !e.ai_policy.allow_proxy) {
-          return false;
-        }
-        if (subtree && !subtree.has(e.group_uuid)) {
-          return false;
-        }
+        return e.in_recycle_bin;
       }
-      if (!q) {
-        return true;
+      if (e.in_recycle_bin) {
+        return false;
       }
-      return (
-        e.title.toLowerCase().includes(q) ||
-        e.username.toLowerCase().includes(q) ||
-        e.url.toLowerCase().includes(q) ||
-        e.group_path.toLowerCase().includes(q) ||
-        e.tags.some((t) => t.toLowerCase().includes(q))
-      );
+      if (nav === 'ai') {
+        return e.ai_policy.allow_run || e.ai_policy.allow_proxy;
+      }
+      if (nav.startsWith('group:')) {
+        return e.group_uuid === nav.slice(6);
+      }
+      return true;
     });
-  }, [entries, nav, query, groupRoot]);
+  }, [entries, nav, isSearching, searchResults]);
 
   const quickPickResults = useMemo(() => {
-    const q = quickPickQuery.trim().toLowerCase();
-    const active = entries.filter((e) => !e.in_recycle_bin);
-    if (!q) {
-      return active.slice(0, 12);
+    if (quickPickQuery.trim()) {
+      return quickPickSearch ?? [];
     }
-    return active
-      .filter(
-        (e) =>
-          e.title.toLowerCase().includes(q) ||
-          e.username.toLowerCase().includes(q) ||
-          e.url.toLowerCase().includes(q) ||
-          e.tags.some((t) => t.toLowerCase().includes(q))
-      )
-      .slice(0, 12);
-  }, [entries, quickPickQuery]);
+    return entries.filter((e) => !e.in_recycle_bin).slice(0, 12);
+  }, [entries, quickPickQuery, quickPickSearch]);
+
+  const openFolder = useCallback(
+    (uuid: string) => {
+      setNav(`group:${uuid}`);
+      setEditorMode('view');
+      const ancestors = findGroupAncestors(groupRoot, uuid);
+      if (ancestors.length > 1) {
+        setExpandedGroups((prev) => {
+          const next = new Set(prev);
+          for (const id of ancestors.slice(0, -1)) {
+            next.add(id);
+          }
+          return next;
+        });
+      }
+    },
+    [groupRoot]
+  );
+
+  const toggleGroupExpanded = useCallback((uuid: string) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(uuid)) {
+        next.delete(uuid);
+      } else {
+        next.add(uuid);
+      }
+      return next;
+    });
+  }, []);
 
   const openCreateForm = useCallback(() => {
+    if (isReadOnly) {
+      return;
+    }
     const activeGroupUuid = nav.startsWith('group:')
       ? nav.slice(6)
-      : flatGroups[0]?.uuid ?? groupRoot?.uuid ?? '';
+      : groupRoot?.uuid ?? flatGroups[0]?.uuid ?? '';
     setForm({
       ...EMPTY_FORM,
       groupUuid: activeGroupUuid,
@@ -557,16 +707,17 @@ export function App() {
     setShowFormPassword(false);
     setEditorMode('create');
     if (nav === 'biometrics' || nav === 'audit' || nav === 'settings' || nav === 'trash') {
-      setNav('all');
+      setNav(groupRoot ? `group:${groupRoot.uuid}` : 'all');
     }
-  }, [nav, flatGroups, groupRoot]);
+  }, [isReadOnly, nav, flatGroups, groupRoot]);
 
   const handleLock = useCallback(async () => {
     try {
       await client.lock();
+      setClipboardTimer(null);
       setQuickPickOpen(false);
       await refresh();
-      notify('已锁定数据库并清空剪贴板');
+      notify('已锁定数据库');
     } catch (err) {
       setError(err instanceof Error ? err.message : '锁定失败');
     }
@@ -648,11 +799,18 @@ export function App() {
     };
   }, [status, openCreateForm, handleLock, refresh]);
 
-  async function handleCopy(text: string, label = '已复制到剪贴板', concealed = false) {
+  async function handleCopy(text: string, label = '已复制', concealed = false) {
+    if (concealed && !text) {
+      return;
+    }
     try {
       if (concealed && token) {
-        await client.copyConcealed(text, settings.clipboard_clear_secs);
-        notify(`${label}，${settings.clipboard_clear_secs} 秒后清空`);
+        const secs = Math.max(5, settings.clipboard_clear_secs);
+        await client.copyConcealed(text, secs);
+        const now = Date.now();
+        setNowMs(now);
+        setClipboardTimer({ expiresAt: now + secs * 1000, totalMs: secs * 1000 });
+        notify(label);
       } else {
         await navigator.clipboard.writeText(text);
         notify(label);
@@ -667,6 +825,15 @@ export function App() {
     }
   }
 
+  async function handleClearClipboardNow() {
+    setClipboardTimer(null);
+    if (token) {
+      await client.clearClipboard().catch(() => null);
+    }
+    await navigator.clipboard.writeText('').catch(() => null);
+    notify('已清空剪贴板');
+  }
+
   async function handleUnlock() {
     if (!masterPass && !unlockKeyfile.trim()) {
       setError('请输入主密码或选择密钥文件');
@@ -675,10 +842,10 @@ export function App() {
     setUnlocking(true);
     setError(null);
     try {
-      await client.unlock(masterPass || null, unlockKeyfile.trim() || null, true);
+      await client.unlock(masterPass || null, unlockKeyfile.trim() || null, true, unlockReadOnly);
       setMasterPass('');
       await refresh();
-      notify('数据库已解锁');
+      notify(unlockReadOnly ? '已只读打开数据库' : '数据库已解锁');
     } catch (err) {
       setError(err instanceof Error ? err.message : '解锁失败，请核对主密码或密钥文件');
     } finally {
@@ -690,9 +857,9 @@ export function App() {
     setUnlocking(true);
     setError(null);
     try {
-      await client.quickUnlock(slotId);
+      await client.quickUnlock(slotId, undefined, unlockReadOnly);
       await refresh();
-      notify('生物识别快速解锁成功');
+      notify(unlockReadOnly ? '已只读打开数据库' : '生物识别解锁成功');
     } catch (err) {
       setError(err instanceof Error ? err.message : '快速解锁失败，请使用主密码');
     } finally {
@@ -701,6 +868,9 @@ export function App() {
   }
 
   async function handleSaveEntry() {
+    if (isReadOnly) {
+      return;
+    }
     if (!form.title.trim()) {
       setError('请填写条目标题');
       return;
@@ -750,6 +920,9 @@ export function App() {
   }
 
   async function handleDeleteEntry(uuid: string, permanent: boolean) {
+    if (isReadOnly) {
+      return;
+    }
     try {
       await client.deleteEntry(uuid, permanent);
       setSelectedUuid(null);
@@ -763,15 +936,23 @@ export function App() {
   }
 
   async function handleCreateGroup() {
+    if (isReadOnly) {
+      setAddingGroup(false);
+      return;
+    }
     const name = newGroupName.trim();
     if (!name) {
       setAddingGroup(false);
       return;
     }
+    const parentUuid = nav.startsWith('group:') ? nav.slice(6) : groupRoot?.uuid ?? null;
     try {
-      const created = await client.createGroup(name, groupRoot?.uuid ?? null);
+      const created = await client.createGroup(name, parentUuid);
       setNewGroupName('');
       setAddingGroup(false);
+      if (parentUuid) {
+        setExpandedGroups((prev) => new Set(prev).add(parentUuid));
+      }
       await refresh();
       setNav(`group:${created.uuid}`);
       notify(`已新建分组「${name}」`);
@@ -818,7 +999,9 @@ export function App() {
   async function handleQuickPickSelect(entry: EntrySummaryDto) {
     try {
       const full = await client.getEntry(entry.uuid);
-      await handleCopy(full.password, `已复制「${entry.title}」密码`, true);
+      if (full.password) {
+        await handleCopy(full.password, `已复制「${entry.title}」密码`, true);
+      }
       setQuickPickOpen(false);
       setSelectedUuid(entry.uuid);
     } catch (err) {
@@ -1007,8 +1190,58 @@ export function App() {
 
   const isVaultView =
     nav === 'all' || nav === 'ai' || nav === 'trash' || nav.startsWith('group:');
+  const parentGroupUuid =
+    currentAncestors.length >= 2 ? currentAncestors[currentAncestors.length - 2] : null;
+  const clipRemainMs = clipboardTimer ? Math.max(0, clipboardTimer.expiresAt - nowMs) : 0;
+  const clipRemainSecs = Math.ceil(clipRemainMs / 1000);
+  const clipPct = clipboardTimer
+    ? Math.max(0, Math.min(100, (clipRemainMs / clipboardTimer.totalMs) * 100))
+    : 0;
+
+  function renderGroupTree(nodes: GroupNodeDto[], depth: number): ReactNode[] {
+    const items: ReactNode[] = [];
+    for (const node of nodes) {
+      if (node.is_recycle_bin) {
+        continue;
+      }
+      const children = node.children.filter((c) => !c.is_recycle_bin);
+      const hasChildren = children.length > 0;
+      const expanded = expandedGroups.has(node.uuid);
+      items.push(
+        <div key={node.uuid} className="tree-row" style={{ paddingLeft: `${depth * 12}px` }}>
+          {hasChildren ? (
+            <button
+              type="button"
+              className="tree-toggle"
+              aria-label={expanded ? `折叠 ${node.name}` : `展开 ${node.name}`}
+              onClick={() => toggleGroupExpanded(node.uuid)}
+            >
+              {expanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+            </button>
+          ) : (
+            <span className="tree-spacer" />
+          )}
+          <button
+            type="button"
+            className={`nav-item group-item ${nav === `group:${node.uuid}` ? 'active' : ''}`}
+            style={{ flex: 1, minWidth: 0, paddingLeft: '6px' }}
+            onClick={() => openFolder(node.uuid)}
+          >
+            <FolderIcon size={14} />
+            <span className="nav-label">{node.name}</span>
+            <span className="nav-count">{node.entry_count + children.length}</span>
+          </button>
+        </div>
+      );
+      if (hasChildren && expanded) {
+        items.push(...renderGroupTree(children, depth + 1));
+      }
+    }
+    return items;
+  }
 
   return (
+    <div className="app-frame">
     <div className="app-shell">
       <aside className="sidebar" aria-label="主导航">
         <div className="sidebar-brand">
@@ -1019,7 +1252,7 @@ export function App() {
             <span className="brand-name">WirePass</span>
             <span className={`state-line ${status && !status.locked ? 'ok' : ''}`}>
               <span className="state-dot" />
-              {status ? (status.locked ? '已锁定' : `已解锁 · ${status.db_name}`) : '未连接'}
+              {status ? (status.locked ? '已锁定' : status.read_only ? '已解锁 · 只读' : '已解锁') : '未连接'}
             </span>
           </div>
         </div>
@@ -1064,22 +1297,31 @@ export function App() {
             </button>
           </div>
 
-          {status && !status.locked && (
+          {status && !status.locked && groupRoot && (
             <>
               <div className="nav-divider" />
               <div className="nav-group">
                 <div className="group-header">
-                  <span>分组</span>
                   <button
                     type="button"
-                    className="group-add-btn"
-                    aria-label="新建分组"
-                    onClick={() => setAddingGroup((v) => !v)}
+                    className="link-btn"
+                    style={{ textDecoration: 'none', fontWeight: 600, fontSize: '11px' }}
+                    onClick={() => openFolder(groupRoot.uuid)}
                   >
-                    <PlusIcon size={13} />
+                    分组
                   </button>
+                  {!isReadOnly && (
+                    <button
+                      type="button"
+                      className="group-add-btn"
+                      aria-label="新建分组"
+                      onClick={() => setAddingGroup((v) => !v)}
+                    >
+                      <PlusIcon size={13} />
+                    </button>
+                  )}
                 </div>
-                {addingGroup && (
+                {addingGroup && !isReadOnly && (
                   <div className="inline-group-add">
                     <input
                       className="input"
@@ -1103,22 +1345,7 @@ export function App() {
                     </button>
                   </div>
                 )}
-                {flatGroups.map((g) => (
-                  <button
-                    key={g.uuid}
-                    type="button"
-                    className={`nav-item group-item ${nav === `group:${g.uuid}` ? 'active' : ''}`}
-                    style={{ paddingLeft: `${10 + g.depth * 14}px` }}
-                    onClick={() => {
-                      setNav(`group:${g.uuid}`);
-                      setEditorMode('view');
-                    }}
-                  >
-                    <FolderIcon size={14} />
-                    <span className="nav-label">{g.name}</span>
-                    <span className="nav-count">{g.entryCount}</span>
-                  </button>
-                ))}
+                {renderGroupTree(groupRoot.children, 0)}
               </div>
             </>
           )}
@@ -1513,6 +1740,15 @@ export function App() {
                   </div>
                 )}
 
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={unlockReadOnly}
+                    onChange={(e) => setUnlockReadOnly(e.target.checked)}
+                  />
+                  <span>只读打开</span>
+                </label>
+
                 <button
                   type="button"
                   className={`btn ${status && status.quick_unlock_slots.length > 0 ? 'ghost' : 'primary'} full`}
@@ -1547,7 +1783,7 @@ export function App() {
                   <input
                     className="search-input"
                     aria-label="搜索密码条目"
-                    placeholder="搜索标题、账号或网址…"
+                    placeholder="搜索"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
@@ -1562,31 +1798,50 @@ export function App() {
                     {formatShortcutDisplay(settings.quick_pick_shortcut)}
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn ghost icon-only"
-                  aria-label="同步外部更改"
-                  title="同步外部更改"
-                  onClick={() => void handleMergeExternal()}
-                >
-                  <RefreshIcon size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="btn primary icon-only"
-                  aria-label="新建条目"
-                  onClick={openCreateForm}
-                >
-                  <PlusIcon size={15} />
-                </button>
+                {syncStatus?.enabled && !isReadOnly && (
+                  <button
+                    type="button"
+                    className="btn ghost icon-only"
+                    aria-label="立即同步"
+                    title="立即同步"
+                    onClick={() => void handleMergeExternal()}
+                  >
+                    <RefreshIcon size={14} />
+                  </button>
+                )}
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    className="btn primary icon-only"
+                    aria-label="新建条目"
+                    title="新建条目"
+                    onClick={openCreateForm}
+                  >
+                    <PlusIcon size={15} />
+                  </button>
+                )}
               </div>
 
+              {!isSearching && currentGroup && parentGroupUuid && (
+                <div className="folder-bar">
+                  <button
+                    type="button"
+                    className="group-add-btn"
+                    aria-label="返回上一级"
+                    onClick={() => openFolder(parentGroupUuid)}
+                  >
+                    <ArrowLeftIcon size={14} />
+                  </button>
+                  <span className="folder-bar-title">{currentGroup.name}</span>
+                </div>
+              )}
+
               <div className="entry-scroll">
-                {visibleEntries.length === 0 ? (
+                {currentChildFolders.length === 0 && visibleEntries.length === 0 ? (
                   <div className="empty-list">
                     <KeyIcon size={24} className="muted-ico" />
-                    <span>当前视图没有条目</span>
-                    {nav !== 'trash' && (
+                    <span>{isSearching ? '没有匹配结果' : '当前文件夹为空'}</span>
+                    {nav !== 'trash' && !isReadOnly && !isSearching && (
                       <button
                         type="button"
                         className="btn primary compact-btn"
@@ -1598,33 +1853,61 @@ export function App() {
                     )}
                   </div>
                 ) : (
-                  visibleEntries.map((item) => {
-                    const isAi = item.ai_policy.allow_run || item.ai_policy.allow_proxy;
-                    return (
-                      <button
-                        key={item.uuid}
-                        type="button"
-                        className={`entry-item ${selectedUuid === item.uuid && editorMode === 'view' ? 'selected' : ''}`}
-                        onClick={() => {
-                          setSelectedUuid(item.uuid);
-                          setEditorMode('view');
-                        }}
-                      >
-                        <span className={`avatar ${isAi ? 'comp-agent' : 'comp-daily'}`}>
-                          {(item.title[0] ?? 'K').toUpperCase()}
-                        </span>
-                        <span className="entry-text">
-                          <span className="entry-title">{item.title}</span>
-                          <span className="entry-sub">
-                            {item.username || item.url || item.group_path}
+                  <>
+                    {currentChildFolders.map((folder) => {
+                      const subFolders = folder.children.filter((c) => !c.is_recycle_bin).length;
+                      return (
+                        <button
+                          key={folder.uuid}
+                          type="button"
+                          className="entry-item"
+                          onClick={() => openFolder(folder.uuid)}
+                        >
+                          <span className="folder-avatar">
+                            <FolderIcon size={15} />
                           </span>
-                        </span>
-                        {item.has_totp && <span className="dot-tag comp-daily">2FA</span>}
-                        {isAi && <span className="dot-tag comp-agent">AI</span>}
-                        {item.has_ssh_key && <span className="dot-tag comp-critical">SSH</span>}
-                      </button>
-                    );
-                  })
+                          <span className="entry-text">
+                            <span className="entry-title">{folder.name}</span>
+                          </span>
+                          <span className="nav-count">{folder.entry_count + subFolders}</span>
+                          <ChevronRightIcon size={13} className="muted-ico" />
+                        </button>
+                      );
+                    })}
+                    {visibleEntries.map((item) => {
+                      const isAi = item.ai_policy.allow_run || item.ai_policy.allow_proxy;
+                      return (
+                        <button
+                          key={item.uuid}
+                          type="button"
+                          className={`entry-item ${selectedUuid === item.uuid && editorMode === 'view' ? 'selected' : ''}`}
+                          onClick={() => {
+                            setSelectedUuid(item.uuid);
+                            setEditorMode('view');
+                          }}
+                        >
+                          <span className={`avatar ${isAi ? 'comp-agent' : 'comp-daily'}`}>
+                            {(item.title[0] ?? 'K').toUpperCase()}
+                          </span>
+                          <span className="entry-text">
+                            <span className="entry-title">{item.title}</span>
+                            <span className="entry-sub">
+                              {item.username || item.url || formatGroupPath(item.group_path)}
+                            </span>
+                            {isSearching && item.group_path && (
+                              <span className="entry-sub">{formatGroupPath(item.group_path)}</span>
+                            )}
+                            {item.match_snippet && (
+                              <span className="entry-snippet">{item.match_snippet}</span>
+                            )}
+                          </span>
+                          {item.has_totp && <span className="dot-tag comp-daily">2FA</span>}
+                          {isAi && <span className="dot-tag comp-agent">AI</span>}
+                          {item.has_ssh_key && <span className="dot-tag comp-critical">SSH</span>}
+                        </button>
+                      );
+                    })}
+                  </>
                 )}
               </div>
             </section>
@@ -1894,7 +2177,7 @@ export function App() {
               ) : !detail ? (
                 <div className="empty-detail">
                   <ShieldIcon size={32} className="muted-ico" />
-                  <span>选择左侧条目，或新建一条</span>
+                  <span>{isReadOnly ? '选择左侧条目' : '选择左侧条目，或新建一条'}</span>
                 </div>
               ) : (
                 <div className="detail-scroll">
@@ -1922,33 +2205,39 @@ export function App() {
                       </div>
                     </div>
                     <div className="pill-row">
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => void handleCopy(detail.password, '已复制密码', true)}
-                      >
-                        <CopyIcon size={14} />
-                        <span>复制密码</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        onClick={() => {
-                          setForm(formFromDetail(detail));
-                          setShowFormPassword(false);
-                          setEditorMode('edit');
-                        }}
-                      >
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        className="btn danger-ghost icon-only"
-                        aria-label={nav === 'trash' ? '永久删除条目' : '移入回收站'}
-                        onClick={() => void handleDeleteEntry(detail.uuid, nav === 'trash')}
-                      >
-                        <TrashIcon size={14} />
-                      </button>
+                      {detail.password && (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => void handleCopy(detail.password, '已复制密码', true)}
+                        >
+                          <CopyIcon size={14} />
+                          <span>复制密码</span>
+                        </button>
+                      )}
+                      {!isReadOnly && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            onClick={() => {
+                              setForm(formFromDetail(detail));
+                              setShowFormPassword(false);
+                              setEditorMode('edit');
+                            }}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn danger-ghost icon-only"
+                            aria-label={nav === 'trash' ? '永久删除条目' : '移入回收站'}
+                            onClick={() => void handleDeleteEntry(detail.uuid, nav === 'trash')}
+                          >
+                            <TrashIcon size={14} />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -1970,28 +2259,34 @@ export function App() {
                     <div className="field-row">
                       <span className="kv-k">密码</span>
                       <span className="field-val mono">
-                        <span className="secret-pill">
-                          {showPassword ? detail.password : '••••••••••••••••'}
-                        </span>
+                        {detail.password ? (
+                          <span className="secret-pill">
+                            {showPassword ? detail.password : maskPassword(detail.password)}
+                          </span>
+                        ) : null}
                       </span>
-                      <div className="pill-row">
-                        <button
-                          type="button"
-                          className="btn ghost compact-btn"
-                          aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                          onClick={() => setShowPassword((v) => !v)}
-                        >
-                          {showPassword ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn ghost compact-btn"
-                          aria-label="复制密码"
-                          onClick={() => void handleCopy(detail.password, '已复制密码', true)}
-                        >
-                          <CopyIcon size={13} />
-                        </button>
-                      </div>
+                      {detail.password ? (
+                        <div className="pill-row">
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                            onClick={() => setShowPassword((v) => !v)}
+                          >
+                            {showPassword ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            aria-label="复制密码"
+                            onClick={() => void handleCopy(detail.password, '已复制密码', true)}
+                          >
+                            <CopyIcon size={13} />
+                          </button>
+                        </div>
+                      ) : (
+                        <span />
+                      )}
                     </div>
 
                     {liveTotp && (
@@ -2188,8 +2483,11 @@ export function App() {
                     <span className="entry-text">
                       <span className="entry-title">{item.title}</span>
                       <span className="entry-sub">
-                        {item.username || item.url || item.group_path}
+                        {item.username || item.url || formatGroupPath(item.group_path)}
                       </span>
+                      {item.match_snippet && (
+                        <span className="entry-snippet">{item.match_snippet}</span>
+                      )}
                     </span>
                     <CopyIcon size={14} />
                   </button>
@@ -2200,11 +2498,56 @@ export function App() {
         </div>
       )}
 
-      {toast && (
-        <div className="toast" role="status">
-          {toast}
-        </div>
-      )}
+    </div>
+
+    <footer className="status-bar" aria-label="状态栏">
+      <div className="status-left">
+        <span className={`state-line ${status && !status.locked ? 'ok' : ''}`}>
+          <span className="state-dot" />
+          {dbPath ? basenameOf(dbPath) : 'WirePass'}
+        </span>
+        {isReadOnly && <span className="status-pill warn">只读</span>}
+        {status && !status.locked && (
+          <>
+            <span className="status-sep" />
+            <span>{counts.active} 项</span>
+          </>
+        )}
+        {toast && (
+          <>
+            <span className="status-sep" />
+            <span className="status-msg" role="status">
+              {toast}
+            </span>
+          </>
+        )}
+      </div>
+      <div className="status-right">
+        {clipboardTimer && (
+          <div className="clip-meter" aria-label="剪贴板清空倒计时">
+            <span className="clip-label mono">剪贴板 {clipRemainSecs}s</span>
+            <div
+              className="clip-progress"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(clipboardTimer.totalMs / 1000)}
+              aria-valuenow={clipRemainSecs}
+            >
+              <div className="clip-progress-fill" style={{ width: `${clipPct}%` }} />
+            </div>
+            <button
+              type="button"
+              className="clip-clear-btn"
+              aria-label="立即清空剪贴板"
+              title="立即清空"
+              onClick={() => void handleClearClipboardNow()}
+            >
+              <XIcon size={11} />
+            </button>
+          </div>
+        )}
+      </div>
+    </footer>
     </div>
   );
 }

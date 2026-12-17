@@ -62,6 +62,7 @@ pub enum KdbxCipher {
 pub enum KdbxKdfAlgo {
     Argon2id,
     Argon2d,
+    Aes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +162,8 @@ pub struct KdbxEntry {
     pub strings: BTreeMap<String, KdbxValue>,
     pub binary_refs: BTreeMap<String, usize>,
     pub custom_data: BTreeMap<String, String>,
+    pub custom_data_mtime: BTreeMap<String, DateTime<Utc>>,
+    pub extra_xml: Vec<String>,
     pub history: Vec<KdbxEntry>,
 }
 
@@ -183,6 +186,8 @@ impl KdbxEntry {
             strings,
             binary_refs: BTreeMap::new(),
             custom_data: BTreeMap::new(),
+            custom_data_mtime: BTreeMap::new(),
+            extra_xml: Vec::new(),
             history: Vec::new(),
         }
     }
@@ -379,6 +384,71 @@ impl KdbxEntry {
             .any(|candidate| candidate == target)
     }
 
+    pub fn matches_query(&self, query: &str, group_path: &str) -> bool {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return true;
+        }
+        let mut hay = String::new();
+        hay.push_str(&group_path.to_lowercase());
+        hay.push(' ');
+        hay.push_str(&self.tags.to_lowercase());
+        hay.push(' ');
+        for (k, v) in &self.strings {
+            if !is_searchable_field(k, v.protected) {
+                continue;
+            }
+            if !matches!(k.as_str(), "Title" | "UserName" | "URL" | "Notes") {
+                hay.push_str(&k.to_lowercase());
+                hay.push(' ');
+            }
+            hay.push_str(&v.value.to_lowercase());
+            hay.push(' ');
+        }
+        tokens.iter().all(|tok| hay.contains(tok.as_str()))
+    }
+
+    pub fn search_snippet(&self, query: &str) -> Option<String> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        let primary = format!(
+            "{} {} {}",
+            self.title().to_lowercase(),
+            self.username().to_lowercase(),
+            self.url().to_lowercase()
+        );
+        let note_tok = tokens.iter().find(|t| !primary.contains(t.as_str()));
+        let needle = note_tok.map(String::as_str)?;
+        for line in self.notes().lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && trimmed.to_lowercase().contains(needle) {
+                return Some(truncate_chars(trimmed, 80));
+            }
+        }
+        for (k, v) in &self.strings {
+            if !is_searchable_field(k, v.protected)
+                || matches!(k.as_str(), "Title" | "UserName" | "URL" | "Notes")
+            {
+                continue;
+            }
+            let val = v.value.trim();
+            if k.to_lowercase().contains(needle) || val.to_lowercase().contains(needle) {
+                return Some(truncate_chars(&format!("{k}: {val}"), 80));
+            }
+        }
+        None
+    }
+
     pub fn push_history_snapshot(&mut self, max_items: usize) {
         if max_items == 0 {
             return;
@@ -402,6 +472,8 @@ pub struct KdbxGroup {
     pub is_expanded: bool,
     pub times: KdbxTimes,
     pub custom_data: BTreeMap<String, String>,
+    pub custom_data_mtime: BTreeMap<String, DateTime<Utc>>,
+    pub extra_xml: Vec<String>,
     pub entries: Vec<KdbxEntry>,
     pub groups: Vec<KdbxGroup>,
 }
@@ -417,6 +489,8 @@ impl KdbxGroup {
             is_expanded: true,
             times: KdbxTimes::default(),
             custom_data: BTreeMap::new(),
+            custom_data_mtime: BTreeMap::new(),
+            extra_xml: Vec::new(),
             entries: Vec::new(),
             groups: Vec::new(),
         }
@@ -428,6 +502,27 @@ impl KdbxGroup {
         }
         for child in &self.groups {
             if let Some(found) = child.find_group(uuid) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn find_group_with_path(&self, uuid: Uuid) -> Option<(&KdbxGroup, String)> {
+        self.find_group_path_inner(uuid, "")
+    }
+
+    fn find_group_path_inner(&self, uuid: Uuid, prefix: &str) -> Option<(&KdbxGroup, String)> {
+        let cur = if prefix.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{prefix}/{}", self.name)
+        };
+        if self.uuid == uuid {
+            return Some((self, cur));
+        }
+        for child in &self.groups {
+            if let Some(found) = child.find_group_path_inner(uuid, &cur) {
                 return Some(found);
             }
         }
@@ -559,6 +654,8 @@ pub struct KdbxMeta {
     pub protect_url: bool,
     pub protect_notes: bool,
     pub custom_data: BTreeMap<String, String>,
+    pub custom_data_mtime: BTreeMap<String, DateTime<Utc>>,
+    pub extra_xml: Vec<String>,
     pub settings_changed: DateTime<Utc>,
 }
 
@@ -579,6 +676,8 @@ impl Default for KdbxMeta {
             protect_url: false,
             protect_notes: false,
             custom_data: BTreeMap::new(),
+            custom_data_mtime: BTreeMap::new(),
+            extra_xml: Vec::new(),
             settings_changed: Utc::now(),
         }
     }
@@ -594,6 +693,7 @@ pub struct MergeReport {
 
 #[derive(Debug, Clone)]
 pub struct KdbxDatabase {
+    pub minor_version: u16,
     pub cipher: KdbxCipher,
     pub kdf: KdbxKdfParams,
     pub compression_gzip: bool,
@@ -601,6 +701,8 @@ pub struct KdbxDatabase {
     pub root: KdbxGroup,
     pub deleted_objects: Vec<KdbxDeletedObject>,
     pub binaries: BTreeMap<usize, KdbxBinary>,
+    pub extra_outer_fields: Vec<(u8, Vec<u8>)>,
+    pub extra_inner_fields: Vec<(u8, Vec<u8>)>,
 }
 
 impl KdbxDatabase {
@@ -615,6 +717,7 @@ impl KdbxDatabase {
             ..KdbxMeta::default()
         };
         Self {
+            minor_version: 0,
             cipher: KdbxCipher::Aes256Cbc,
             kdf,
             compression_gzip: true,
@@ -622,6 +725,8 @@ impl KdbxDatabase {
             root,
             deleted_objects: Vec::new(),
             binaries: BTreeMap::new(),
+            extra_outer_fields: Vec::new(),
+            extra_inner_fields: Vec::new(),
         }
     }
 
@@ -803,6 +908,31 @@ impl KdbxDatabase {
 
         report
     }
+}
+
+fn is_searchable_field(key: &str, protected: bool) -> bool {
+    if protected {
+        return false;
+    }
+    if matches!(
+        key,
+        "Password" | "otp" | "TimeOtp-Secret-Base32" | ATTR_SSH_PRIVATE_KEY
+    ) {
+        return false;
+    }
+    !key.starts_with("WirePass.")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn extract_otpauth_secret(uri: &str) -> Option<String> {

@@ -132,3 +132,178 @@ fn totp_and_password_generators_work() {
     let phrase = generate_passphrase(6, "-").unwrap();
     assert_eq!(phrase.split('-').count(), 6);
 }
+
+#[test]
+fn entry_search_matches_non_secret_fields_and_never_matches_secrets() {
+    let mut entry = KdbxEntry::new("Company GitHub");
+    entry.set_str("UserName", "alice@corp.example", false);
+    entry.set_str("Password", "UltraSecretPassword-999!", true);
+    entry.set_str("URL", "https://github.com/corp", false);
+    entry.set_str(
+        "Notes",
+        "用于生产环境发布\n备用邮箱 backup@corp.example",
+        false,
+    );
+    entry.set_str("Department", "Platform Infra", false);
+    entry.set_str("RecoveryPIN", "SECRET_PIN_4242", true);
+    entry.set_totp_secret(Some("JBSWY3DPEHPK3PXP"));
+    entry.set_ssh_private_key(Some("SECRET_SSH_KEY_MATERIAL"));
+    entry.tags = "work;devops".to_string();
+
+    assert!(entry.matches_query("", "Work/Dev"));
+    assert!(entry.matches_query("   ", "Work/Dev"));
+    assert!(entry.matches_query("生产环境", "Work/Dev"));
+    assert!(entry.matches_query("backup@corp.example", "Work/Dev"));
+    assert!(entry.matches_query("platform infra", "Work/Dev"));
+    assert!(entry.matches_query("department", "Work/Dev"));
+    assert!(entry.matches_query("devops github 生产", "Work/Dev"));
+    assert!(entry.matches_query("Work/Dev", "Work/Dev"));
+    assert!(!entry.matches_query("github missingword", "Work/Dev"));
+
+    assert!(!entry.matches_query("UltraSecretPassword", "Work/Dev"));
+    assert!(!entry.matches_query("SECRET_PIN_4242", "Work/Dev"));
+    assert!(!entry.matches_query("JBSWY3DPEHPK3PXP", "Work/Dev"));
+    assert!(!entry.matches_query("SECRET_SSH_KEY_MATERIAL", "Work/Dev"));
+
+    let snippet = entry.search_snippet("生产环境");
+    assert!(snippet.as_deref().is_some_and(|s| s.contains("生产环境")));
+}
+
+#[test]
+fn kdbx4_roundtrip_preserves_custom_icons_autotype_extra_xml_and_public_custom_data() {
+    use wire_pass_core::kdbx_model::KdbxBinary;
+    use zeroize::Zeroizing;
+
+    let composite = CompositeKey::from_credentials(Some("Lossless-2026!"), None).unwrap();
+    let mut base = KdbxDatabase::new("LosslessVault", KdbxKdfParams::fast_for_tests());
+    base.minor_version = 1;
+    base.extra_outer_fields.push((12, vec![0x00, 0x01, 0x00]));
+    base.meta.extra_xml.push(
+        "<CustomIcons><Icon><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>favicon</Name><Data>iVBORw0KGgo=</Data></Icon></CustomIcons>"
+            .to_string(),
+    );
+    base.meta
+        .extra_xml
+        .push("<Color>#FF00AA</Color>".to_string());
+    base.meta
+        .extra_xml
+        .push("<MaintenanceHistoryDays>90</MaintenanceHistoryDays>".to_string());
+    base.meta
+        .extra_xml
+        .push("<CustomPluginTag attr=\"1\">hello</CustomPluginTag>".to_string());
+
+    let mut group = wire_pass_core::kdbx_model::KdbxGroup::new("Work");
+    group
+        .extra_xml
+        .push("<CustomIconUUID>AAAAAAAAAAAAAAAAAAAAAA==</CustomIconUUID>".to_string());
+    group
+        .extra_xml
+        .push("<EnableAutoType>false</EnableAutoType>".to_string());
+
+    let mut entry = KdbxEntry::new("Corp");
+    entry.set_str("Password", "pw", true);
+    entry
+        .extra_xml
+        .push("<CustomIconUUID>AAAAAAAAAAAAAAAAAAAAAA==</CustomIconUUID>".to_string());
+    entry.extra_xml.push(
+        "<AutoType><Enabled>True</Enabled><DataTransferObfuscation>1</DataTransferObfuscation><DefaultSequence>{USERNAME}{TAB}{PASSWORD}{ENTER}</DefaultSequence><Association><Window>*Corp*</Window><KeystrokeSequence>{PASSWORD}</KeystrokeSequence></Association></AutoType>"
+            .to_string(),
+    );
+    entry
+        .extra_xml
+        .push("<QualityCheck>False</QualityCheck>".to_string());
+    entry.binary_refs.insert("cert.pem".to_string(), 2);
+    entry.push_history_snapshot(5);
+    let entry_id = entry.uuid;
+    group.entries.push(entry);
+    base.root.groups.push(group);
+
+    base.binaries.insert(
+        0,
+        KdbxBinary {
+            data: Zeroizing::new(b"first-attachment".to_vec()),
+            memory_protected: false,
+        },
+    );
+    base.binaries.insert(
+        2,
+        KdbxBinary {
+            data: Zeroizing::new(b"cert-body".to_vec()),
+            memory_protected: true,
+        },
+    );
+
+    let saved = write_kdbx4_bytes(&base, &composite).unwrap();
+    let minor = u16::from_le_bytes([saved[8], saved[9]]);
+    assert_eq!(minor, 1);
+
+    let reopened = read_kdbx_bytes(&saved, &composite).unwrap();
+    assert_eq!(reopened.minor_version, 1);
+    assert!(reopened
+        .extra_outer_fields
+        .iter()
+        .any(|(id, data)| *id == 12 && data == &vec![0x00, 0x01, 0x00]));
+    let meta_joined = reopened.meta.extra_xml.join("");
+    assert!(meta_joined.contains("iVBORw0KGgo="), "{meta_joined}");
+    assert!(
+        meta_joined.contains("<Color>#FF00AA</Color>"),
+        "{meta_joined}"
+    );
+    assert!(
+        meta_joined.contains("<MaintenanceHistoryDays>90</MaintenanceHistoryDays>"),
+        "{meta_joined}"
+    );
+    assert!(
+        meta_joined.contains("<CustomPluginTag attr=\"1\">hello</CustomPluginTag>"),
+        "{meta_joined}"
+    );
+
+    let work_g = reopened
+        .root
+        .groups
+        .iter()
+        .find(|g| g.name == "Work")
+        .unwrap();
+    let g_joined = work_g.extra_xml.join("");
+    assert!(g_joined.contains("CustomIconUUID"), "{g_joined}");
+    assert!(
+        g_joined.contains("<EnableAutoType>false</EnableAutoType>"),
+        "{g_joined}"
+    );
+
+    let (re_entry, _, _) = reopened.root.find_entry(entry_id).unwrap();
+    let e_joined = re_entry.extra_xml.join("");
+    assert!(e_joined.contains("CustomIconUUID"), "{e_joined}");
+    assert!(
+        e_joined.contains("{USERNAME}{TAB}{PASSWORD}{ENTER}"),
+        "{e_joined}"
+    );
+    assert!(e_joined.contains("*Corp*"), "{e_joined}");
+    assert!(
+        e_joined.contains("<QualityCheck>False</QualityCheck>"),
+        "{e_joined}"
+    );
+
+    let remapped_ref = *re_entry.binary_refs.get("cert.pem").unwrap();
+    assert_eq!(remapped_ref, 1);
+    assert_eq!(
+        reopened
+            .binaries
+            .get(&remapped_ref)
+            .unwrap()
+            .data
+            .as_slice(),
+        b"cert-body"
+    );
+    assert_eq!(
+        re_entry.history[0].binary_refs.get("cert.pem").copied(),
+        Some(1)
+    );
+
+    let saved_again = write_kdbx4_bytes(&reopened, &composite).unwrap();
+    let reopened_again = read_kdbx_bytes(&saved_again, &composite).unwrap();
+    assert_eq!(
+        reopened_again.meta.extra_xml.len(),
+        reopened.meta.extra_xml.len()
+    );
+}

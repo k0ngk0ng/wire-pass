@@ -50,6 +50,19 @@ final class WirePassFfiBridge: @unchecked Sendable {
         return try consume(ptr)
     }
 
+    func openRemote(dbPath: String, targetJson: String, password: String?, keyfilePath: String?) throws -> SessionSnapshot {
+        let ptr = dbPath.withCString { dbP in
+            targetJson.withCString { tP in
+                withOptionalCString(password) { pwP in
+                    withOptionalCString(keyfilePath) { kfP in
+                        wire_pass_session_open_remote(dbP, tP, pwP, kfP)
+                    }
+                }
+            }
+        }
+        return try consume(ptr)
+    }
+
     func openWithKey(dbPath: String, compositeKeyB64: String) throws -> SessionSnapshot {
         let ptr = dbPath.withCString { dbP in
             compositeKeyB64.withCString { keyP in
@@ -61,6 +74,25 @@ final class WirePassFfiBridge: @unchecked Sendable {
 
     func list() throws -> SessionSnapshot {
         try consume(wire_pass_session_list())
+    }
+
+    func browse(groupId: String?) throws -> BrowseResult {
+        let ptr = withOptionalCString(groupId) { wire_pass_session_browse($0) }
+        return try consume(ptr)
+    }
+
+    func search(query: String) throws -> [KdbxEntrySummary] {
+        let ptr = query.withCString { wire_pass_session_search($0) }
+        return try consume(ptr)
+    }
+
+    func createGroup(parentId: String?, name: String) throws -> BrowseFolderItem {
+        let ptr = withOptionalCString(parentId) { pP in
+            name.withCString { nP in
+                wire_pass_session_create_group(pP, nP)
+            }
+        }
+        return try consume(ptr)
     }
 
     func getEntry(uuid: String) throws -> KdbxEntrySecret {
@@ -107,6 +139,12 @@ final class WirePassFfiBridge: @unchecked Sendable {
         let ptr = wire_pass_generate_password(Int32(length), symbols ? 1 : 0, 0, 0)
         let res: GeneratedPassword = try consume(ptr)
         return res.value
+    }
+
+    func setReadOnly(_ readOnly: Bool) {
+        if let ptr = wire_pass_session_set_read_only(readOnly ? 1 : 0) {
+            wire_pass_free_string(ptr)
+        }
     }
 
     func lock() {

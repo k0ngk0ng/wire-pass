@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-use wire_pass_bio::platform::discover_all_biometric_devices;
+use wire_pass_bio::platform::{
+    discover_all_biometric_devices, is_native_os_biometric_available, verify_native_os_biometric,
+};
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx::{file_sha256, open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{
@@ -64,6 +66,7 @@ pub struct AgentLease {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub locked: bool,
+    pub read_only: bool,
     pub db_path: String,
     pub keyfile_path: Option<String>,
     pub db_name: String,
@@ -104,6 +107,8 @@ pub struct EntrySummaryDto {
     pub updated_at: DateTime<Utc>,
     pub history_count: usize,
     pub in_recycle_bin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +183,7 @@ pub struct DaemonCore {
     config: DaemonConfig,
     approver: Arc<dyn HitlApprover>,
     open_db: Option<KdbxDatabase>,
+    read_only: bool,
     active_composite: Option<CompositeKey>,
     last_file_hash: Option<[u8; 32]>,
     last_activity: Option<Instant>,
@@ -216,6 +222,7 @@ impl DaemonCore {
             config,
             approver,
             open_db: None,
+            read_only: false,
             active_composite: None,
             last_file_hash: None,
             last_activity: None,
@@ -258,10 +265,18 @@ impl DaemonCore {
         }
     }
 
+    fn ensure_writable(&self) -> Result<(), DaemonError> {
+        if self.read_only {
+            return Err(DaemonError::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub fn prepare_remote_sync(
         &mut self,
     ) -> Result<(PathBuf, SyncTarget, CompositeKey, Option<String>, bool), DaemonError> {
         self.check_idle_timeout();
+        self.ensure_writable()?;
         let composite = self
             .active_composite
             .clone()
@@ -313,6 +328,21 @@ impl DaemonCore {
         keyfile_override: Option<&Path>,
         enable_os_quick_unlock: bool,
     ) -> Result<(), DaemonError> {
+        self.unlock_with_options(
+            master_password,
+            keyfile_override,
+            enable_os_quick_unlock,
+            false,
+        )
+    }
+
+    pub fn unlock_with_options(
+        &mut self,
+        master_password: Option<&str>,
+        keyfile_override: Option<&Path>,
+        enable_os_quick_unlock: bool,
+        read_only: bool,
+    ) -> Result<(), DaemonError> {
         let kf_path = keyfile_override.or(self.keyfile_path.as_deref());
         let kf_bytes = match kf_path {
             Some(p) => Some(load_keyfile(p)?),
@@ -323,18 +353,24 @@ impl DaemonCore {
         if let Some(p) = keyfile_override {
             self.keyfile_path = Some(p.to_path_buf());
         }
-        if enable_os_quick_unlock {
+        if enable_os_quick_unlock && is_native_os_biometric_available() {
             let (slot_id, label, provider) = default_os_biometric_slot();
             let _ = self
                 .quick_unlock
                 .enroll_os_biometric(slot_id, label, provider, &composite);
         }
         self.open_db = Some(db);
+        self.read_only = read_only;
         self.active_composite = Some(composite);
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
-        self.audit.record("user", "unlock", "kdbx", "ok");
+        self.audit.record(
+            "user",
+            "unlock",
+            if read_only { "kdbx_ro" } else { "kdbx" },
+            "ok",
+        );
         Ok(())
     }
 
@@ -360,17 +396,58 @@ impl DaemonCore {
         Ok(info)
     }
 
+    pub fn has_os_biometric_slot(&self, slot_id: &str) -> bool {
+        self.quick_unlock.has_os_biometric_slot(slot_id)
+    }
+
+    pub fn record_audit_denied(&mut self, actor: &str, action: &str, target: &str) {
+        self.audit.record(actor, action, target, "denied");
+    }
+
     pub fn unlock_quick(
         &mut self,
         slot_id: &str,
         hardware_secret: Option<&[u8]>,
     ) -> Result<(), DaemonError> {
-        let composite = match hardware_secret {
-            Some(sec) => self.quick_unlock.unlock_hardware_bound(slot_id, sec)?,
-            None => self.quick_unlock.unlock_os_biometric(slot_id)?,
-        };
+        match hardware_secret {
+            Some(sec) => self.unlock_quick_hardware(slot_id, sec, false),
+            None => self.unlock_quick_os_verified(slot_id, false, || {
+                verify_native_os_biometric("解锁 WirePass").map_err(DaemonError::Bio)
+            }),
+        }
+    }
+
+    pub fn unlock_quick_hardware(
+        &mut self,
+        slot_id: &str,
+        hardware_secret: &[u8],
+        read_only: bool,
+    ) -> Result<(), DaemonError> {
+        let composite = self
+            .quick_unlock
+            .unlock_hardware_bound(slot_id, hardware_secret)?;
         let (db, hash) = open_kdbx_file(&self.db_path, &composite)?;
         self.open_db = Some(db);
+        self.read_only = read_only;
+        self.active_composite = Some(composite);
+        self.last_file_hash = Some(hash);
+        self.last_activity = Some(Instant::now());
+        self.rate_limiter.reset();
+        self.audit
+            .record("biometric", "unlock_quick", slot_id, "ok");
+        Ok(())
+    }
+
+    pub fn unlock_quick_os_verified(
+        &mut self,
+        slot_id: &str,
+        read_only: bool,
+        verify: impl FnOnce() -> Result<(), DaemonError>,
+    ) -> Result<(), DaemonError> {
+        let composite = self.quick_unlock.unlock_os_biometric(slot_id, verify)?;
+        let (db, hash) = open_kdbx_file(&self.db_path, &composite)?;
+        self.open_db = Some(db);
+        self.read_only = read_only;
         self.active_composite = Some(composite);
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
@@ -382,6 +459,7 @@ impl DaemonCore {
 
     pub fn lock(&mut self, reason: &str) {
         self.open_db = None;
+        self.read_only = false;
         self.active_composite = None;
         self.last_activity = None;
         self.leases.clear();
@@ -463,6 +541,7 @@ impl DaemonCore {
         };
         DaemonStatus {
             locked: self.open_db.is_none(),
+            read_only: self.open_db.is_some() && self.read_only,
             db_path: self.db_path.to_string_lossy().into_owned(),
             keyfile_path: self
                 .keyfile_path
@@ -482,6 +561,7 @@ impl DaemonCore {
     }
 
     fn persist_with_merge(&mut self) -> Result<MergeReport, DaemonError> {
+        self.ensure_writable()?;
         let mut report = MergeReport::default();
         let composite = self
             .active_composite
@@ -513,12 +593,28 @@ impl DaemonCore {
 
     pub fn merge_external_changes(&mut self) -> Result<MergeReport, DaemonError> {
         self.check_idle_timeout();
-        if self.open_db.is_none() {
-            return Err(DaemonError::VaultLocked);
+        self.ensure_writable()?;
+        let composite = self
+            .active_composite
+            .as_ref()
+            .ok_or(DaemonError::VaultLocked)?
+            .clone();
+        let disk_bytes = fs::read(&self.db_path)?;
+        let disk_hash = file_sha256(&disk_bytes);
+        if self.last_file_hash == Some(disk_hash) {
+            self.touch_activity();
+            return Ok(MergeReport::default());
         }
-        let report = self.persist_with_merge()?;
+        let (remote_db, _) = open_kdbx_file(&self.db_path, &composite)?;
+        let report = if let Some(db) = self.open_db.as_mut() {
+            db.merge_from(&remote_db)
+        } else {
+            return Err(DaemonError::VaultLocked);
+        };
+        self.open_db = Some(remote_db);
+        self.last_file_hash = Some(disk_hash);
         self.touch_activity();
-        self.audit.record("sync", "kdbx_merge", "onedrive", "ok");
+        self.audit.record("sync", "kdbx_merge", "reload", "ok");
         Ok(report)
     }
 
@@ -535,6 +631,7 @@ impl DaemonCore {
         parent_uuid: Option<Uuid>,
     ) -> Result<GroupNodeDto, DaemonError> {
         self.check_idle_timeout();
+        self.ensure_writable()?;
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(DaemonError::InvalidRequest("empty group name".to_string()));
@@ -567,13 +664,32 @@ impl DaemonCore {
         &mut self,
         include_recycle_bin: bool,
     ) -> Result<Vec<EntrySummaryDto>, DaemonError> {
+        self.search_entries(include_recycle_bin, None)
+    }
+
+    pub fn search_entries(
+        &mut self,
+        include_recycle_bin: bool,
+        query: Option<&str>,
+    ) -> Result<Vec<EntrySummaryDto>, DaemonError> {
         self.check_idle_timeout();
         let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
         let bin_uuid = db.active_recycle_bin();
+        let q = query.map(str::trim).filter(|s| !s.is_empty());
         let out = db
             .all_entries(include_recycle_bin)
             .into_iter()
-            .map(|(entry, gid, path)| to_entry_summary(entry, gid, &path, bin_uuid == Some(gid)))
+            .filter(|(entry, _, path)| match q {
+                Some(term) => entry.matches_query(term, path),
+                None => true,
+            })
+            .map(|(entry, gid, path)| {
+                let mut dto = to_entry_summary(entry, gid, &path, bin_uuid == Some(gid));
+                if let Some(term) = q {
+                    dto.match_snippet = entry.search_snippet(term);
+                }
+                dto
+            })
             .collect();
         Ok(out)
     }
@@ -597,6 +713,7 @@ impl DaemonCore {
         input: EntryMutationInput,
     ) -> Result<EntryDetailDto, DaemonError> {
         self.check_idle_timeout();
+        self.ensure_writable()?;
         let title = input.title.trim();
         if title.is_empty() {
             return Err(DaemonError::InvalidRequest("title required".to_string()));
@@ -636,6 +753,7 @@ impl DaemonCore {
         input: EntryMutationInput,
     ) -> Result<EntryDetailDto, DaemonError> {
         self.check_idle_timeout();
+        self.ensure_writable()?;
         {
             let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
             let max_hist = db.meta.history_max_items;
@@ -656,6 +774,7 @@ impl DaemonCore {
 
     pub fn delete_entry(&mut self, uuid: Uuid, permanent: bool) -> Result<(), DaemonError> {
         self.check_idle_timeout();
+        self.ensure_writable()?;
         {
             let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
             db.delete_entry(uuid, permanent)?;
@@ -689,9 +808,8 @@ impl DaemonCore {
         search: Option<&str>,
         ai_only: bool,
     ) -> Result<Vec<EntrySummaryDto>, DaemonError> {
-        let all = self.list_entries(false)?;
+        let all = self.search_entries(false, search)?;
         let gf = group_filter.map(|s| s.trim().to_ascii_lowercase());
-        let sq = search.map(|s| s.trim().to_ascii_lowercase());
         Ok(all
             .into_iter()
             .filter(|item| {
@@ -700,16 +818,6 @@ impl DaemonCore {
                 }
                 if let Some(g) = &gf {
                     if !item.group_path.to_ascii_lowercase().contains(g) {
-                        return false;
-                    }
-                }
-                if let Some(q) = &sq {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        item.title, item.username, item.url, item.reference
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(q) {
                         return false;
                     }
                 }
@@ -1239,6 +1347,7 @@ fn to_entry_summary(
         updated_at: entry.times.last_modification_time,
         history_count: entry.history.len(),
         in_recycle_bin,
+        match_snippet: None,
     }
 }
 

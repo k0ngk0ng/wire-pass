@@ -1,27 +1,24 @@
 import Combine
+import LocalAuthentication
+import Security
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
 final class VaultStore: ObservableObject {
-    @Published var dbUrl: URL?
-    @Published var keyUrl: URL?
-    @Published var unlocked = false
-    @Published var dbName = "WirePass"
-    @Published var groups: [KdbxGroupInfo] = []
-    @Published var entries: [KdbxEntrySummary] = []
-    @Published var hasQuickUnlock = false
-    @Published var busy = false
-    @Published var errorMessage: String?
+    @Published var databases: [SavedDatabase] = []
+    @Published var activeDatabase: SavedDatabase?
+    @Published var isReadOnly = false
+    @Published var navPath: [VaultRoute] = []
+    @Published var revision = 0
     @Published var toastMessage: String?
-    @Published var syncConfig: SyncConfig
 
     let ffi = WirePassFfiBridge()
     private let keyStore = SecureEnclaveKeyStore()
-    private let dbBookmarkKey = "wp_db_bookmark"
-    private let keyBookmarkKey = "wp_key_bookmark"
-    private let etagKey = "wp_sync_etag"
+    private let databasesKey = "wp_databases_v2"
+    private let legacyDbBookmarkKey = "wp_db_bookmark"
+    private let legacyKeyBookmarkKey = "wp_key_bookmark"
     private var backgroundedAt: Date?
 
     private var stagedDbUrl: URL {
@@ -32,54 +29,110 @@ final class VaultStore: ObservableObject {
         FileManager.default.temporaryDirectory.appendingPathComponent("wirepass-active.keyx")
     }
 
-    private var defaultLocalDbUrl: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    private var documentsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return docs.appendingPathComponent("WirePass.kdbx")
+    }
+
+    private var remoteCacheDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("WirePass", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
     init() {
-        self.syncConfig = keyStore.loadSyncConfig()
-        self.hasQuickUnlock = keyStore.hasQuickUnlockKey()
-        self.dbUrl = restoreBookmark(forKey: dbBookmarkKey)
-        self.keyUrl = restoreBookmark(forKey: keyBookmarkKey)
+        loadDatabases()
+        migrateLegacyIfNeeded()
     }
 
-    private func restoreBookmark(forKey key: String) -> URL? {
-        guard let data = UserDefaults.standard.data(forKey: key) else {
-            return nil
+    private func loadDatabases() {
+        guard let data = UserDefaults.standard.data(forKey: databasesKey),
+              let decoded = try? JSONDecoder().decode([SavedDatabase].self, from: data) else {
+            databases = []
+            return
+        }
+        databases = decoded
+    }
+
+    private func persistDatabases() {
+        if let data = try? JSONEncoder().encode(databases) {
+            UserDefaults.standard.set(data, forKey: databasesKey)
+        }
+    }
+
+    private func migrateLegacyIfNeeded() {
+        guard databases.isEmpty,
+              let bookmark = UserDefaults.standard.data(forKey: legacyDbBookmarkKey) else {
+            return
         }
         var stale = false
-        return try? URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
+        let url = try? URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale)
+        let name = url?.deletingPathExtension().lastPathComponent ?? "WirePass"
+        let sourceLabel = url.map { inferFileSourceLabel($0) } ?? "文件"
+        let keyBookmark = UserDefaults.standard.data(forKey: legacyKeyBookmarkKey)
+        var keyStale = false
+        let keyName = keyBookmark.flatMap { (try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &keyStale))?.lastPathComponent }
+        let migrated = SavedDatabase(
+            id: UUID().uuidString,
+            name: name,
+            sourceKind: "file",
+            sourceLabel: sourceLabel,
+            bookmarkData: bookmark,
+            keyfileBookmarkData: keyBookmark,
+            keyfileName: keyName,
+            lastEtag: nil
+        )
+        databases = [migrated]
+        persistDatabases()
+        UserDefaults.standard.removeObject(forKey: legacyDbBookmarkKey)
+        UserDefaults.standard.removeObject(forKey: legacyKeyBookmarkKey)
     }
 
-    private func saveBookmark(_ url: URL, forKey key: String) {
+    private func remoteCacheUrl(for databaseId: String) -> URL {
+        remoteCacheDir.appendingPathComponent("remote-\(databaseId).kdbx")
+    }
+
+    private func inferFileSourceLabel(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        if path.hasPrefix(documentsDir.standardizedFileURL.path) {
+            return "本机"
+        }
+        let lower = path.lowercased()
+        if lower.contains("com~apple~clouddocs") || lower.contains("icloud") {
+            return "iCloud Drive"
+        }
+        if lower.contains("onedrive") {
+            return "OneDrive"
+        }
+        if lower.contains("googledrive") || lower.contains("google drive") {
+            return "Google Drive"
+        }
+        if lower.contains("dropbox") {
+            return "Dropbox"
+        }
+        if lower.contains("nextcloud") {
+            return "Nextcloud"
+        }
+        if lower.contains("synology") {
+            return "Synology Drive"
+        }
+        return "文件"
+    }
+
+    private func makeBookmark(_ url: URL) -> Data? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
-        if let data = try? url.bookmarkData() {
-            UserDefaults.standard.set(data, forKey: key)
-        }
+        return try? url.bookmarkData()
     }
 
-    func selectDb(_ url: URL) {
-        saveBookmark(url, forKey: dbBookmarkKey)
-        dbUrl = url
-        keyStore.deleteQuickUnlockKey()
-        hasQuickUnlock = false
-        errorMessage = nil
-    }
-
-    func selectKey(_ url: URL) {
-        saveBookmark(url, forKey: keyBookmarkKey)
-        keyUrl = url
-        errorMessage = nil
-    }
-
-    func clearKey() {
-        UserDefaults.standard.removeObject(forKey: keyBookmarkKey)
-        keyUrl = nil
+    private func resolveBookmark(_ data: Data?) -> URL? {
+        guard let data else { return nil }
+        var stale = false
+        return try? URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
     }
 
     func showToast(_ msg: String) {
@@ -92,17 +145,136 @@ final class VaultStore: ObservableObject {
         }
     }
 
-    private func stageFromSecurityScoped() throws -> (String, String?) {
-        guard let target = dbUrl else {
-            throw NSError(domain: "WirePass", code: 1, userInfo: [NSLocalizedDescriptionKey: "请先选择数据库"])
+    func database(byId id: String) -> SavedDatabase? {
+        databases.first { $0.id == id }
+    }
+
+    func canBiometricUnlock(_ db: SavedDatabase) -> Bool {
+        guard keyStore.hasQuickUnlockKey(databaseId: db.id) else {
+            return false
         }
-        try copyCoordinated(from: target, to: stagedDbUrl)
-        var kfPath: String?
-        if let kf = keyUrl {
-            try copyCoordinated(from: kf, to: stagedKeyUrl)
-            kfPath = stagedKeyUrl.path
+        if db.isRemote {
+            return FileManager.default.fileExists(atPath: remoteCacheUrl(for: db.id).path)
         }
-        return (stagedDbUrl.path, kfPath)
+        return db.bookmarkData != nil
+    }
+
+    var biometricIconName: String {
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) else {
+            return "faceid"
+        }
+        return ctx.biometryType == .touchID ? "touchid" : "faceid"
+    }
+
+    var biometricLabel: String {
+        biometricIconName == "touchid" ? "触控 ID 解锁" : "面容 ID 解锁"
+    }
+
+    func addFileDatabase(_ url: URL) -> SavedDatabase {
+        let name = url.deletingPathExtension().lastPathComponent
+        let displayName = name.isEmpty ? "WirePass" : name
+        let bookmark = makeBookmark(url)
+        let label = inferFileSourceLabel(url)
+        let standardized = url.standardizedFileURL
+        if let idx = databases.firstIndex(where: { item in
+            !item.isRemote && resolveBookmark(item.bookmarkData)?.standardizedFileURL == standardized
+        }) {
+            databases[idx].name = displayName
+            databases[idx].sourceLabel = label
+            if let bookmark {
+                databases[idx].bookmarkData = bookmark
+            }
+            persistDatabases()
+            return databases[idx]
+        }
+        let created = SavedDatabase(
+            id: UUID().uuidString,
+            name: displayName,
+            sourceKind: "file",
+            sourceLabel: label,
+            bookmarkData: bookmark,
+            keyfileBookmarkData: nil,
+            keyfileName: nil,
+            lastEtag: nil
+        )
+        databases.append(created)
+        persistDatabases()
+        return created
+    }
+
+    func addRemoteDatabase(name: String, config: SyncConfig) -> SavedDatabase {
+        let created = SavedDatabase(
+            id: UUID().uuidString,
+            name: name,
+            sourceKind: config.kind,
+            sourceLabel: config.providerLabel,
+            bookmarkData: nil,
+            keyfileBookmarkData: nil,
+            keyfileName: nil,
+            lastEtag: nil
+        )
+        keyStore.saveSyncConfig(config, databaseId: created.id)
+        databases.append(created)
+        persistDatabases()
+        return created
+    }
+
+    func loadSyncConfig(for databaseId: String) -> SyncConfig {
+        keyStore.loadSyncConfig(databaseId: databaseId) ?? SyncConfig()
+    }
+
+    func updateRemoteConfig(for databaseId: String, config: SyncConfig) {
+        keyStore.saveSyncConfig(config, databaseId: databaseId)
+        if let idx = databases.firstIndex(where: { $0.id == databaseId }) {
+            databases[idx].sourceKind = config.kind
+            databases[idx].sourceLabel = config.providerLabel
+            if activeDatabase?.id == databaseId {
+                activeDatabase = databases[idx]
+            }
+            persistDatabases()
+        }
+    }
+
+    func setPreferReadOnly(_ value: Bool, for databaseId: String) {
+        guard let idx = databases.firstIndex(where: { $0.id == databaseId }) else {
+            return
+        }
+        databases[idx].preferReadOnly = value
+        if activeDatabase?.id == databaseId {
+            activeDatabase = databases[idx]
+        }
+        persistDatabases()
+    }
+
+    func setKeyfile(_ url: URL?, for databaseId: String) -> SavedDatabase? {
+        guard let idx = databases.firstIndex(where: { $0.id == databaseId }) else {
+            return nil
+        }
+        if let url {
+            databases[idx].keyfileBookmarkData = makeBookmark(url)
+            databases[idx].keyfileName = url.lastPathComponent
+        } else {
+            databases[idx].keyfileBookmarkData = nil
+            databases[idx].keyfileName = nil
+        }
+        if activeDatabase?.id == databaseId {
+            activeDatabase = databases[idx]
+        }
+        persistDatabases()
+        return databases[idx]
+    }
+
+    func removeDatabase(_ db: SavedDatabase) {
+        if activeDatabase?.id == db.id {
+            lock()
+        }
+        keyStore.deleteQuickUnlockKey(databaseId: db.id)
+        keyStore.deleteSyncConfig(databaseId: db.id)
+        try? FileManager.default.removeItem(at: remoteCacheUrl(for: db.id))
+        databases.removeAll { $0.id == db.id }
+        persistDatabases()
     }
 
     private func copyCoordinated(from src: URL, to dst: URL) throws {
@@ -126,9 +298,39 @@ final class VaultStore: ObservableObject {
         }
     }
 
-    private func flushBackToDb() throws {
-        guard let target = dbUrl else { return }
+    private func stageDatabase(_ db: SavedDatabase) throws -> (String, String?) {
+        if db.isRemote {
+            let cache = remoteCacheUrl(for: db.id)
+            if FileManager.default.fileExists(atPath: cache.path) {
+                let data = try Data(contentsOf: cache)
+                try data.write(to: stagedDbUrl, options: [.atomic, .completeFileProtection])
+            } else {
+                try? FileManager.default.removeItem(at: stagedDbUrl)
+            }
+        } else {
+            guard let target = resolveBookmark(db.bookmarkData) else {
+                throw NSError(domain: "WirePass", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法访问数据库文件"])
+            }
+            try copyCoordinated(from: target, to: stagedDbUrl)
+        }
+        var kfPath: String?
+        if let kfUrl = resolveBookmark(db.keyfileBookmarkData) {
+            try copyCoordinated(from: kfUrl, to: stagedKeyUrl)
+            kfPath = stagedKeyUrl.path
+        }
+        return (stagedDbUrl.path, kfPath)
+    }
+
+    private func persistStaged() throws {
+        guard !isReadOnly, let db = activeDatabase else { return }
         let data = try Data(contentsOf: stagedDbUrl)
+        if db.isRemote {
+            try data.write(to: remoteCacheUrl(for: db.id), options: [.atomic, .completeFileProtection])
+            return
+        }
+        guard let target = resolveBookmark(db.bookmarkData) else {
+            throw NSError(domain: "WirePass", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法写入数据库文件"])
+        }
         let accessed = target.startAccessingSecurityScopedResource()
         defer {
             if accessed { target.stopAccessingSecurityScopedResource() }
@@ -155,81 +357,174 @@ final class VaultStore: ObservableObject {
         try? FileManager.default.removeItem(at: oldUrl)
     }
 
-    func createNewDb(name: String, password: String) async {
-        busy = true
-        errorMessage = nil
-        let target = defaultLocalDbUrl
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "WirePass" : name
+    private func uniqueLocalUrl(for name: String) -> URL {
+        let safe = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = safe.isEmpty ? "WirePass" : safe
+        var candidate = documentsDir.appendingPathComponent("\(stem).kdbx")
+        var counter = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = documentsDir.appendingPathComponent("\(stem)-\(counter).kdbx")
+            counter += 1
+        }
+        return candidate
+    }
+
+    func createNewDb(name: String, password: String) async throws -> SavedDatabase {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty ? "WirePass" : cleanName
+        let target = uniqueLocalUrl(for: finalName)
         let bridge = ffi
         let stagePath = stagedDbUrl.path
+        if activeDatabase != nil {
+            lock()
+        }
         do {
             let snap = try await Task.detached(priority: .userInitiated) {
-                try bridge.createDb(dbPath: stagePath, dbName: cleanName, password: password, keyfilePath: nil)
+                try bridge.createDb(dbPath: stagePath, dbName: finalName, password: password, keyfilePath: nil)
             }.value
             let data = try Data(contentsOf: stagedDbUrl)
             try data.write(to: target, options: [.atomic, .completeFileProtection])
-            saveBookmark(target, forKey: dbBookmarkKey)
-            dbUrl = target
-            applySnapshot(snap)
-            showToast("已创建")
-        } catch {
-            errorMessage = error.localizedDescription
-            wipeStaged()
-        }
-        busy = false
-    }
-
-    func unlock(password: String) async {
-        busy = true
-        errorMessage = nil
-        let bridge = ffi
-        do {
-            let (dbPath, kfPath) = try stageFromSecurityScoped()
-            let pw = password.isEmpty ? nil : password
-            let snap = try await Task.detached(priority: .userInitiated) {
-                try bridge.open(dbPath: dbPath, password: pw, keyfilePath: kfPath)
-            }.value
-            applySnapshot(snap)
+            let created = SavedDatabase(
+                id: UUID().uuidString,
+                name: finalName,
+                sourceKind: "file",
+                sourceLabel: "本机",
+                bookmarkData: makeBookmark(target),
+                keyfileBookmarkData: nil,
+                keyfileName: nil,
+                lastEtag: nil
+            )
+            databases.append(created)
+            persistDatabases()
             if let keyB64 = snap.composite_key_b64 {
-                try? keyStore.saveQuickUnlockKey(keyB64)
-                hasQuickUnlock = keyStore.hasQuickUnlockKey()
+                try? keyStore.saveQuickUnlockKey(keyB64, databaseId: created.id)
             }
+            activeDatabase = created
+            isReadOnly = false
+            revision += 1
+            openBrowserRoot(for: created)
+            showToast("已创建")
+            return created
         } catch {
-            errorMessage = error.localizedDescription
             wipeStaged()
+            throw error
         }
-        busy = false
     }
 
-    func unlockWithBiometrics() async {
-        busy = true
-        errorMessage = nil
+    func unlock(database: SavedDatabase, password: String, readOnly: Bool = false) async throws {
+        if activeDatabase != nil {
+            lock()
+        }
+        let bridge = ffi
+        let pw = password.isEmpty ? nil : password
+        do {
+            let (dbPath, kfPath) = try stageDatabase(database)
+            let snap: SessionSnapshot
+            if database.isRemote {
+                let cacheUrl = remoteCacheUrl(for: database.id)
+                let hasCache = FileManager.default.fileExists(atPath: cacheUrl.path)
+                if readOnly && hasCache {
+                    snap = try await Task.detached(priority: .userInitiated) {
+                        try bridge.open(dbPath: dbPath, password: pw, keyfilePath: kfPath)
+                    }.value
+                } else {
+                    guard let config = keyStore.loadSyncConfig(databaseId: database.id) else {
+                        throw NSError(domain: "WirePass", code: 3, userInfo: [NSLocalizedDescriptionKey: "缺少远程连接配置"])
+                    }
+                    let targetJson = config.toTargetJson()
+                    snap = try await Task.detached(priority: .userInitiated) {
+                        try bridge.openRemote(dbPath: dbPath, targetJson: targetJson, password: pw, keyfilePath: kfPath)
+                    }.value
+                    if !readOnly || !hasCache {
+                        let cached = try Data(contentsOf: stagedDbUrl)
+                        try cached.write(to: cacheUrl, options: [.atomic, .completeFileProtection])
+                    }
+                }
+            } else {
+                snap = try await Task.detached(priority: .userInitiated) {
+                    try bridge.open(dbPath: dbPath, password: pw, keyfilePath: kfPath)
+                }.value
+            }
+            bridge.setReadOnly(readOnly)
+            if let keyB64 = snap.composite_key_b64 {
+                try? keyStore.saveQuickUnlockKey(keyB64, databaseId: database.id)
+            }
+            isReadOnly = readOnly
+            activeDatabase = database
+            revision += 1
+            openBrowserRoot(for: database)
+        } catch {
+            wipeStaged()
+            throw error
+        }
+    }
+
+    func unlockWithBiometrics(database: SavedDatabase, readOnly: Bool = false) async throws {
+        if activeDatabase != nil {
+            lock()
+        }
+        let store = keyStore
+        let dbId = database.id
         let bridge = ffi
         do {
-            let keyB64 = try keyStore.loadQuickUnlockKey(reason: "解锁 WirePass")
-            let (dbPath, _) = try stageFromSecurityScoped()
-            let snap = try await Task.detached(priority: .userInitiated) {
+            let keyB64 = try await Task.detached(priority: .userInitiated) {
+                try store.loadQuickUnlockKey(databaseId: dbId, reason: "解锁 \(database.name)")
+            }.value
+            let (dbPath, _) = try stageDatabase(database)
+            guard FileManager.default.fileExists(atPath: dbPath) else {
+                throw NSError(domain: "WirePass", code: 4, userInfo: [NSLocalizedDescriptionKey: "首次打开请使用主密码"])
+            }
+            _ = try await Task.detached(priority: .userInitiated) {
                 try bridge.openWithKey(dbPath: dbPath, compositeKeyB64: keyB64)
             }.value
-            applySnapshot(snap)
+            bridge.setReadOnly(readOnly)
+            isReadOnly = readOnly
+            activeDatabase = database
+            revision += 1
+            openBrowserRoot(for: database)
+            if database.isRemote && !readOnly {
+                Task { _ = await self.runSync(silent: true) }
+            }
         } catch {
-            errorMessage = "生物识别解锁失败，请使用主密码"
             wipeStaged()
+            throw error
         }
-        busy = false
     }
 
-    func applySnapshot(_ snap: SessionSnapshot) {
-        dbName = snap.db_name
-        groups = snap.groups
-        entries = snap.entries
-        unlocked = true
+    func openBrowserRoot(for database: SavedDatabase) {
+        navPath = [.folder(id: nil, title: database.name, isRoot: true)]
     }
 
-    func refresh() async {
+    func browse(groupId: String?) async throws -> BrowseResult {
         let bridge = ffi
-        if let snap = try? await Task.detached(priority: .userInitiated, operation: { try bridge.list() }).value {
-            applySnapshot(snap)
+        return try await Task.detached(priority: .userInitiated) {
+            try bridge.browse(groupId: groupId)
+        }.value
+    }
+
+    func search(query: String) async throws -> [KdbxEntrySummary] {
+        let bridge = ffi
+        return try await Task.detached(priority: .userInitiated) {
+            try bridge.search(query: query)
+        }.value
+    }
+
+    func createGroup(parentId: String?, name: String) async throws {
+        guard !isReadOnly else {
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: "数据库为只读模式"])
+        }
+        let bridge = ffi
+        _ = try await Task.detached(priority: .userInitiated) {
+            try bridge.createGroup(parentId: parentId, name: name)
+        }.value
+        try persistStaged()
+        revision += 1
+        showToast("已新建文件夹")
+        if activeDatabase?.isRemote == true {
+            Task { _ = await self.runSync(silent: true) }
         }
     }
 
@@ -241,27 +536,40 @@ final class VaultStore: ObservableObject {
     }
 
     func saveEntry(_ input: MobileEntryInput) async throws -> KdbxEntrySecret {
+        guard !isReadOnly else {
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: "数据库为只读模式"])
+        }
         let bridge = ffi
         let saved = try await Task.detached(priority: .userInitiated) {
             try bridge.saveEntry(input)
         }.value
-        try flushBackToDb()
-        await refresh()
+        try persistStaged()
+        revision += 1
         showToast("已保存")
+        if activeDatabase?.isRemote == true {
+            Task { _ = await self.runSync(silent: true) }
+        }
         return saved
     }
 
     func deleteEntry(uuid: String) async {
+        guard !isReadOnly else {
+            showToast("数据库为只读模式")
+            return
+        }
         let bridge = ffi
         do {
             try await Task.detached(priority: .userInitiated) {
                 try bridge.deleteEntry(uuid: uuid, permanent: false)
             }.value
-            try flushBackToDb()
-            await refresh()
+            try persistStaged()
+            revision += 1
             showToast("已移入回收站")
+            if activeDatabase?.isRemote == true {
+                Task { _ = await self.runSync(silent: true) }
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            showToast(error.localizedDescription)
         }
     }
 
@@ -275,48 +583,52 @@ final class VaultStore: ObservableObject {
             if !res.reachable {
                 return "无法访问目标"
             }
-            return res.remote_exists ? "连接正常，远端文件已存在" : "连接正常，首次同步将上传"
+            return res.remote_exists ? "连接正常，远端文件已存在" : "连接正常，远端文件尚未创建"
         } catch {
             return error.localizedDescription
         }
     }
 
-    func saveAndSync(_ config: SyncConfig) async -> String {
-        syncConfig = config
-        keyStore.saveSyncConfig(config)
-        guard unlocked else {
-            return "已保存配置"
+    func runSync(silent: Bool = false) async -> String {
+        guard !isReadOnly else {
+            return "数据库为只读模式"
         }
-        return await runSync()
-    }
-
-    func runSync() async -> String {
-        guard syncConfig.kind != "none" else {
-            return "未启用远程同步"
+        guard let db = activeDatabase, db.isRemote,
+              let config = keyStore.loadSyncConfig(databaseId: db.id) else {
+            return "未配置远程连接"
         }
-        let json = syncConfig.toTargetJson()
-        let etag = UserDefaults.standard.string(forKey: etagKey)
+        let json = config.toTargetJson()
+        let etag = db.lastEtag
         let bridge = ffi
         do {
             let res = try await Task.detached(priority: .userInitiated) {
                 try bridge.sync(targetJson: json, lastEtag: etag)
             }.value
-            if let nextEtag = res.etag {
-                UserDefaults.standard.set(nextEtag, forKey: etagKey)
+            if let nextEtag = res.etag, let idx = databases.firstIndex(where: { $0.id == db.id }) {
+                databases[idx].lastEtag = nextEtag
+                if activeDatabase?.id == db.id {
+                    activeDatabase = databases[idx]
+                }
+                persistDatabases()
             }
-            try flushBackToDb()
-            await refresh()
-            showToast("同步完成")
-            return "\(res.action) · 新增 \(res.entries_added) 更新 \(res.entries_updated) 删除 \(res.entries_deleted)"
+            try persistStaged()
+            revision += 1
+            if !silent {
+                showToast("同步完成")
+            }
+            return "同步完成"
         } catch {
+            if !silent {
+                showToast("同步失败")
+            }
             return error.localizedDescription
         }
     }
 
     func lock() {
-        unlocked = false
-        entries = []
-        groups = []
+        activeDatabase = nil
+        isReadOnly = false
+        navPath.removeAll()
         ffi.lock()
         wipeStaged()
     }
@@ -325,7 +637,7 @@ final class VaultStore: ObservableObject {
         if phase == .background {
             backgroundedAt = Date()
         } else if phase == .active {
-            if unlocked, let since = backgroundedAt, Date().timeIntervalSince(since) > 60 {
+            if activeDatabase != nil, let since = backgroundedAt, Date().timeIntervalSince(since) > 60 {
                 lock()
             }
             backgroundedAt = nil
@@ -358,10 +670,16 @@ struct WirePassMobileApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                if store.unlocked {
-                    VaultListView(store: store)
-                } else {
-                    UnlockView(store: store)
+                NavigationStack(path: $store.navPath) {
+                    DatabasesView(store: store)
+                        .navigationDestination(for: VaultRoute.self) { route in
+                            switch route {
+                            case .folder(let id, let title, let isRoot):
+                                GroupBrowserView(store: store, groupId: id, title: title, isRoot: isRoot)
+                            case .entry(let id, let title):
+                                EntryDetailView(store: store, entryId: id, title: title)
+                            }
+                        }
                 }
 
                 if scenePhase != .active {
@@ -395,231 +713,90 @@ struct WirePassMobileApp: App {
     }
 }
 
-struct UnlockView: View {
+struct DatabasesView: View {
     @ObservedObject var store: VaultStore
     @State private var pickingDb = false
-    @State private var pickingKey = false
     @State private var showingCreate = false
-    @State private var showingSync = false
-    @State private var masterPassword = ""
-    @State private var newDbName = "WirePass"
-    @State private var newDbPass = ""
-    @State private var newDbConfirm = ""
+    @State private var showingAddRemote = false
+    @State private var pendingUnlock: SavedDatabase?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: "lock.shield.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.blue)
-                        Text(store.dbUrl?.lastPathComponent ?? "未选择数据库")
-                            .font(.headline)
-                            .lineLimit(1)
-                    }
-                    .padding(.vertical, 4)
-
-                    Button("选择数据库") { pickingDb = true }
-                    Button("新建数据库") {
-                        newDbName = "WirePass"
-                        newDbPass = ""
-                        newDbConfirm = ""
-                        showingCreate = true
-                    }
-                }
-
-                Section("密钥文件") {
-                    if let key = store.keyUrl {
-                        HStack {
-                            Text(key.lastPathComponent)
-                                .font(.footnote.monospaced())
-                                .lineLimit(1)
-                            Spacer()
-                            Button("清除", role: .destructive) { store.clearKey() }
-                        }
-                    } else {
-                        Button("选择密钥文件") { pickingKey = true }
-                    }
-                }
-
-                Section {
-                    if store.dbUrl != nil && store.hasQuickUnlock {
-                        Button {
-                            Task { await store.unlockWithBiometrics() }
-                        } label: {
-                            Label("面容 / 触控 ID 解锁", systemImage: "faceid")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(store.busy)
-                    }
-
-                    SecureField("主密码", text: $masterPassword)
-                        .submitLabel(.go)
-                        .onSubmit { submitUnlock() }
-
-                    Button {
-                        submitUnlock()
+        Group {
+            if store.databases.isEmpty {
+                ContentUnavailableView {
+                    Label("没有数据库", systemImage: "lock.shield.fill")
+                } actions: {
+                    Menu {
+                        addMenuItems
                     } label: {
-                        Text(store.busy ? "正在解锁…" : "解锁")
-                            .frame(maxWidth: .infinity)
+                        Label("添加数据库", systemImage: "plus")
+                            .padding(.horizontal, 8)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(store.busy || store.dbUrl == nil || (masterPassword.isEmpty && store.keyUrl == nil))
                 }
-
-                if let err = store.errorMessage {
+            } else {
+                List {
                     Section {
-                        Text(err)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                }
-            }
-            .navigationTitle("WirePass")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingSync = true
-                    } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                    }
-                    .accessibilityLabel("远程同步")
-                }
-            }
-            .fileImporter(isPresented: $pickingDb, allowedContentTypes: [.data], allowsMultipleSelection: false) { res in
-                if case .success(let urls) = res, let first = urls.first {
-                    store.selectDb(first)
-                }
-            }
-            .fileImporter(isPresented: $pickingKey, allowedContentTypes: [.data], allowsMultipleSelection: false) { res in
-                if case .success(let urls) = res, let first = urls.first {
-                    store.selectKey(first)
-                }
-            }
-            .sheet(isPresented: $showingCreate) {
-                NavigationStack {
-                    Form {
-                        TextField("数据库名称", text: $newDbName)
-                        SecureField("主密码", text: $newDbPass)
-                        SecureField("确认主密码", text: $newDbConfirm)
-                    }
-                    .navigationTitle("新建数据库")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { showingCreate = false }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("创建") {
-                                guard newDbPass.count >= 8 else {
-                                    store.errorMessage = "主密码至少 8 位"
-                                    return
+                        ForEach(store.databases) { db in
+                            Button {
+                                if store.activeDatabase?.id == db.id {
+                                    store.openBrowserRoot(for: db)
+                                } else {
+                                    pendingUnlock = db
                                 }
-                                guard newDbPass == newDbConfirm else {
-                                    store.errorMessage = "两次输入不一致"
-                                    return
+                            } label: {
+                                HStack(spacing: 14) {
+                                    Image(systemName: db.iconName)
+                                        .font(.title3)
+                                        .foregroundStyle(db.isRemote ? .cyan : .blue)
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(db.name)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(db.sourceLabel)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if store.activeDatabase?.id == db.id {
+                                        if store.isReadOnly {
+                                            Text("只读")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.orange.opacity(0.18), in: Capsule())
+                                                .foregroundStyle(.orange)
+                                        }
+                                        Image(systemName: "lock.open.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Image(systemName: "lock.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
                                 }
-                                let pw = newDbPass
-                                let name = newDbName
-                                newDbPass = ""
-                                newDbConfirm = ""
-                                showingCreate = false
-                                Task { await store.createNewDb(name: name, password: pw) }
+                                .padding(.vertical, 4)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button("移除", role: .destructive) {
+                                    store.removeDatabase(db)
+                                }
                             }
                         }
                     }
                 }
-            }
-            .sheet(isPresented: $showingSync) {
-                SyncSettingsView(
-                    config: $store.syncConfig,
-                    isUnlocked: false,
-                    onTest: { await store.testSync($0) },
-                    onSaveAndSync: { await store.saveAndSync($0) }
-                )
+                .listStyle(.insetGrouped)
             }
         }
-    }
-
-    private func submitUnlock() {
-        let pw = masterPassword
-        masterPassword = ""
-        Task { await store.unlock(password: pw) }
-    }
-}
-
-struct VaultListView: View {
-    @ObservedObject var store: VaultStore
-    @State private var searchText = ""
-    @State private var selectedGroup = ""
-    @State private var showingEditor = false
-    @State private var showingSync = false
-
-    private var filtered: [KdbxEntrySummary] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.entries.filter { item in
-            let gOk = selectedGroup.isEmpty || item.group.hasSuffix(selectedGroup)
-            let qOk = q.isEmpty
-                || item.title.lowercased().contains(q)
-                || item.username.lowercased().contains(q)
-                || item.url.lowercased().contains(q)
-            return gOk && qOk
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if !store.groups.isEmpty {
-                    Section {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                groupChip(title: "全部", value: "")
-                                ForEach(store.groups) { g in
-                                    groupChip(title: g.name, value: g.name)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                    }
-                }
-
-                if filtered.isEmpty {
-                    ContentUnavailableView("暂无条目", systemImage: "key.fill")
-                } else {
-                    ForEach(filtered) { item in
-                        NavigationLink {
-                            EntryDetailView(store: store, entryId: item.id, title: item.title)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.title)
-                                        .font(.body.weight(.semibold))
-                                    Text(item.username.isEmpty ? (item.url.isEmpty ? item.group : item.url) : item.username)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                if item.has_totp {
-                                    Text("2FA")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.green.opacity(0.18), in: Capsule())
-                                        .foregroundStyle(.green)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .searchable(text: $searchText, prompt: "搜索")
-            .navigationTitle(store.dbName)
-            .toolbar {
+        .navigationTitle("WirePass")
+        .toolbar {
+            if store.activeDatabase != nil {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         store.lock()
@@ -628,53 +805,570 @@ struct VaultListView: View {
                     }
                     .accessibilityLabel("锁定")
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showingSync = true
-                    } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                    }
-                    .accessibilityLabel("同步")
-
-                    Button {
-                        showingEditor = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("新建条目")
-                }
             }
-            .refreshable {
-                if store.syncConfig.kind != "none" {
-                    _ = await store.runSync()
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    addMenuItems
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("添加数据库")
+            }
+        }
+        .fileImporter(isPresented: $pickingDb, allowedContentTypes: [.item], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let first = urls.first {
+                let added = store.addFileDatabase(first)
+                if store.activeDatabase?.id == added.id {
+                    store.openBrowserRoot(for: added)
                 } else {
-                    await store.refresh()
+                    pendingUnlock = added
                 }
             }
-            .sheet(isPresented: $showingEditor) {
-                EntryEditorView(store: store, existing: nil, defaultGroup: selectedGroup.isEmpty ? "日常网站" : selectedGroup)
+        }
+        .sheet(isPresented: $showingCreate) {
+            CreateDatabaseSheet(store: store)
+        }
+        .sheet(isPresented: $showingAddRemote) {
+            SyncSettingsView(
+                title: "连接远程",
+                showNameField: true,
+                saveLabel: "添加",
+                onTest: { await store.testSync($0) },
+                onSave: { name, config in
+                    let added = store.addRemoteDatabase(name: name, config: config)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        pendingUnlock = added
+                    }
+                    return nil
+                }
+            )
+        }
+        .sheet(item: $pendingUnlock) { db in
+            UnlockDatabaseSheet(store: store, databaseId: db.id)
+        }
+    }
+
+    @ViewBuilder
+    private var addMenuItems: some View {
+        Button {
+            pickingDb = true
+        } label: {
+            Label("打开文件", systemImage: "folder")
+        }
+        Button {
+            showingCreate = true
+        } label: {
+            Label("新建数据库", systemImage: "doc.badge.plus")
+        }
+        Button {
+            showingAddRemote = true
+        } label: {
+            Label("连接远程", systemImage: "cloud")
+        }
+    }
+}
+
+struct CreateDatabaseSheet: View {
+    @ObservedObject var store: VaultStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = "WirePass"
+    @State private var password = ""
+    @State private var confirm = ""
+    @State private var busy = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("名称", text: $name)
+                }
+                Section {
+                    SecureField("主密码", text: $password)
+                    SecureField("确认主密码", text: $confirm)
+                }
+                if let err = errorMessage {
+                    Section {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
-            .sheet(isPresented: $showingSync) {
-                SyncSettingsView(
-                    config: $store.syncConfig,
-                    isUnlocked: true,
-                    onTest: { await store.testSync($0) },
-                    onSaveAndSync: { await store.saveAndSync($0) }
-                )
+            .navigationTitle("新建数据库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("创建") {
+                        guard password.count >= 8 else {
+                            errorMessage = "主密码至少 8 位"
+                            return
+                        }
+                        guard password == confirm else {
+                            errorMessage = "两次输入不一致"
+                            return
+                        }
+                        busy = true
+                        errorMessage = nil
+                        let pw = password
+                        let dbName = name
+                        Task {
+                            do {
+                                _ = try await store.createNewDb(name: dbName, password: pw)
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                                busy = false
+                            }
+                        }
+                    }
+                    .disabled(busy)
+                }
+            }
+        }
+    }
+}
+
+struct UnlockDatabaseSheet: View {
+    @ObservedObject var store: VaultStore
+    let databaseId: String
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var masterPassword = ""
+    @State private var readOnly = false
+    @State private var busy = false
+    @State private var errorMessage: String?
+    @State private var pickingKey = false
+    @State private var didAutoPrompt = false
+    @FocusState private var passwordFocused: Bool
+
+    private var database: SavedDatabase? {
+        store.database(byId: databaseId)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let db = database {
+                    Section {
+                        HStack(spacing: 14) {
+                            Image(systemName: db.iconName)
+                                .font(.system(size: 32))
+                                .foregroundStyle(db.isRemote ? .cyan : .blue)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(db.name)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                Text(db.sourceLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    Section {
+                        SecureField("主密码", text: $masterPassword)
+                            .focused($passwordFocused)
+                            .submitLabel(.go)
+                            .onSubmit { submitPassword(db) }
+
+                        Button {
+                            submitPassword(db)
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if busy {
+                                    ProgressView()
+                                        .padding(.trailing, 6)
+                                }
+                                Text(busy ? "正在解锁…" : "解锁")
+                                    .fontWeight(.semibold)
+                                Spacer()
+                            }
+                        }
+                        .disabled(busy || (masterPassword.isEmpty && db.keyfileBookmarkData == nil))
+                    }
+
+                    if store.canBiometricUnlock(db) {
+                        Section {
+                            Button {
+                                Task { await attemptBiometric(db) }
+                            } label: {
+                                Label(store.biometricLabel, systemImage: store.biometricIconName)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .disabled(busy)
+                        }
+                    }
+
+                    Section {
+                        Toggle("只读打开", isOn: $readOnly)
+                            .onChange(of: readOnly) { _, next in
+                                store.setPreferReadOnly(next, for: db.id)
+                            }
+                        if let keyName = db.keyfileName {
+                            HStack {
+                                Label(keyName, systemImage: "key.fill")
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("移除", role: .destructive) {
+                                    _ = store.setKeyfile(nil, for: db.id)
+                                }
+                                .font(.subheadline)
+                            }
+                        } else {
+                            Button {
+                                pickingKey = true
+                            } label: {
+                                Label("密钥文件", systemImage: "key")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if let err = errorMessage {
+                        Section {
+                            Text(err)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("解锁")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .fileImporter(isPresented: $pickingKey, allowedContentTypes: [.item], allowsMultipleSelection: false) { res in
+                if case .success(let urls) = res, let first = urls.first {
+                    _ = store.setKeyfile(first, for: databaseId)
+                }
+            }
+            .task {
+                guard !didAutoPrompt, let db = database else { return }
+                didAutoPrompt = true
+                readOnly = db.preferReadOnly ?? false
+                if store.canBiometricUnlock(db) {
+                    await attemptBiometric(db)
+                } else {
+                    passwordFocused = true
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func submitPassword(_ db: SavedDatabase) {
+        guard !busy, !masterPassword.isEmpty || db.keyfileBookmarkData != nil else { return }
+        let pw = masterPassword
+        let ro = readOnly
+        busy = true
+        errorMessage = nil
+        Task {
+            do {
+                try await store.unlock(database: db, password: pw, readOnly: ro)
+                masterPassword = ""
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                busy = false
             }
         }
     }
 
-    private func groupChip(title: String, value: String) -> some View {
-        let active = selectedGroup == value
-        return Button(title) {
-            selectedGroup = value
+    private func attemptBiometric(_ db: SavedDatabase) async {
+        let ro = readOnly
+        busy = true
+        errorMessage = nil
+        do {
+            try await store.unlockWithBiometrics(database: db, readOnly: ro)
+            dismiss()
+        } catch let err as NSError where err.code == Int(errSecUserCanceled) || err.code == LAError.userCancel.rawValue {
+            busy = false
+            passwordFocused = true
+        } catch {
+            errorMessage = "请使用主密码解锁"
+            busy = false
+            passwordFocused = true
         }
-        .font(.caption.weight(.semibold))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(active ? Color.blue : Color.secondary.opacity(0.2), in: Capsule())
-        .foregroundStyle(.white)
+    }
+}
+
+struct GroupBrowserView: View {
+    @ObservedObject var store: VaultStore
+    let groupId: String?
+    let title: String
+    let isRoot: Bool
+
+    @State private var browseResult: BrowseResult?
+    @State private var searchText = ""
+    @State private var searchResults: [KdbxEntrySummary] = []
+    @State private var loadError: String?
+    @State private var showingNewEntry = false
+    @State private var showingNewFolder = false
+    @State private var newFolderName = ""
+    @State private var showingSyncSettings = false
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var effectiveGroupId: String? {
+        groupId ?? browseResult?.group_id
+    }
+
+    var body: some View {
+        List {
+            if isSearching {
+                if searchResults.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else {
+                    Section {
+                        ForEach(searchResults) { item in
+                            entryRow(item, showGroup: true)
+                        }
+                    }
+                }
+            } else if let result = browseResult {
+                if result.folders.isEmpty && result.entries.isEmpty {
+                    ContentUnavailableView("空文件夹", systemImage: "folder")
+                } else {
+                    if !result.folders.isEmpty {
+                        Section {
+                            ForEach(result.folders) { folder in
+                                NavigationLink(value: VaultRoute.folder(id: folder.id, title: folder.name, isRoot: false)) {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: folder.is_recycle_bin ? "trash.fill" : "folder.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(folder.is_recycle_bin ? Color.secondary : Color.blue)
+                                            .frame(width: 26)
+                                        Text(folder.name)
+                                            .font(.body)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(folder.totalCount)")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+
+                    if !result.entries.isEmpty {
+                        Section {
+                            ForEach(result.entries) { item in
+                                entryRow(item, showGroup: false)
+                            }
+                        }
+                    }
+                }
+            } else if let err = loadError {
+                Text(err)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            } else {
+                HStack {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索")
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if store.isReadOnly {
+                    Text("只读")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.orange)
+                } else {
+                    Menu {
+                        Button {
+                            showingNewEntry = true
+                        } label: {
+                            Label("新建条目", systemImage: "key.fill")
+                        }
+                        Button {
+                            newFolderName = ""
+                            showingNewFolder = true
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("新建")
+                }
+
+                Menu {
+                    if store.activeDatabase?.isRemote == true && !store.isReadOnly {
+                        Button {
+                            Task { _ = await store.runSync() }
+                        } label: {
+                            Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        Button {
+                            showingSyncSettings = true
+                        } label: {
+                            Label("同步设置", systemImage: "gearshape")
+                        }
+                        Divider()
+                    }
+                    Button(role: .destructive) {
+                        store.lock()
+                    } label: {
+                        Label("锁定", systemImage: "lock.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("更多")
+            }
+        }
+        .task(id: "\(groupId ?? "root")-\(store.revision)") {
+            await loadFolder()
+            if isSearching {
+                await runSearch(searchText)
+            }
+        }
+        .onChange(of: searchText) { _, next in
+            Task { await runSearch(next) }
+        }
+        .refreshable {
+            if store.activeDatabase?.isRemote == true && !store.isReadOnly {
+                _ = await store.runSync()
+            } else {
+                await loadFolder()
+            }
+        }
+        .sheet(isPresented: $showingNewEntry) {
+            EntryEditorView(store: store, existing: nil, groupId: effectiveGroupId, defaultGroup: title)
+        }
+        .sheet(isPresented: $showingSyncSettings) {
+            if let db = store.activeDatabase {
+                SyncSettingsView(
+                    title: "同步设置",
+                    initialConfig: store.loadSyncConfig(for: db.id),
+                    showNameField: false,
+                    saveLabel: "保存并同步",
+                    onTest: { await store.testSync($0) },
+                    onSave: { _, config in
+                        store.updateRemoteConfig(for: db.id, config: config)
+                        let result = await store.runSync()
+                        return result == "同步完成" ? nil : result
+                    }
+                )
+            }
+        }
+        .alert("新建文件夹", isPresented: $showingNewFolder) {
+            TextField("名称", text: $newFolderName)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                Task {
+                    do {
+                        try await store.createGroup(parentId: effectiveGroupId, name: name)
+                    } catch {
+                        store.showToast(error.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func entryRow(_ item: KdbxEntrySummary, showGroup: Bool) -> some View {
+        NavigationLink(value: VaultRoute.entry(id: item.id, title: item.title)) {
+            HStack(spacing: 12) {
+                Image(systemName: "key.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                    if !item.username.isEmpty || !item.url.isEmpty {
+                        Text(item.username.isEmpty ? item.url : item.username)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if showGroup && !item.group.isEmpty {
+                        Label(displayPath(item.group), systemImage: "folder")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    if let snippet = item.match_snippet, !snippet.isEmpty {
+                        Text(snippet)
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if item.has_totp {
+                    Text("2FA")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.green)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func displayPath(_ raw: String) -> String {
+        let parts = raw.split(separator: "/")
+        if parts.count > 1 {
+            return parts.dropFirst().joined(separator: " / ")
+        }
+        return raw
+    }
+
+    private func loadFolder() async {
+        do {
+            browseResult = try await store.browse(groupId: groupId)
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func runSearch(_ raw: String) async {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchResults = []
+            return
+        }
+        if let hits = try? await store.search(query: trimmed) {
+            if searchText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                searchResults = hits
+            }
+        }
     }
 }
 
@@ -712,17 +1406,19 @@ struct EntryDetailView: View {
                     HStack {
                         Text("密码").foregroundStyle(.secondary)
                         Spacer()
-                        Text(revealPassword ? d.password : "••••••••••••")
-                            .font(.body.monospaced())
-                            .lineLimit(1)
-                        Button { revealPassword.toggle() } label: {
-                            Image(systemName: revealPassword ? "eye.slash" : "eye")
+                        if !d.password.isEmpty {
+                            Text(revealPassword ? d.password : String(repeating: "•", count: d.password.count))
+                                .font(.body.monospaced())
+                                .lineLimit(1)
+                            Button { revealPassword.toggle() } label: {
+                                Image(systemName: revealPassword ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                            Button { store.copySensitive(d.password, label: "已复制密码") } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        .buttonStyle(.borderless)
-                        Button { store.copySensitive(d.password, label: "已复制密码") } label: {
-                            Image(systemName: "doc.on.doc")
-                        }
-                        .buttonStyle(.borderless)
                     }
 
                     if let code = totpCode {
@@ -777,11 +1473,13 @@ struct EntryDetailView: View {
                     }
                 }
 
-                Section {
-                    Button("删除条目", role: .destructive) {
-                        Task {
-                            await store.deleteEntry(uuid: d.id)
-                            dismiss()
+                if !store.isReadOnly {
+                    Section {
+                        Button("删除条目", role: .destructive) {
+                            Task {
+                                await store.deleteEntry(uuid: d.id)
+                                dismiss()
+                            }
                         }
                     }
                 }
@@ -794,7 +1492,7 @@ struct EntryDetailView: View {
         .navigationTitle(detail?.title ?? title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if detail != nil {
+            if detail != nil && !store.isReadOnly {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("编辑") { showingEdit = true }
                 }
@@ -811,7 +1509,7 @@ struct EntryDetailView: View {
         }
         .sheet(isPresented: $showingEdit, onDismiss: { Task { await reload() } }) {
             if let d = detail {
-                EntryEditorView(store: store, existing: d, defaultGroup: d.group)
+                EntryEditorView(store: store, existing: d, groupId: nil, defaultGroup: d.group)
             }
         }
     }
@@ -845,11 +1543,11 @@ struct EntryDetailView: View {
 struct EntryEditorView: View {
     @ObservedObject var store: VaultStore
     let existing: KdbxEntrySecret?
+    let groupId: String?
     let defaultGroup: String
 
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
-    @State private var group = "日常网站"
     @State private var username = ""
     @State private var password = ""
     @State private var url = ""
@@ -861,7 +1559,6 @@ struct EntryEditorView: View {
         NavigationStack {
             Form {
                 TextField("标题", text: $title)
-                TextField("分组", text: $group)
                 TextField("账号", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -902,7 +1599,8 @@ struct EntryEditorView: View {
                     Button("保存") {
                         let input = MobileEntryInput(
                             id: existing?.id,
-                            group: group.isEmpty ? "日常网站" : group,
+                            group_id: existing == nil ? groupId : nil,
+                            group: existing == nil && groupId == nil ? defaultGroup : nil,
                             title: title,
                             username: username,
                             password: password,
@@ -919,19 +1617,17 @@ struct EntryEditorView: View {
                             }
                         }
                     }
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .onAppear {
                 if let e = existing {
                     title = e.title
-                    group = e.group.split(separator: "/").last.map(String.init) ?? defaultGroup
                     username = e.username
                     password = e.password
                     url = e.url
                     totpSecret = e.totp_secret ?? ""
                     notes = e.notes
-                } else {
-                    group = defaultGroup
                 }
             }
         }

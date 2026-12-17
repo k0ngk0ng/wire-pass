@@ -25,13 +25,15 @@ import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -45,7 +47,56 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
+
+data class SavedDb(
+    val id: String,
+    var name: String,
+    var sourceKind: String,
+    var sourceLabel: String,
+    var dbUri: String?,
+    var keyUri: String?,
+    var keyName: String?,
+    var lastEtag: String?,
+    var preferReadOnly: Boolean
+) {
+    val isRemote: Boolean get() = sourceKind != "file"
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("sourceKind", sourceKind)
+        put("sourceLabel", sourceLabel)
+        put("dbUri", dbUri ?: JSONObject.NULL)
+        put("keyUri", keyUri ?: JSONObject.NULL)
+        put("keyName", keyName ?: JSONObject.NULL)
+        put("lastEtag", lastEtag ?: JSONObject.NULL)
+        put("preferReadOnly", preferReadOnly)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): SavedDb = SavedDb(
+            id = obj.optString("id").ifEmpty { UUID.randomUUID().toString() },
+            name = obj.optString("name").ifEmpty { "WirePass" },
+            sourceKind = obj.optString("sourceKind").ifEmpty { "file" },
+            sourceLabel = obj.optString("sourceLabel").ifEmpty { "文件" },
+            dbUri = obj.optString("dbUri", "").takeIf { it.isNotEmpty() && !obj.isNull("dbUri") },
+            keyUri = obj.optString("keyUri", "").takeIf { it.isNotEmpty() && !obj.isNull("keyUri") },
+            keyName = obj.optString("keyName", "").takeIf { it.isNotEmpty() && !obj.isNull("keyName") },
+            lastEtag = obj.optString("lastEtag", "").takeIf { it.isNotEmpty() && !obj.isNull("lastEtag") },
+            preferReadOnly = obj.optBoolean("preferReadOnly", false)
+        )
+    }
+}
+
+data class FolderRow(
+    val id: String,
+    val name: String,
+    val entryCount: Int,
+    val folderCount: Int,
+    val isRecycleBin: Boolean
+)
 
 data class EntryRow(
     val id: String,
@@ -53,8 +104,15 @@ data class EntryRow(
     val username: String,
     val url: String,
     val group: String,
-    val hasTotp: Boolean
+    val hasTotp: Boolean,
+    val matchSnippet: String
 )
+
+enum class ScreenMode {
+    DATABASES,
+    UNLOCK,
+    BROWSER
+}
 
 class MainActivity : AppCompatActivity() {
     private val bgColor = Color.parseColor("#0B0F17")
@@ -64,7 +122,9 @@ class MainActivity : AppCompatActivity() {
     private val textColor = Color.parseColor("#EEF3FB")
     private val mutedColor = Color.parseColor("#8C9BB5")
     private val accentColor = Color.parseColor("#3B82F6")
+    private val cyanColor = Color.parseColor("#06B6D4")
     private val okColor = Color.parseColor("#10B981")
+    private val warnColor = Color.parseColor("#F59E0B")
 
     private val worker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -72,17 +132,27 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("wirepass_prefs", Context.MODE_PRIVATE) }
     private val activeDbFile by lazy { File(cacheDir, "active.kdbx") }
-    private val localKeyFile by lazy { File(filesDir, "local.keyx") }
+    private val stagedKeyFile by lazy { File(cacheDir, "active.keyx") }
 
-    private var dbUri: Uri? = null
-    private var keyUri: Uri? = null
-    private var unlocked = false
-    private var dbName = "WirePass"
+    private val databases = mutableListOf<SavedDb>()
+    private var screenMode = ScreenMode.DATABASES
+    private var selectedDbId: String? = null
+    private var activeDbId: String? = null
+    private var isReadOnly = false
     private var pendingCompositeKey: String? = null
-    private var allEntries: List<EntryRow> = emptyList()
-    private var groups: List<String> = emptyList()
-    private var selectedGroup = ""
+    private var pendingKeyForDbId: String? = null
+    private var autoPromptedDbId: String? = null
+    private var unlockReadOnly = false
+
+    private val folderStack = mutableListOf<Pair<String?, String>>()
+    private var currentGroupId: String? = null
+    private var currentFolders: List<FolderRow> = emptyList()
+    private var currentEntries: List<EntryRow> = emptyList()
+    private var searchResults: List<EntryRow> = emptyList()
     private var searchQuery = ""
+    private var listHolderRef: LinearLayout? = null
+    private var searchSeq = 0
+
     private var backgroundedAt = 0L
     private var lastCopiedHash: String? = null
     private var clearClipRunnable: Runnable? = null
@@ -93,10 +163,8 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
                 takePersistable(uri)
-                dbUri = uri
-                prefs.edit().putString("db_uri", uri.toString()).apply()
-                clearQuickUnlock()
-                render()
+                val added = addFileDatabase(uri)
+                openDatabaseTarget(added)
             }
         }
 
@@ -110,11 +178,16 @@ class MainActivity : AppCompatActivity() {
 
     private val pickKeyLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
+            val targetId = pendingKeyForDbId
+            if (uri != null && targetId != null) {
                 takePersistable(uri)
-                keyUri = uri
-                prefs.edit().putString("key_uri", uri.toString()).apply()
-                render()
+                val db = databases.firstOrNull { it.id == targetId }
+                if (db != null) {
+                    db.keyUri = uri.toString()
+                    db.keyName = displayNameOf(uri)
+                    persistDatabases()
+                    render()
+                }
             }
         }
 
@@ -124,14 +197,42 @@ class MainActivity : AppCompatActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
-        prefs.getString("db_uri", null)?.let { dbUri = Uri.parse(it) }
-        prefs.getString("key_uri", null)?.let { keyUri = Uri.parse(it) }
+        loadDatabases()
+        migrateLegacyIfNeeded()
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bgColor)
         }
         setContentView(rootContainer)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when (screenMode) {
+                    ScreenMode.BROWSER -> {
+                        if (searchQuery.isNotEmpty()) {
+                            searchQuery = ""
+                            render()
+                            loadCurrentFolder()
+                        } else if (folderStack.size > 1) {
+                            folderStack.removeAt(folderStack.lastIndex)
+                            render()
+                            loadCurrentFolder()
+                        } else {
+                            screenMode = ScreenMode.DATABASES
+                            render()
+                        }
+                    }
+                    ScreenMode.UNLOCK -> {
+                        screenMode = ScreenMode.DATABASES
+                        autoPromptedDbId = null
+                        render()
+                    }
+                    ScreenMode.DATABASES -> finish()
+                }
+            }
+        })
+
         render()
     }
 
@@ -142,8 +243,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (unlocked && backgroundedAt > 0L && System.currentTimeMillis() - backgroundedAt > 60_000L) {
+        if (activeDbId != null && backgroundedAt > 0L && System.currentTimeMillis() - backgroundedAt > 60_000L) {
             lockVault(silent = true)
+            render()
         }
     }
 
@@ -153,6 +255,138 @@ class MainActivity : AppCompatActivity() {
             lockVault(silent = true)
         }
         worker.shutdown()
+    }
+
+    private fun remoteCacheFile(databaseId: String): File = File(filesDir, "remote-$databaseId.kdbx")
+
+    private fun loadDatabases() {
+        databases.clear()
+        val raw = prefs.getString("wp_databases_v2", null) ?: return
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                databases.add(SavedDb.fromJson(obj))
+            }
+        }
+    }
+
+    private fun persistDatabases() {
+        val arr = JSONArray()
+        for (db in databases) {
+            arr.put(db.toJson())
+        }
+        prefs.edit().putString("wp_databases_v2", arr.toString()).apply()
+    }
+
+    private fun migrateLegacyIfNeeded() {
+        if (databases.isNotEmpty()) return
+        val legacyDb = prefs.getString("db_uri", null) ?: return
+        val uri = Uri.parse(legacyDb)
+        val rawName = displayNameOf(uri)
+        val cleanName = rawName.removeSuffix(".kdbx").ifBlank { "WirePass" }
+        val legacyKey = prefs.getString("key_uri", null)
+        val keyName = legacyKey?.let { displayNameOf(Uri.parse(it)) }
+        databases.add(
+            SavedDb(
+                id = UUID.randomUUID().toString(),
+                name = cleanName,
+                sourceKind = "file",
+                sourceLabel = inferSourceLabel(uri),
+                dbUri = legacyDb,
+                keyUri = legacyKey,
+                keyName = keyName,
+                lastEtag = null,
+                preferReadOnly = false
+            )
+        )
+        persistDatabases()
+        prefs.edit().remove("db_uri").remove("key_uri").apply()
+    }
+
+    private fun inferSourceLabel(uri: Uri): String {
+        val auth = uri.authority.orEmpty().lowercase()
+        val text = uri.toString().lowercase()
+        return when {
+            auth.contains("onedrive") || auth.contains("skydrive") || text.contains("onedrive") -> "OneDrive"
+            auth.contains("google") || text.contains("googledrive") -> "Google Drive"
+            auth.contains("dropbox") -> "Dropbox"
+            auth.contains("nextcloud") -> "Nextcloud"
+            auth.contains("synology") -> "Synology Drive"
+            auth.contains("externalstorage") -> "本机"
+            else -> "文件"
+        }
+    }
+
+    private fun providerLabel(kind: String): String = when (kind) {
+        "webdav" -> "WebDAV"
+        "s3" -> "S3"
+        "onedrive" -> "OneDrive"
+        "google_drive" -> "Google Drive"
+        "dropbox" -> "Dropbox"
+        else -> kind
+    }
+
+    private fun activeDb(): SavedDb? = activeDbId?.let { id -> databases.firstOrNull { it.id == id } }
+
+    private fun selectedDb(): SavedDb? = selectedDbId?.let { id -> databases.firstOrNull { it.id == id } }
+
+    private fun addFileDatabase(uri: Uri): SavedDb {
+        val uriStr = uri.toString()
+        val name = displayNameOf(uri).replace(Regex("\\.kdbx$", RegexOption.IGNORE_CASE), "").ifBlank { "WirePass" }
+        val label = inferSourceLabel(uri)
+        val existing = databases.firstOrNull { !it.isRemote && it.dbUri == uriStr }
+        if (existing != null) {
+            existing.name = name
+            existing.sourceLabel = label
+            persistDatabases()
+            return existing
+        }
+        val created = SavedDb(
+            id = UUID.randomUUID().toString(),
+            name = name,
+            sourceKind = "file",
+            sourceLabel = label,
+            dbUri = uriStr,
+            keyUri = null,
+            keyName = null,
+            lastEtag = null,
+            preferReadOnly = false
+        )
+        databases.add(created)
+        persistDatabases()
+        return created
+    }
+
+    private fun removeDatabase(db: SavedDb) {
+        if (activeDbId == db.id) {
+            lockVault(silent = true)
+        }
+        clearQuickUnlock(db.id)
+        prefs.edit().remove("sync_cfg_${db.id}").apply()
+        val cache = remoteCacheFile(db.id)
+        if (cache.exists()) cache.delete()
+        databases.removeAll { it.id == db.id }
+        persistDatabases()
+        if (selectedDbId == db.id) {
+            selectedDbId = null
+            screenMode = ScreenMode.DATABASES
+        }
+        render()
+    }
+
+    private fun openDatabaseTarget(db: SavedDb) {
+        if (activeDbId == db.id) {
+            screenMode = ScreenMode.BROWSER
+            render()
+            loadCurrentFolder()
+        } else {
+            selectedDbId = db.id
+            unlockReadOnly = db.preferReadOnly
+            autoPromptedDbId = null
+            screenMode = ScreenMode.UNLOCK
+            render()
+        }
     }
 
     private fun takePersistable(uri: Uri) {
@@ -178,37 +412,60 @@ class MainActivity : AppCompatActivity() {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "WirePass.kdbx"
     }
 
-    private fun stageInputFiles(): Pair<File, File?> {
-        val uri = dbUri ?: throw IllegalStateException("请先选择数据库")
-        contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(activeDbFile).use { output -> input.copyTo(output) }
-        } ?: throw IllegalStateException("无法读取数据库文件")
-
-        val stagedKey = keyUri?.let { ku ->
-            contentResolver.openInputStream(ku)?.use { input ->
-                FileOutputStream(localKeyFile).use { output -> input.copyTo(output) }
+    private fun stageInputFiles(db: SavedDb): Pair<File, File?> {
+        if (db.isRemote) {
+            val cache = remoteCacheFile(db.id)
+            if (cache.exists()) {
+                FileInputStream(cache).use { input ->
+                    FileOutputStream(activeDbFile).use { output -> input.copyTo(output) }
+                }
+            } else if (activeDbFile.exists()) {
+                activeDbFile.delete()
             }
-            localKeyFile
+        } else {
+            val uriStr = db.dbUri ?: throw IllegalStateException("无法读取数据库文件")
+            val uri = Uri.parse(uriStr)
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(activeDbFile).use { output -> input.copyTo(output) }
+            } ?: throw IllegalStateException("无法读取数据库文件")
+        }
+
+        val stagedKey = db.keyUri?.let { kuStr ->
+            val ku = Uri.parse(kuStr)
+            contentResolver.openInputStream(ku)?.use { input ->
+                FileOutputStream(stagedKeyFile).use { output -> input.copyTo(output) }
+            } ?: throw IllegalStateException("无法读取密钥文件")
+            stagedKeyFile
         }
         return Pair(activeDbFile, stagedKey)
     }
 
-    private fun flushDbToSaf() {
-        val uri = dbUri ?: return
-        if (!activeDbFile.exists()) return
-        contentResolver.openOutputStream(uri, "wt")?.use { output ->
+    private fun flushDb(db: SavedDb? = activeDb()) {
+        if (isReadOnly || db == null || !activeDbFile.exists()) return
+        if (db.isRemote) {
+            val cache = remoteCacheFile(db.id)
+            FileInputStream(activeDbFile).use { input ->
+                FileOutputStream(cache).use { output -> input.copyTo(output) }
+            }
+            return
+        }
+        val uriStr = db.dbUri ?: return
+        contentResolver.openOutputStream(Uri.parse(uriStr), "wt")?.use { output ->
             FileInputStream(activeDbFile).use { input -> input.copyTo(output) }
         }
     }
 
     private fun wipeStagedFiles() {
-        if (activeDbFile.exists()) {
-            activeDbFile.delete()
-        }
+        if (activeDbFile.exists()) activeDbFile.delete()
+        if (stagedKeyFile.exists()) stagedKeyFile.delete()
         val oldBackup = File(cacheDir, "active.old.kdbx")
-        if (oldBackup.exists()) {
-            oldBackup.delete()
-        }
+        if (oldBackup.exists()) oldBackup.delete()
+    }
+
+    private fun maskPassword(pw: String): String {
+        if (pw.isEmpty()) return ""
+        val count = pw.codePointCount(0, pw.length)
+        return "•".repeat(count)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -227,8 +484,12 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(textColor)
             textSize = 14f
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
             background = roundedBg(if (primary) accentColor else surface2Color, if (primary) accentColor else borderColor, 10)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             setOnClickListener { onClick() }
         }
     }
@@ -240,7 +501,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textColor)
             setHintTextColor(mutedColor)
             background = roundedBg(surfaceColor, borderColor, 10)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
             inputType = if (password) {
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             } else {
@@ -256,150 +517,328 @@ class MainActivity : AppCompatActivity() {
         ).apply { topMargin = dp(topDp) }
     }
 
+    private fun lpWrap(startDp: Int = 0): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(startDp) }
+    }
+
     private fun toast(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun render() {
+        listHolderRef = null
         rootContainer.removeAllViews()
-        if (unlocked) {
-            renderVault()
-        } else {
-            renderLocked()
+        when (screenMode) {
+            ScreenMode.DATABASES -> renderDatabases()
+            ScreenMode.UNLOCK -> renderUnlock()
+            ScreenMode.BROWSER -> renderBrowser()
         }
     }
 
-    private fun renderLocked() {
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
+    private fun showAddDatabaseMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0, "打开文件")
+        menu.menu.add(0, 2, 1, "新建数据库")
+        if (BuildConfig.SYNC_ENABLED) {
+            menu.menu.add(0, 3, 2, "连接远程")
         }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(24), dp(48), dp(24), dp(36))
-        }
-
-        val title = TextView(this).apply {
-            text = "WirePass"
-            textSize = 28f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(textColor)
-            gravity = Gravity.CENTER
-        }
-        box.addView(title, lpMatchWrap())
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(surfaceColor, borderColor, 16)
-            setPadding(dp(18), dp(20), dp(18), dp(20))
-        }
-
-        val dbLabel = TextView(this).apply {
-            text = if (dbUri != null) displayNameOf(dbUri) else "未选择数据库"
-            setTextColor(if (dbUri != null) textColor else mutedColor)
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-        }
-        card.addView(dbLabel, lpMatchWrap())
-
-        val fileRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val openBtn = makeButton("选择数据库") { pickDbLauncher.launch(arrayOf("*/*")) }
-        val newBtn = makeButton("新建") { createDbLauncher.launch("WirePass.kdbx") }
-        fileRow.addView(
-            openBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
-        )
-        fileRow.addView(
-            newBtn,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        )
-        card.addView(fileRow, lpMatchWrap(12))
-
-        val keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val keyBtn = makeButton(if (keyUri != null) "密钥：${displayNameOf(keyUri)}" else "密钥文件") {
-            pickKeyLauncher.launch(arrayOf("*/*"))
-        }
-        keyRow.addView(keyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        if (keyUri != null) {
-            val clearKey = makeButton("清除") {
-                keyUri = null
-                prefs.edit().remove("key_uri").apply()
-                render()
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> pickDbLauncher.launch(arrayOf("*/*"))
+                2 -> createDbLauncher.launch("WirePass.kdbx")
+                3 -> showRemoteDialog(null)
             }
-            keyRow.addView(
-                clearKey,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                    .apply { marginStart = dp(8) }
-            )
+            true
         }
-        card.addView(keyRow, lpMatchWrap(10))
-
-        if (dbUri != null && hasQuickUnlock() && canUseBiometrics()) {
-            val bioBtn = makeButton("生物识别解锁", primary = true) { triggerBiometricUnlock() }
-            card.addView(bioBtn, lpMatchWrap(16))
-        }
-
-        val passInput = makeInput("主密码", password = true)
-        card.addView(passInput, lpMatchWrap(14))
-
-        val unlockBtn = makeButton("解锁", primary = !(hasQuickUnlock() && canUseBiometrics())) {
-            val pw = passInput.text.toString()
-            if (dbUri == null) {
-                toast("请先选择数据库")
-                return@makeButton
-            }
-            if (pw.isEmpty() && keyUri == null) {
-                toast("请输入主密码")
-                return@makeButton
-            }
-            passInput.text.clear()
-            unlockWithPassword(pw)
-        }
-        card.addView(unlockBtn, lpMatchWrap(12))
-
-        box.addView(card, lpMatchWrap(24))
-        scroll.addView(box)
-        rootContainer.addView(
-            scroll,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
-        )
+        menu.show()
     }
 
-    private fun renderVault() {
+    private fun renderDatabases() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(18), dp(16), dp(10))
+            setPadding(dp(18), dp(20), dp(18), dp(12))
         }
         val title = TextView(this).apply {
-            text = dbName
-            textSize = 20f
+            text = "WirePass"
+            textSize = 24f
             setTypeface(null, Typeface.BOLD)
             setTextColor(textColor)
         }
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        if (BuildConfig.SYNC_ENABLED) {
-            header.addView(makeButton("同步") { showSyncDialog() }.apply {
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-            })
+        if (activeDbId != null) {
+            header.addView(makeButton("锁定") { lockVault(silent = false) })
         }
-        if (pendingCompositeKey != null && !hasQuickUnlock() && canUseBiometrics()) {
-            header.addView(makeButton("指纹") { triggerBiometricEnroll() }.apply {
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(6)
-            })
+        val addBtn = makeButton("+", primary = true) {}
+        addBtn.setOnClickListener { showAddDatabaseMenu(addBtn) }
+        header.addView(addBtn, lpWrap(8))
+        rootContainer.addView(header, lpMatchWrap())
+
+        if (databases.isEmpty()) {
+            val emptyBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(32), dp(32), dp(32), dp(32))
+            }
+            emptyBox.addView(TextView(this).apply {
+                text = "没有数据库"
+                textSize = 18f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(textColor)
+                gravity = Gravity.CENTER
+            }, lpMatchWrap())
+            val cta = makeButton("添加数据库", primary = true) {}
+            cta.setOnClickListener { showAddDatabaseMenu(cta) }
+            emptyBox.addView(cta, lpWrap(0).apply { topMargin = dp(18) })
+            rootContainer.addView(
+                emptyBox,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+            return
         }
-        header.addView(makeButton("新建", primary = true) { showEntryEditor(null) }.apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(6)
+
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(24))
+        }
+        for (db in databases) {
+            val isOpen = activeDbId == db.id
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(surfaceColor, if (isOpen) okColor else borderColor, 12)
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+                setOnClickListener { openDatabaseTarget(db) }
+                setOnLongClickListener {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle(db.name)
+                        .setItems(arrayOf("从列表移除")) { _, _ -> removeDatabase(db) }
+                        .show()
+                    true
+                }
+            }
+            val icon = TextView(this).apply {
+                text = if (db.isRemote) "云" else "库"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (db.isRemote) cyanColor else accentColor)
+                gravity = Gravity.CENTER
+                background = roundedBg(surface2Color, if (db.isRemote) cyanColor else accentColor, 8)
+            }
+            row.addView(icon, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(12) })
+
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this).apply {
+                text = db.name
+                textSize = 16f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(textColor)
+            })
+            col.addView(TextView(this).apply {
+                text = db.sourceLabel
+                textSize = 12f
+                setTextColor(mutedColor)
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+            if (isOpen && isReadOnly) {
+                row.addView(TextView(this).apply {
+                    text = "只读"
+                    textSize = 11f
+                    setTextColor(warnColor)
+                    background = roundedBg(surface2Color, warnColor, 8)
+                    setPadding(dp(7), dp(2), dp(7), dp(2))
+                }, lpWrap(6))
+            }
+            row.addView(TextView(this).apply {
+                text = if (isOpen) "已解锁" else "›"
+                textSize = if (isOpen) 12f else 18f
+                setTextColor(if (isOpen) okColor else mutedColor)
+            }, lpWrap(8))
+            list.addView(row, lpMatchWrap(10))
+        }
+        scroll.addView(list)
+        rootContainer.addView(
+            scroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+    }
+
+    private fun renderUnlock() {
+        val db = selectedDb()
+        if (db == null) {
+            screenMode = ScreenMode.DATABASES
+            renderDatabases()
+            return
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(18), dp(16), dp(8))
+        }
+        header.addView(makeButton("‹ 返回") {
+            screenMode = ScreenMode.DATABASES
+            autoPromptedDbId = null
+            render()
         })
-        header.addView(makeButton("锁定") { lockVault(silent = false) }.apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(6)
+        rootContainer.addView(header, lpMatchWrap())
+
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(36))
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 16)
+            setPadding(dp(18), dp(22), dp(18), dp(22))
+        }
+        card.addView(TextView(this).apply {
+            text = db.name
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(textColor)
+        }, lpMatchWrap())
+        card.addView(TextView(this).apply {
+            text = db.sourceLabel
+            textSize = 12f
+            setTextColor(mutedColor)
+        }, lpMatchWrap(2))
+
+        val canBio = canBiometricUnlock(db)
+        if (canBio) {
+            card.addView(makeButton("生物识别解锁", primary = true) {
+                triggerBiometricUnlock(db)
+            }, lpMatchWrap(18))
+        }
+
+        val passInput = makeInput("主密码", password = true)
+        card.addView(passInput, lpMatchWrap(16))
+
+        val roCheck = CheckBox(this).apply {
+            text = "只读打开"
+            setTextColor(mutedColor)
+            isChecked = unlockReadOnly
+            setOnCheckedChangeListener { _, checked ->
+                unlockReadOnly = checked
+                db.preferReadOnly = checked
+                persistDatabases()
+            }
+        }
+        card.addView(roCheck, lpMatchWrap(10))
+
+        card.addView(makeButton("解锁", primary = !canBio) {
+            val pw = passInput.text.toString()
+            if (pw.isEmpty() && db.keyUri == null) {
+                toast("请输入主密码")
+                return@makeButton
+            }
+            passInput.text.clear()
+            unlockWithPassword(db, pw, unlockReadOnly)
+        }, lpMatchWrap(12))
+
+        val keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val keyBtn = makeButton(if (db.keyName != null) "密钥：${db.keyName}" else "密钥文件") {
+            pendingKeyForDbId = db.id
+            pickKeyLauncher.launch(arrayOf("*/*"))
+        }
+        keyRow.addView(keyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (db.keyUri != null) {
+            keyRow.addView(makeButton("清除") {
+                db.keyUri = null
+                db.keyName = null
+                persistDatabases()
+                render()
+            }, lpWrap(8))
+        }
+        card.addView(keyRow, lpMatchWrap(14))
+
+        box.addView(card, lpMatchWrap())
+        scroll.addView(box)
+        rootContainer.addView(
+            scroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        if (canBio && autoPromptedDbId != db.id) {
+            autoPromptedDbId = db.id
+            mainHandler.post { triggerBiometricUnlock(db) }
+        }
+    }
+
+    private fun renderBrowser() {
+        val db = activeDb()
+        if (db == null) {
+            screenMode = ScreenMode.DATABASES
+            renderDatabases()
+            return
+        }
+        val currentTitle = folderStack.lastOrNull()?.second ?: db.name
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(16), dp(12), dp(8))
+        }
+        header.addView(makeButton("‹") {
+            if (folderStack.size > 1) {
+                folderStack.removeAt(folderStack.lastIndex)
+                searchQuery = ""
+                render()
+                loadCurrentFolder()
+            } else {
+                screenMode = ScreenMode.DATABASES
+                render()
+            }
         })
+        header.addView(TextView(this).apply {
+            text = currentTitle
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(textColor)
+            setSingleLine(true)
+            setPadding(dp(10), 0, dp(6), 0)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        if (isReadOnly) {
+            header.addView(TextView(this).apply {
+                text = "只读"
+                textSize = 11f
+                setTextColor(warnColor)
+                background = roundedBg(surface2Color, warnColor, 8)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+            }, lpWrap(4))
+        }
+        if (pendingCompositeKey != null && !hasQuickUnlock(db.id) && canUseBiometrics()) {
+            header.addView(makeButton("指纹") { triggerBiometricEnroll(db) }, lpWrap(6))
+        }
+        if (BuildConfig.SYNC_ENABLED && db.isRemote && !isReadOnly) {
+            header.addView(makeButton("同步") { showRemoteDialog(db) }, lpWrap(6))
+        }
+        if (!isReadOnly) {
+            val plusBtn = makeButton("+", primary = true) {}
+            plusBtn.setOnClickListener {
+                val menu = PopupMenu(this, plusBtn)
+                menu.menu.add(0, 1, 0, "新建条目")
+                menu.menu.add(0, 2, 1, "新建文件夹")
+                menu.setOnMenuItemClickListener { item ->
+                    when (item.itemId) {
+                        1 -> showEntryEditor(null)
+                        2 -> showNewFolderDialog()
+                    }
+                    true
+                }
+                menu.show()
+            }
+            header.addView(plusBtn, lpWrap(6))
+        }
+        header.addView(makeButton("锁定") { lockVault(silent = false) }, lpWrap(6))
         rootContainer.addView(header, lpMatchWrap())
 
         val searchBox = makeInput("搜索", password = false, initial = searchQuery).apply {
@@ -409,45 +848,29 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(24))
         }
+        listHolderRef = listHolder
         searchBox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                searchQuery = s?.toString()?.trim().orEmpty()
-                populateEntryList(listHolder)
+                val next = s?.toString()?.trim().orEmpty()
+                if (next == searchQuery) return
+                searchQuery = next
+                if (next.isEmpty()) {
+                    searchResults = emptyList()
+                    populateBrowserList()
+                } else {
+                    runSearch(next)
+                }
             }
         })
         rootContainer.addView(
             searchBox,
-            lpMatchWrap(4).apply { marginStart = dp(16); marginEnd = dp(16) }
+            lpMatchWrap(2).apply { marginStart = dp(16); marginEnd = dp(16) }
         )
 
-        val groupScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val groupRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(16), dp(10), dp(16), dp(4))
-        }
-        val chipItems = listOf("" to "全部") + groups.map { it to it }
-        for ((gVal, gLabel) in chipItems) {
-            val active = selectedGroup == gVal
-            val chip = makeButton(gLabel, primary = active) {
-                selectedGroup = gVal
-                render()
-            }.apply {
-                textSize = 12f
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-            }
-            groupRow.addView(
-                chip,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                    .apply { marginEnd = dp(8) }
-            )
-        }
-        groupScroll.addView(groupRow)
-        rootContainer.addView(groupScroll, lpMatchWrap())
-
         val scroll = ScrollView(this)
-        populateEntryList(listHolder)
+        populateBrowserList()
         scroll.addView(listHolder)
         rootContainer.addView(
             scroll,
@@ -455,60 +878,224 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun populateEntryList(holder: LinearLayout) {
+    private fun displayGroupPath(raw: String): String {
+        val parts = raw.split("/").filter { it.isNotEmpty() }
+        return if (parts.size > 1) parts.drop(1).joinToString(" / ") else raw
+    }
+
+    private fun populateBrowserList() {
+        val holder = listHolderRef ?: return
         holder.removeAllViews()
-        val q = searchQuery.lowercase()
-        val filtered = allEntries.filter { item ->
-            val groupOk = selectedGroup.isEmpty() || item.group.endsWith(selectedGroup)
-            val queryOk = q.isEmpty() ||
-                item.title.lowercase().contains(q) ||
-                item.username.lowercase().contains(q) ||
-                item.url.lowercase().contains(q)
-            groupOk && queryOk
-        }
-        if (filtered.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "暂无条目"
-                setTextColor(mutedColor)
-                gravity = Gravity.CENTER
-                setPadding(0, dp(48), 0, 0)
+        val searching = searchQuery.isNotEmpty()
+        if (searching) {
+            if (searchResults.isEmpty()) {
+                holder.addView(emptyTextView("没有匹配结果"), lpMatchWrap())
+                return
             }
-            holder.addView(empty, lpMatchWrap())
+            for (item in searchResults) {
+                holder.addView(buildEntryRow(item, showGroup = true), lpMatchWrap(8))
+            }
             return
         }
-        for (item in filtered) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = roundedBg(surfaceColor, borderColor, 12)
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                setOnClickListener { openEntryDetail(item.id) }
+        if (currentFolders.isEmpty() && currentEntries.isEmpty()) {
+            holder.addView(emptyTextView("空文件夹"), lpMatchWrap())
+            return
+        }
+        for (folder in currentFolders) {
+            holder.addView(buildFolderRow(folder), lpMatchWrap(8))
+        }
+        for (item in currentEntries) {
+            holder.addView(buildEntryRow(item, showGroup = false), lpMatchWrap(8))
+        }
+    }
+
+    private fun emptyTextView(label: String): TextView = TextView(this).apply {
+        text = label
+        setTextColor(mutedColor)
+        gravity = Gravity.CENTER
+        setPadding(0, dp(48), 0, 0)
+    }
+
+    private fun buildFolderRow(folder: FolderRow): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener {
+                folderStack.add(folder.id to folder.name)
+                render()
+                loadCurrentFolder()
             }
-            val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            textCol.addView(TextView(this).apply {
-                text = item.title
-                textSize = 15f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(textColor)
-            })
-            val sub = item.username.ifEmpty { item.url.ifEmpty { item.group } }
+        }
+        val icon = TextView(this).apply {
+            text = if (folder.isRecycleBin) "删" else "夹"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (folder.isRecycleBin) mutedColor else accentColor)
+            gravity = Gravity.CENTER
+            background = roundedBg(surface2Color, if (folder.isRecycleBin) borderColor else accentColor, 7)
+        }
+        row.addView(icon, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(12) })
+        row.addView(TextView(this).apply {
+            text = folder.name
+            textSize = 15f
+            setTextColor(textColor)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(TextView(this).apply {
+            text = "${folder.entryCount + folder.folderCount}  ›"
+            textSize = 13f
+            setTextColor(mutedColor)
+        })
+        return row
+    }
+
+    private fun buildEntryRow(item: EntryRow, showGroup: Boolean): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener { openEntryDetail(item.id) }
+        }
+        val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        textCol.addView(TextView(this).apply {
+            text = item.title
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(textColor)
+        })
+        val sub = item.username.ifEmpty { item.url }
+        if (sub.isNotEmpty()) {
             textCol.addView(TextView(this).apply {
                 text = sub
                 textSize = 12f
                 setTextColor(mutedColor)
             })
-            row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            if (item.hasTotp) {
-                row.addView(TextView(this).apply {
-                    text = "2FA"
-                    textSize = 11f
-                    setTextColor(okColor)
-                    background = roundedBg(surface2Color, okColor, 8)
-                    setPadding(dp(8), dp(2), dp(8), dp(2))
-                })
-            }
-            holder.addView(row, lpMatchWrap(8))
         }
+        if (showGroup && item.group.isNotEmpty()) {
+            textCol.addView(TextView(this).apply {
+                text = displayGroupPath(item.group)
+                textSize = 11f
+                setTextColor(mutedColor)
+            })
+        }
+        if (item.matchSnippet.isNotEmpty()) {
+            textCol.addView(TextView(this).apply {
+                text = item.matchSnippet
+                textSize = 11f
+                setTextColor(accentColor)
+            })
+        }
+        row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (item.hasTotp) {
+            row.addView(TextView(this).apply {
+                text = "2FA"
+                textSize = 11f
+                setTextColor(okColor)
+                background = roundedBg(surface2Color, okColor, 8)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+            })
+        }
+        return row
+    }
+
+    private fun parseEntryArray(arr: JSONArray?): List<EntryRow> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<EntryRow>()
+        for (i in 0 until arr.length()) {
+            val e = arr.optJSONObject(i) ?: continue
+            out.add(
+                EntryRow(
+                    id = e.optString("id"),
+                    title = e.optString("title"),
+                    username = e.optString("username"),
+                    url = e.optString("url"),
+                    group = e.optString("group"),
+                    hasTotp = e.optBoolean("has_totp", false),
+                    matchSnippet = e.optString("match_snippet", "")
+                )
+            )
+        }
+        return out
+    }
+
+    private fun loadCurrentFolder() {
+        val targetId = folderStack.lastOrNull()?.first
+        worker.execute {
+            val parsed = WirePassFfi.unwrap(WirePassFfi.sessionBrowse(targetId))
+            mainHandler.post {
+                parsed.onSuccess { data ->
+                    val obj = data as JSONObject
+                    currentGroupId = obj.optString("group_id").ifEmpty { targetId }
+                    val fArr = obj.optJSONArray("folders") ?: JSONArray()
+                    val folders = mutableListOf<FolderRow>()
+                    for (i in 0 until fArr.length()) {
+                        val f = fArr.optJSONObject(i) ?: continue
+                        folders.add(
+                            FolderRow(
+                                id = f.optString("id"),
+                                name = f.optString("name"),
+                                entryCount = f.optInt("entry_count", 0),
+                                folderCount = f.optInt("folder_count", 0),
+                                isRecycleBin = f.optBoolean("is_recycle_bin", false)
+                            )
+                        )
+                    }
+                    currentFolders = folders
+                    currentEntries = parseEntryArray(obj.optJSONArray("entries"))
+                    populateBrowserList()
+                }.onFailure { err ->
+                    toast(err.message ?: "读取失败")
+                }
+            }
+        }
+    }
+
+    private fun runSearch(query: String) {
+        val seq = ++searchSeq
+        worker.execute {
+            val parsed = WirePassFfi.unwrap(WirePassFfi.sessionSearch(query))
+            mainHandler.post {
+                if (seq != searchSeq || searchQuery != query) return@post
+                parsed.onSuccess { data ->
+                    searchResults = parseEntryArray(data as? JSONArray)
+                    populateBrowserList()
+                }
+            }
+        }
+    }
+
+    private fun showNewFolderDialog() {
+        if (isReadOnly) return
+        val input = makeInput("名称")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+            addView(input, lpMatchWrap())
+        }
+        AlertDialog.Builder(this)
+            .setTitle("新建文件夹")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("创建") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty()) return@setPositiveButton
+                val parentId = currentGroupId ?: folderStack.lastOrNull()?.first
+                worker.execute {
+                    val res = WirePassFfi.unwrap(WirePassFfi.sessionCreateGroup(parentId, name))
+                    if (res.isSuccess) flushDb()
+                    mainHandler.post {
+                        res.onSuccess {
+                            toast("已新建文件夹")
+                            loadCurrentFolder()
+                        }.onFailure { err ->
+                            toast(err.message ?: "创建失败")
+                        }
+                    }
+                }
+            }
+            .show()
     }
 
     private fun showCreatePasswordDialog(targetUri: Uri) {
@@ -516,7 +1103,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(8))
         }
-        val nameInput = makeInput("数据库名称", initial = "WirePass")
+        val defaultName = displayNameOf(targetUri)
+            .replace(Regex("\\.kdbx$", RegexOption.IGNORE_CASE), "")
+            .ifBlank { "WirePass" }
+        val nameInput = makeInput("名称", initial = defaultName)
         val pwInput = makeInput("主密码", password = true)
         val confirmInput = makeInput("确认主密码", password = true)
         layout.addView(nameInput, lpMatchWrap())
@@ -537,18 +1127,24 @@ class MainActivity : AppCompatActivity() {
                     toast("两次输入不一致")
                     return@setPositiveButton
                 }
-                val name = nameInput.text.toString().ifBlank { "WirePass" }
-                dbUri = targetUri
-                prefs.edit().putString("db_uri", targetUri.toString()).apply()
+                val name = nameInput.text.toString().trim().ifEmpty { "WirePass" }
                 worker.execute {
+                    if (activeDbId != null) {
+                        runCatching { WirePassFfi.sessionLock() }
+                    }
                     val raw = WirePassFfi.sessionCreateDb(activeDbFile.absolutePath, name, pw, null)
                     val parsed = WirePassFfi.unwrap(raw)
                     if (parsed.isSuccess) {
-                        flushDbToSaf()
+                        contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                            FileInputStream(activeDbFile).use { inp -> inp.copyTo(out) }
+                        }
                     }
                     mainHandler.post {
                         parsed.onSuccess { data ->
-                            applySessionSnapshot(data as JSONObject)
+                            val added = addFileDatabase(targetUri)
+                            added.name = name
+                            persistDatabases()
+                            finishUnlock(added, data as JSONObject, readOnly = false)
                             toast("已创建")
                         }.onFailure { err ->
                             toast(err.message ?: "创建失败")
@@ -559,20 +1155,41 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun unlockWithPassword(password: String) {
+    private fun unlockWithPassword(db: SavedDb, password: String, readOnly: Boolean) {
         toast("正在解锁…")
         worker.execute {
             try {
-                val (dbFile, kfFile) = stageInputFiles()
-                val raw = WirePassFfi.sessionOpen(
-                    dbFile.absolutePath,
-                    password.ifEmpty { null },
-                    kfFile?.absolutePath
-                )
+                if (activeDbId != null) {
+                    runCatching { WirePassFfi.sessionLock() }
+                }
+                val (dbFile, kfFile) = stageInputFiles(db)
+                val pw = password.ifEmpty { null }
+                val raw = if (db.isRemote) {
+                    val cache = remoteCacheFile(db.id)
+                    val hasCache = cache.exists()
+                    if (readOnly && hasCache) {
+                        WirePassFfi.sessionOpen(dbFile.absolutePath, pw, kfFile?.absolutePath)
+                    } else {
+                        val cfg = prefs.getString("sync_cfg_${db.id}", null)
+                            ?: throw IllegalStateException("缺少远程连接配置")
+                        val r = WirePassFfi.sessionOpenRemote(dbFile.absolutePath, cfg, pw, kfFile?.absolutePath)
+                        if (WirePassFfi.unwrap(r).isSuccess && (!readOnly || !hasCache)) {
+                            FileInputStream(activeDbFile).use { inp ->
+                                FileOutputStream(cache).use { out -> inp.copyTo(out) }
+                            }
+                        }
+                        r
+                    }
+                } else {
+                    WirePassFfi.sessionOpen(dbFile.absolutePath, pw, kfFile?.absolutePath)
+                }
                 val parsed = WirePassFfi.unwrap(raw)
+                if (parsed.isSuccess) {
+                    WirePassFfi.sessionSetReadOnly(readOnly)
+                }
                 mainHandler.post {
                     parsed.onSuccess { data ->
-                        applySessionSnapshot(data as JSONObject)
+                        finishUnlock(db, data as JSONObject, readOnly)
                     }.onFailure { err ->
                         wipeStagedFiles()
                         toast(err.message ?: "解锁失败")
@@ -584,16 +1201,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun unlockWithCompositeKey(compositeKeyB64: String) {
+    private fun unlockWithCompositeKey(db: SavedDb, compositeKeyB64: String, readOnly: Boolean) {
         toast("正在解锁…")
         worker.execute {
             try {
-                val (dbFile, _) = stageInputFiles()
+                if (activeDbId != null) {
+                    runCatching { WirePassFfi.sessionLock() }
+                }
+                val (dbFile, _) = stageInputFiles(db)
+                if (!dbFile.exists()) {
+                    throw IllegalStateException("首次打开请使用主密码")
+                }
                 val raw = WirePassFfi.sessionOpenWithKey(dbFile.absolutePath, compositeKeyB64)
                 val parsed = WirePassFfi.unwrap(raw)
+                if (parsed.isSuccess) {
+                    WirePassFfi.sessionSetReadOnly(readOnly)
+                }
                 mainHandler.post {
                     parsed.onSuccess { data ->
-                        applySessionSnapshot(data as JSONObject)
+                        finishUnlock(db, data as JSONObject, readOnly)
                     }.onFailure { err ->
                         wipeStagedFiles()
                         toast(err.message ?: "快速解锁失败")
@@ -605,64 +1231,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applySessionSnapshot(obj: JSONObject) {
-        dbName = obj.optString("db_name", "WirePass")
+    private fun finishUnlock(db: SavedDb, obj: JSONObject, readOnly: Boolean) {
         val comp = obj.optString("composite_key_b64", "")
-        if (comp.isNotEmpty()) {
-            pendingCompositeKey = comp
-        }
-        val gArr = obj.optJSONArray("groups") ?: JSONArray()
-        val gList = mutableListOf<String>()
-        for (i in 0 until gArr.length()) {
-            val g = gArr.optJSONObject(i)?.optString("name").orEmpty()
-            if (g.isNotEmpty() && !gList.contains(g)) {
-                gList.add(g)
-            }
-        }
-        groups = gList
-
-        val eArr = obj.optJSONArray("entries") ?: JSONArray()
-        val eList = mutableListOf<EntryRow>()
-        for (i in 0 until eArr.length()) {
-            val e = eArr.optJSONObject(i) ?: continue
-            eList.add(
-                EntryRow(
-                    id = e.optString("id"),
-                    title = e.optString("title"),
-                    username = e.optString("username"),
-                    url = e.optString("url"),
-                    group = e.optString("group"),
-                    hasTotp = e.optBoolean("has_totp", false)
-                )
-            )
-        }
-        allEntries = eList
-        unlocked = true
+        pendingCompositeKey = comp.ifEmpty { null }
+        activeDbId = db.id
+        selectedDbId = db.id
+        isReadOnly = readOnly
+        searchQuery = ""
+        searchResults = emptyList()
+        currentFolders = emptyList()
+        currentEntries = emptyList()
+        folderStack.clear()
+        folderStack.add(null to db.name)
+        screenMode = ScreenMode.BROWSER
         render()
-    }
-
-    private fun refreshSession() {
-        worker.execute {
-            val parsed = WirePassFfi.unwrap(WirePassFfi.sessionList())
-            mainHandler.post {
-                parsed.onSuccess { data -> applySessionSnapshot(data as JSONObject) }
-            }
-        }
+        loadCurrentFolder()
     }
 
     private fun lockVault(silent: Boolean) {
-        unlocked = false
+        activeDbId = null
+        isReadOnly = false
         pendingCompositeKey = null
-        allEntries = emptyList()
-        groups = emptyList()
-        selectedGroup = ""
+        currentGroupId = null
+        currentFolders = emptyList()
+        currentEntries = emptyList()
+        searchResults = emptyList()
         searchQuery = ""
-        try {
-            WirePassFfi.sessionLock()
-        } catch (_: Throwable) {
-        }
+        folderStack.clear()
+        runCatching { WirePassFfi.sessionLock() }
         wipeStagedFiles()
         clearClipboardIfOurs()
+        screenMode = ScreenMode.DATABASES
         if (!silent) {
             render()
             toast("已锁定")
@@ -699,14 +1298,17 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(4), 0, dp(4))
             })
         }
+        val masked = maskPassword(password)
         val passView = TextView(this).apply {
-            text = "密码：••••••••••••"
+            text = "密码：$masked"
             setTextColor(textColor)
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(6), 0, dp(6))
-            setOnClickListener {
-                revealed = !revealed
-                text = if (revealed) "密码：$password" else "密码：••••••••••••"
+            if (password.isNotEmpty()) {
+                setOnClickListener {
+                    revealed = !revealed
+                    text = if (revealed) "密码：$password" else "密码：$masked"
+                }
             }
         }
         layout.addView(passView)
@@ -732,39 +1334,44 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(
-            makeButton("复制密码", primary = true) { copySensitive("WirePass", password) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
-        )
-        if (username.isNotEmpty()) {
-            actions.addView(
-                makeButton("复制账号") { copyPlain("WirePass", username) },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
+        if (password.isNotEmpty() || username.isNotEmpty()) {
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            if (password.isNotEmpty()) {
+                actions.addView(
+                    makeButton("复制密码", primary = true) { copySensitive("WirePass", password) },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (username.isNotEmpty()) marginEnd = dp(6)
+                    }
+                )
+            }
+            if (username.isNotEmpty()) {
+                actions.addView(
+                    makeButton("复制账号") { copyPlain("WirePass", username) },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                )
+            }
+            layout.addView(actions, lpMatchWrap(14))
         }
-        layout.addView(actions, lpMatchWrap(14))
 
         val uuid = detail.optString("id")
-        AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(this)
             .setTitle(detail.optString("title"))
             .setView(layout)
-            .setPositiveButton("编辑") { _, _ -> showEntryEditor(detail) }
-            .setNeutralButton("删除") { _, _ -> deleteEntry(uuid) }
             .setNegativeButton("关闭", null)
-            .show()
+        if (!isReadOnly) {
+            builder.setPositiveButton("编辑") { _, _ -> showEntryEditor(detail) }
+            builder.setNeutralButton("删除") { _, _ -> deleteEntry(uuid) }
+        }
+        builder.show()
     }
 
     private fun showEntryEditor(existing: JSONObject?) {
+        if (isReadOnly) return
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(14), dp(20), dp(8))
         }
-        val groupInput = makeInput(
-            "分组",
-            initial = existing?.optString("group")?.substringAfterLast('/') ?: "日常网站"
-        )
         val titleInput = makeInput("标题", initial = existing?.optString("title").orEmpty())
         val userInput = makeInput("账号", initial = existing?.optString("username").orEmpty())
         val passRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -773,9 +1380,7 @@ class MainActivity : AppCompatActivity() {
             worker.execute {
                 val res = WirePassFfi.unwrap(WirePassFfi.generatePassword(24, true, false, 0))
                 mainHandler.post {
-                    res.onSuccess { d ->
-                        passInput.setText((d as JSONObject).optString("value"))
-                    }
+                    res.onSuccess { d -> passInput.setText((d as JSONObject).optString("value")) }
                 }
             }
         }
@@ -789,7 +1394,6 @@ class MainActivity : AppCompatActivity() {
         val notesInput = makeInput("备注", initial = existing?.optString("notes").orEmpty())
 
         layout.addView(titleInput, lpMatchWrap())
-        layout.addView(groupInput, lpMatchWrap(8))
         layout.addView(userInput, lpMatchWrap(8))
         layout.addView(passRow, lpMatchWrap(8))
         layout.addView(urlInput, lpMatchWrap(8))
@@ -797,6 +1401,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(notesInput, lpMatchWrap(8))
         scroll.addView(layout)
 
+        val targetGroupId = currentGroupId ?: folderStack.lastOrNull()?.first
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "新建条目" else "编辑条目")
             .setView(scroll)
@@ -804,7 +1409,9 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("保存") { _, _ ->
                 val payload = JSONObject().apply {
                     existing?.optString("id")?.takeIf { it.isNotEmpty() }?.let { put("id", it) }
-                    put("group", groupInput.text.toString().ifBlank { "日常网站" })
+                    if (existing == null && targetGroupId != null) {
+                        put("group_id", targetGroupId)
+                    }
                     put("title", titleInput.text.toString())
                     put("username", userInput.text.toString())
                     put("password", passInput.text.toString())
@@ -814,13 +1421,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 worker.execute {
                     val res = WirePassFfi.unwrap(WirePassFfi.sessionSaveEntry(payload.toString()))
-                    if (res.isSuccess) {
-                        flushDbToSaf()
-                    }
+                    if (res.isSuccess) flushDb()
                     mainHandler.post {
                         res.onSuccess {
                             toast("已保存")
-                            refreshSession()
+                            loadCurrentFolder()
+                            if (searchQuery.isNotEmpty()) runSearch(searchQuery)
                         }.onFailure { err ->
                             toast(err.message ?: "保存失败")
                         }
@@ -831,15 +1437,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteEntry(uuid: String) {
+        if (isReadOnly) return
         worker.execute {
             val res = WirePassFfi.unwrap(WirePassFfi.sessionDeleteEntry(uuid, false))
-            if (res.isSuccess) {
-                flushDbToSaf()
-            }
+            if (res.isSuccess) flushDb()
             mainHandler.post {
                 res.onSuccess {
                     toast("已移入回收站")
-                    refreshSession()
+                    loadCurrentFolder()
+                    if (searchQuery.isNotEmpty()) runSearch(searchQuery)
                 }.onFailure { err ->
                     toast(err.message ?: "删除失败")
                 }
@@ -847,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showSyncDialog() {
+    private fun showRemoteDialog(editingDb: SavedDb?) {
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -855,20 +1461,25 @@ class MainActivity : AppCompatActivity() {
         }
         val kinds = listOf("webdav", "s3", "onedrive", "google_drive", "dropbox")
         val labels = listOf("WebDAV", "S3", "OneDrive", "Google Drive", "Dropbox")
-        val savedJson = prefs.getString("sync_target_json", null)
+        val savedJson = editingDb?.let { prefs.getString("sync_cfg_${it.id}", null) }
         val saved = savedJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+        val nameInput = makeInput("名称", initial = editingDb?.name.orEmpty())
+        if (editingDb == null) {
+            layout.addView(nameInput, lpMatchWrap())
+        }
         val spinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, labels)
             val idx = kinds.indexOf(saved?.optString("kind", "webdav") ?: "webdav")
             if (idx >= 0) setSelection(idx)
         }
-        layout.addView(spinner, lpMatchWrap())
+        layout.addView(spinner, lpMatchWrap(if (editingDb == null) 10 else 0))
 
         val field1 = makeInput("地址 / 路径")
         val field2 = makeInput("用户名 / Bucket / Client ID")
         val field3 = makeInput("密码 / Access Key / Access Token", password = true)
         val field4 = makeInput("Secret Key / Refresh Token", password = true)
-        val field5 = makeInput("Region / 对象路径")
+        val field5 = makeInput("Region:对象路径")
         layout.addView(field1, lpMatchWrap(10))
         layout.addView(field2, lpMatchWrap(8))
         layout.addView(field3, lpMatchWrap(8))
@@ -928,7 +1539,7 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        fun buildTargetJson(): String {
+        fun buildTarget(): Pair<String, String> {
             val kind = kinds[spinner.selectedItemPosition]
             val obj = JSONObject().put("kind", kind)
             when (kind) {
@@ -962,16 +1573,16 @@ class MainActivity : AppCompatActivity() {
                     obj.put("refresh_token", field4.text.toString().trim())
                 }
             }
-            return obj.toString()
+            return kind to obj.toString()
         }
 
         scroll.addView(layout)
         AlertDialog.Builder(this)
-            .setTitle("远程同步")
+            .setTitle(if (editingDb == null) "连接远程" else "同步设置")
             .setView(scroll)
             .setNegativeButton("取消", null)
             .setNeutralButton("测试") { _, _ ->
-                val cfg = buildTargetJson()
+                val (_, cfg) = buildTarget()
                 worker.execute {
                     val res = WirePassFfi.unwrap(WirePassFfi.syncTest(cfg))
                     mainHandler.post {
@@ -980,26 +1591,50 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            .setPositiveButton("保存并同步") { _, _ ->
-                val cfg = buildTargetJson()
-                prefs.edit().putString("sync_target_json", cfg).apply()
-                val etag = prefs.getString("sync_last_etag", null)
-                toast("正在同步…")
-                worker.execute {
-                    val res = WirePassFfi.unwrap(WirePassFfi.sessionSync(cfg, etag))
-                    if (res.isSuccess) {
-                        val d = res.getOrNull() as? JSONObject
-                        d?.optString("etag")?.takeIf { it.isNotEmpty() }?.let {
-                            prefs.edit().putString("sync_last_etag", it).apply()
-                        }
-                        flushDbToSaf()
-                    }
-                    mainHandler.post {
-                        res.onSuccess {
-                            toast("同步完成")
-                            refreshSession()
-                        }.onFailure { err ->
-                            toast(err.message ?: "同步失败")
+            .setPositiveButton(if (editingDb == null) "添加" else "保存并同步") { _, _ ->
+                val (kind, cfg) = buildTarget()
+                if (editingDb == null) {
+                    val displayName = nameInput.text.toString().trim().ifEmpty { providerLabel(kind) }
+                    val created = SavedDb(
+                        id = UUID.randomUUID().toString(),
+                        name = displayName,
+                        sourceKind = kind,
+                        sourceLabel = providerLabel(kind),
+                        dbUri = null,
+                        keyUri = null,
+                        keyName = null,
+                        lastEtag = null,
+                        preferReadOnly = false
+                    )
+                    prefs.edit().putString("sync_cfg_${created.id}", cfg).apply()
+                    databases.add(created)
+                    persistDatabases()
+                    openDatabaseTarget(created)
+                } else {
+                    prefs.edit().putString("sync_cfg_${editingDb.id}", cfg).apply()
+                    editingDb.sourceKind = kind
+                    editingDb.sourceLabel = providerLabel(kind)
+                    persistDatabases()
+                    if (activeDbId == editingDb.id && !isReadOnly) {
+                        toast("正在同步…")
+                        worker.execute {
+                            val res = WirePassFfi.unwrap(WirePassFfi.sessionSync(cfg, editingDb.lastEtag))
+                            if (res.isSuccess) {
+                                val d = res.getOrNull() as? JSONObject
+                                d?.optString("etag")?.takeIf { it.isNotEmpty() }?.let {
+                                    editingDb.lastEtag = it
+                                    persistDatabases()
+                                }
+                                flushDb(editingDb)
+                            }
+                            mainHandler.post {
+                                res.onSuccess {
+                                    toast("同步完成")
+                                    loadCurrentFolder()
+                                }.onFailure { err ->
+                                    toast(err.message ?: "同步失败")
+                                }
+                            }
                         }
                     }
                 }
@@ -1013,19 +1648,24 @@ class MainActivity : AppCompatActivity() {
             BiometricManager.BIOMETRIC_SUCCESS
     }
 
-    private fun hasQuickUnlock(): Boolean {
-        return !prefs.getString("qu_ct", null).isNullOrEmpty() &&
-            !prefs.getString("qu_iv", null).isNullOrEmpty()
+    private fun hasQuickUnlock(databaseId: String): Boolean {
+        return !prefs.getString("qu_ct_$databaseId", null).isNullOrEmpty() &&
+            !prefs.getString("qu_iv_$databaseId", null).isNullOrEmpty()
     }
 
-    private fun clearQuickUnlock() {
-        prefs.edit().remove("qu_ct").remove("qu_iv").apply()
-        runCatching { keyWrapper.deleteKey() }
+    private fun canBiometricUnlock(db: SavedDb): Boolean {
+        if (!canUseBiometrics() || !hasQuickUnlock(db.id)) return false
+        return if (db.isRemote) remoteCacheFile(db.id).exists() else db.dbUri != null
     }
 
-    private fun triggerBiometricEnroll() {
+    private fun clearQuickUnlock(databaseId: String) {
+        prefs.edit().remove("qu_ct_$databaseId").remove("qu_iv_$databaseId").apply()
+        runCatching { keyWrapper.deleteKey(databaseId) }
+    }
+
+    private fun triggerBiometricEnroll(db: SavedDb) {
         val secret = pendingCompositeKey ?: return
-        val cipher = runCatching { keyWrapper.wrapCipher() }.getOrElse {
+        val cipher = runCatching { keyWrapper.wrapCipher(db.id) }.getOrElse {
             toast("无法初始化硬件密钥")
             return
         }
@@ -1038,30 +1678,30 @@ class MainActivity : AppCompatActivity() {
                     val ct = authed.doFinal(secret.toByteArray(StandardCharsets.UTF_8))
                     val iv = authed.iv
                     prefs.edit()
-                        .putString("qu_ct", Base64.encodeToString(ct, Base64.NO_WRAP))
-                        .putString("qu_iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                        .putString("qu_ct_${db.id}", Base64.encodeToString(ct, Base64.NO_WRAP))
+                        .putString("qu_iv_${db.id}", Base64.encodeToString(iv, Base64.NO_WRAP))
                         .apply()
                     pendingCompositeKey = null
-                    toast("已启用生物识别快速解锁")
+                    toast("已启用生物识别解锁")
                     render()
                 }
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("启用快速解锁")
+            .setTitle("启用生物识别解锁")
             .setNegativeButtonText("取消")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
         prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
 
-    private fun triggerBiometricUnlock() {
-        val ctB64 = prefs.getString("qu_ct", null) ?: return
-        val ivB64 = prefs.getString("qu_iv", null) ?: return
+    private fun triggerBiometricUnlock(db: SavedDb) {
+        val ctB64 = prefs.getString("qu_ct_${db.id}", null) ?: return
+        val ivB64 = prefs.getString("qu_iv_${db.id}", null) ?: return
         val iv = Base64.decode(ivB64, Base64.NO_WRAP)
         val ct = Base64.decode(ctB64, Base64.NO_WRAP)
-        val cipher = runCatching { keyWrapper.unwrapCipher(iv) }.getOrElse {
-            clearQuickUnlock()
+        val cipher = runCatching { keyWrapper.unwrapCipher(db.id, iv) }.getOrElse {
+            clearQuickUnlock(db.id)
             toast("生物识别凭据已失效，请使用主密码")
             render()
             return
@@ -1075,12 +1715,12 @@ class MainActivity : AppCompatActivity() {
                     val plain = authed.doFinal(ct)
                     val keyB64 = String(plain, StandardCharsets.UTF_8)
                     plain.fill(0)
-                    unlockWithCompositeKey(keyB64)
+                    unlockWithCompositeKey(db, keyB64, unlockReadOnly)
                 }
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("解锁 WirePass")
+            .setTitle("解锁 ${db.name}")
             .setNegativeButtonText("使用主密码")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
@@ -1099,6 +1739,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun copySensitive(label: String, text: String) {
+        if (text.isEmpty()) return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = ClipData.newPlainText(label, text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

@@ -502,7 +502,7 @@ export function SettingsPage({
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '常规' },
     { id: 'security', label: '安全' },
-    { id: 'sync', label: '同步' },
+    { id: 'sync', label: '远程连接' },
     { id: 'shortcuts', label: '快捷键' },
     { id: 'browser', label: '浏览器' },
     { id: 'cli', label: '命令行' },
@@ -725,7 +725,7 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <RefreshIcon size={16} />
-                  <h2>远程同步</h2>
+                  <h2>远程连接</h2>
                 </div>
                 <span className={`badge ${syncStatus?.enabled ? 'ok' : ''}`}>
                   {syncStatus?.enabled ? syncStatus.kind.toUpperCase() : '未启用'}

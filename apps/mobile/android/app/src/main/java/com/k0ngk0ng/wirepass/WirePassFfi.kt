@@ -20,8 +20,17 @@ object WirePassFfi {
     ): String
 
     external fun sessionOpen(dbPath: String, password: String?, keyfilePath: String?): String
+    external fun sessionOpenRemote(
+        dbPath: String,
+        targetJson: String,
+        password: String?,
+        keyfilePath: String?
+    ): String
     external fun sessionOpenWithKey(dbPath: String, compositeKeyB64: String): String
     external fun sessionList(): String
+    external fun sessionBrowse(groupUuid: String?): String
+    external fun sessionSearch(query: String): String
+    external fun sessionCreateGroup(parentUuid: String?, name: String): String
     external fun sessionGetEntry(entryUuid: String): String
     external fun sessionTotp(entryUuid: String): String
     external fun sessionFindByOrigin(origin: String): String
@@ -29,6 +38,7 @@ object WirePassFfi {
     external fun sessionDeleteEntry(entryUuid: String, permanent: Boolean): String
     external fun sessionSync(targetJson: String, lastEtag: String?): String
     external fun syncTest(targetJson: String): String
+    external fun sessionSetReadOnly(readOnly: Boolean): String
     external fun sessionLock(): String
     external fun generatePassword(
         length: Int,

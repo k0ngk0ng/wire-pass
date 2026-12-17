@@ -11,26 +11,27 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class StrongBoxKeyWrapper {
-    private val keyAlias = "wire_pass_quick_unlock_aes_key"
+    private fun aliasFor(databaseId: String): String = "wire_pass_qu_$databaseId"
 
-    fun ensureKey(): SecretKey {
+    fun ensureKey(databaseId: String): SecretKey {
+        val alias = aliasFor(databaseId)
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = ks.getKey(keyAlias, null) as? SecretKey
+        val existing = ks.getKey(alias, null) as? SecretKey
         if (existing != null) {
             return existing
         }
         return try {
-            generateKey(useStrongBox = true)
+            generateKey(alias, useStrongBox = true)
         } catch (_: StrongBoxUnavailableException) {
-            generateKey(useStrongBox = false)
+            generateKey(alias, useStrongBox = false)
         } catch (_: Exception) {
-            generateKey(useStrongBox = false)
+            generateKey(alias, useStrongBox = false)
         }
     }
 
-    private fun generateKey(useStrongBox: Boolean): SecretKey {
+    private fun generateKey(alias: String, useStrongBox: Boolean): SecretKey {
         val builder = KeyGenParameterSpec.Builder(
-            keyAlias,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -49,22 +50,23 @@ class StrongBoxKeyWrapper {
         return gen.generateKey()
     }
 
-    fun deleteKey() {
+    fun deleteKey(databaseId: String) {
+        val alias = aliasFor(databaseId)
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (ks.containsAlias(keyAlias)) {
-            ks.deleteEntry(keyAlias)
+        if (ks.containsAlias(alias)) {
+            ks.deleteEntry(alias)
         }
     }
 
-    fun wrapCipher(): Cipher {
+    fun wrapCipher(databaseId: String): Cipher {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, ensureKey())
+        cipher.init(Cipher.ENCRYPT_MODE, ensureKey(databaseId))
         return cipher
     }
 
-    fun unwrapCipher(iv: ByteArray): Cipher {
+    fun unwrapCipher(databaseId: String, iv: ByteArray): Cipher {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, ensureKey(), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.DECRYPT_MODE, ensureKey(databaseId), GCMParameterSpec(128, iv))
         return cipher
     }
 }

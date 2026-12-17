@@ -2,6 +2,9 @@
 
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
+use std::sync::Mutex;
+
+static SESSION_TEST_GUARD: Mutex<()> = Mutex::new(());
 use tempfile::tempdir;
 use wire_pass_core::kdbx::save_kdbx4_atomic;
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxKdfParams};
@@ -9,10 +12,11 @@ use wire_pass_core::keyfile::{parse_keyfile_bytes, write_keyfile_v2};
 use wire_pass_ffi::{
     wire_pass_free_string, wire_pass_generate_password, wire_pass_kdbx_derive_composite,
     wire_pass_kdbx_find_by_origin, wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries,
-    wire_pass_session_create_db, wire_pass_session_delete_entry, wire_pass_session_find_by_origin,
-    wire_pass_session_get_entry, wire_pass_session_list, wire_pass_session_lock,
-    wire_pass_session_open, wire_pass_session_open_with_key, wire_pass_session_save_entry,
-    wire_pass_session_totp,
+    wire_pass_session_browse, wire_pass_session_create_db, wire_pass_session_create_group,
+    wire_pass_session_delete_entry, wire_pass_session_find_by_origin, wire_pass_session_get_entry,
+    wire_pass_session_list, wire_pass_session_lock, wire_pass_session_open,
+    wire_pass_session_open_with_key, wire_pass_session_save_entry, wire_pass_session_search,
+    wire_pass_session_set_read_only, wire_pass_session_totp,
 };
 
 fn consume(ptr: *mut std::os::raw::c_char) -> Value {
@@ -86,6 +90,7 @@ fn ffi_opens_standard_kdbx_with_keyfile_and_handles_null_pointers() {
 
 #[test]
 fn ffi_session_lifecycle_crud_totp_lock_and_error_cases() {
+    let _guard = SESSION_TEST_GUARD.lock().unwrap();
     let _ = consume(wire_pass_session_lock());
     let locked = consume(wire_pass_session_list());
     assert_eq!(locked["ok"], false);
@@ -199,6 +204,129 @@ fn ffi_session_lifecycle_crud_totp_lock_and_error_cases() {
         consume(wire_pass_generate_password(0, 1, 0, 0))["ok"],
         false
     );
+
+    let _ = consume(wire_pass_session_lock());
+}
+
+#[test]
+fn ffi_session_browse_nested_groups_and_full_non_secret_search() {
+    let _guard = SESSION_TEST_GUARD.lock().unwrap();
+    let _ = consume(wire_pass_session_lock());
+    assert_eq!(
+        consume(wire_pass_session_browse(std::ptr::null()))["ok"],
+        false
+    );
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("tree.kdbx");
+    let c_db = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+    let c_name = CString::new("TreeVault").unwrap();
+    let c_pw = CString::new("Tree-Pass-2026!").unwrap();
+    assert_eq!(
+        consume(wire_pass_session_create_db(
+            c_db.as_ptr(),
+            c_name.as_ptr(),
+            c_pw.as_ptr(),
+            std::ptr::null(),
+            1
+        ))["ok"],
+        true
+    );
+
+    let empty_g = CString::new("  ").unwrap();
+    assert_eq!(
+        consume(wire_pass_session_create_group(
+            std::ptr::null(),
+            empty_g.as_ptr()
+        ))["ok"],
+        false
+    );
+
+    let work_name = CString::new("Work").unwrap();
+    let work = consume(wire_pass_session_create_group(
+        std::ptr::null(),
+        work_name.as_ptr(),
+    ));
+    assert_eq!(work["ok"], true);
+    let work_id = work["data"]["id"].as_str().unwrap().to_string();
+
+    let c_work_id = CString::new(work_id.clone()).unwrap();
+    let cloud_name = CString::new("Cloud").unwrap();
+    let cloud = consume(wire_pass_session_create_group(
+        c_work_id.as_ptr(),
+        cloud_name.as_ptr(),
+    ));
+    assert_eq!(cloud["ok"], true);
+    let cloud_id = cloud["data"]["id"].as_str().unwrap().to_string();
+
+    let nested_entry = CString::new(
+        json!({
+            "group_id": cloud_id,
+            "title": "AWS Prod",
+            "username": "admin",
+            "password": "NEVER_MATCH_THIS_PASSWORD",
+            "notes": "东京区域主账号"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        consume(wire_pass_session_save_entry(nested_entry.as_ptr()))["ok"],
+        true
+    );
+
+    let root_view = consume(wire_pass_session_browse(std::ptr::null()));
+    assert_eq!(root_view["ok"], true);
+    let root_folders = root_view["data"]["folders"].as_array().unwrap();
+    assert!(root_folders.iter().any(|f| f["name"] == "Work"));
+    assert!(!root_folders.iter().any(|f| f["name"] == "Cloud"));
+    assert_eq!(root_view["data"]["entries"].as_array().unwrap().len(), 0);
+
+    let work_view = consume(wire_pass_session_browse(c_work_id.as_ptr()));
+    assert_eq!(work_view["data"]["folders"].as_array().unwrap().len(), 1);
+    assert_eq!(work_view["data"]["folders"][0]["name"], "Cloud");
+    assert_eq!(work_view["data"]["entries"].as_array().unwrap().len(), 0);
+
+    let c_cloud_id = CString::new(cloud_id).unwrap();
+    let cloud_view = consume(wire_pass_session_browse(c_cloud_id.as_ptr()));
+    assert_eq!(cloud_view["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(cloud_view["data"]["entries"][0]["title"], "AWS Prod");
+
+    let q_note = CString::new("东京区域").unwrap();
+    let hits = consume(wire_pass_session_search(q_note.as_ptr()));
+    assert_eq!(hits["ok"], true);
+    assert_eq!(hits["data"].as_array().unwrap().len(), 1);
+    assert!(hits["data"][0]["match_snippet"]
+        .as_str()
+        .unwrap()
+        .contains("东京区域"));
+
+    let q_secret = CString::new("NEVER_MATCH_THIS_PASSWORD").unwrap();
+    let no_hits = consume(wire_pass_session_search(q_secret.as_ptr()));
+    assert_eq!(no_hits["data"].as_array().unwrap().len(), 0);
+
+    let bad_gid = CString::new("00000000-0000-0000-0000-000000000000").unwrap();
+    assert_eq!(
+        consume(wire_pass_session_browse(bad_gid.as_ptr()))["ok"],
+        false
+    );
+
+    let snapshot_bytes = std::fs::read(&db_path).unwrap();
+    assert_eq!(consume(wire_pass_session_set_read_only(1))["ok"], true);
+    let ro_group = CString::new("ShouldFail").unwrap();
+    assert_eq!(
+        consume(wire_pass_session_create_group(
+            std::ptr::null(),
+            ro_group.as_ptr()
+        ))["ok"],
+        false
+    );
+    let ro_entry = CString::new(json!({ "title": "ShouldFail" }).to_string()).unwrap();
+    assert_eq!(
+        consume(wire_pass_session_save_entry(ro_entry.as_ptr()))["ok"],
+        false
+    );
+    assert_eq!(std::fs::read(&db_path).unwrap(), snapshot_bytes);
 
     let _ = consume(wire_pass_session_lock());
 }

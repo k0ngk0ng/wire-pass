@@ -15,6 +15,7 @@ export interface QuickUnlockSlotInfo {
 
 export interface DaemonStatus {
   locked: boolean;
+  read_only: boolean;
   db_path: string;
   keyfile_path: string | null;
   db_name: string;
@@ -53,6 +54,7 @@ export interface EntrySummaryDto {
   updated_at: string;
   history_count: number;
   in_recycle_bin: boolean;
+  match_snippet?: string;
 }
 
 export interface HistoryItemDto {
@@ -313,24 +315,31 @@ export class DaemonClient {
   unlock(
     masterPassword: string | null,
     keyfilePath?: string | null,
-    enableQuickUnlock = true
+    enableQuickUnlock = true,
+    readOnly = false
   ): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/unlock', {
       method: 'POST',
       body: JSON.stringify({
         master_password: masterPassword,
         keyfile_path: keyfilePath || null,
-        enable_quick_unlock: enableQuickUnlock
+        enable_quick_unlock: enableQuickUnlock,
+        read_only: readOnly
       })
     });
   }
 
-  quickUnlock(slotId: string, hardwareSecretHex?: string): Promise<DaemonStatus> {
+  quickUnlock(
+    slotId: string,
+    hardwareSecretHex?: string,
+    readOnly = false
+  ): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/unlock/quick', {
       method: 'POST',
       body: JSON.stringify({
         slot_id: slotId,
-        hardware_secret_hex: hardwareSecretHex ?? null
+        hardware_secret_hex: hardwareSecretHex ?? null,
+        read_only: readOnly
       })
     });
   }
@@ -350,10 +359,12 @@ export class DaemonClient {
     });
   }
 
-  listEntries(includeRecycleBin = false): Promise<EntrySummaryDto[]> {
-    return this.request<EntrySummaryDto[]>(
-      `/v1/entries?include_recycle_bin=${includeRecycleBin ? 'true' : 'false'}`
-    );
+  listEntries(includeRecycleBin = false, query?: string): Promise<EntrySummaryDto[]> {
+    const trimmed = query?.trim();
+    const qs = trimmed
+      ? `?include_recycle_bin=${includeRecycleBin ? 'true' : 'false'}&q=${encodeURIComponent(trimmed)}`
+      : `?include_recycle_bin=${includeRecycleBin ? 'true' : 'false'}`;
+    return this.request<EntrySummaryDto[]>(`/v1/entries${qs}`);
   }
 
   getEntry(uuid: string): Promise<EntryDetailDto> {
@@ -444,6 +455,10 @@ export class DaemonClient {
       method: 'POST',
       body: JSON.stringify({ text, clear_after_secs: clearAfterSecs })
     });
+  }
+
+  clearClipboard(): Promise<void> {
+    return this.request<void>('/v1/tools/clipboard', { method: 'DELETE' });
   }
 
   biometricDevices(): Promise<DetectedBiometricDevice[]> {

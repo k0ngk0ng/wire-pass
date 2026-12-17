@@ -99,11 +99,13 @@ struct Kdbx3Header {
 }
 
 struct Kdbx4Header {
+    minor_version: u16,
     cipher_id: [u8; 16],
     compression_gzip: bool,
     master_seed: Vec<u8>,
     encryption_iv: Vec<u8>,
     kdf_params: BTreeMap<String, Vec<u8>>,
+    extra_fields: Vec<(u8, Vec<u8>)>,
     header_end: usize,
 }
 
@@ -450,12 +452,14 @@ fn parse_variant_dict(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, CoreError
 }
 
 fn parse_kdbx4_header(bytes: &[u8]) -> Result<Kdbx4Header, CoreError> {
+    let minor_version = u16::from_le_bytes([bytes[8], bytes[9]]);
     let mut pos = 12usize;
     let mut cipher_id = [0u8; 16];
     let mut compression_gzip = false;
     let mut master_seed = Vec::new();
     let mut encryption_iv = Vec::new();
     let mut kdf_params = BTreeMap::new();
+    let mut extra_fields = Vec::new();
 
     while pos + 5 <= bytes.len() {
         let field_id = bytes[pos];
@@ -474,11 +478,13 @@ fn parse_kdbx4_header(bytes: &[u8]) -> Result<Kdbx4Header, CoreError> {
         match field_id {
             0 => {
                 return Ok(Kdbx4Header {
+                    minor_version,
                     cipher_id,
                     compression_gzip,
                     master_seed,
                     encryption_iv,
                     kdf_params,
+                    extra_fields,
                     header_end: pos,
                 });
             }
@@ -500,7 +506,7 @@ fn parse_kdbx4_header(bytes: &[u8]) -> Result<Kdbx4Header, CoreError> {
             4 => master_seed = field_data.to_vec(),
             7 => encryption_iv = field_data.to_vec(),
             11 => kdf_params = parse_variant_dict(field_data)?,
-            _ => {}
+            other => extra_fields.push((other, field_data.to_vec())),
         }
     }
     Err(CoreError::KdbxError(
@@ -546,7 +552,15 @@ fn derive_kdbx4_transformed_key(
                 .ok_or_else(|| CoreError::KdbxError("missing aes kdf rounds".to_string()))?,
         )?;
         let out = Zeroizing::new(transform_key_aes(composite, &seed, rounds)?);
-        return Ok((out, KdbxKdfParams::standard()));
+        return Ok((
+            out,
+            KdbxKdfParams {
+                algo: KdbxKdfAlgo::Aes,
+                memory_bytes: 0,
+                iterations: rounds,
+                parallelism: 1,
+            },
+        ));
     }
 
     let (algo, model_algo) = if uuid.as_slice() == KDF_ARGON2D {
@@ -657,13 +671,19 @@ fn read_kdbx4_hmac_blocks(data: &[u8], hmac_key_64: &[u8]) -> Result<Vec<u8>, Co
     ))
 }
 
-fn parse_kdbx4_inner_header(
-    raw: &[u8],
-) -> Result<(ProtectedStream, BTreeMap<usize, KdbxBinary>, usize), CoreError> {
+struct InnerHeaderParsed {
+    stream: ProtectedStream,
+    binaries: BTreeMap<usize, KdbxBinary>,
+    extra_fields: Vec<(u8, Vec<u8>)>,
+    xml_offset: usize,
+}
+
+fn parse_kdbx4_inner_header(raw: &[u8]) -> Result<InnerHeaderParsed, CoreError> {
     let mut pos = 0usize;
     let mut stream_id = 0u32;
     let mut stream_key = Zeroizing::new(Vec::new());
     let mut binaries = BTreeMap::new();
+    let mut extra_fields = Vec::new();
     let mut next_bin_idx = 0usize;
 
     while pos + 5 <= raw.len() {
@@ -690,7 +710,12 @@ fn parse_kdbx4_inner_header(
                         )));
                     }
                 };
-                return Ok((stream, binaries, pos));
+                return Ok(InnerHeaderParsed {
+                    stream,
+                    binaries,
+                    extra_fields,
+                    xml_offset: pos,
+                });
             }
             1 => {
                 if field_data.len() == 4 {
@@ -714,7 +739,7 @@ fn parse_kdbx4_inner_header(
                 );
                 next_bin_idx += 1;
             }
-            _ => {}
+            other => extra_fields.push((other, field_data.to_vec())),
         }
     }
     Err(CoreError::KdbxError(
@@ -790,15 +815,18 @@ fn read_kdbx4(bytes: &[u8], composite: &CompositeKey) -> Result<KdbxDatabase, Co
         decrypted.to_vec()
     });
 
-    let (mut inner_stream, inner_binaries, xml_offset) = parse_kdbx4_inner_header(&decompressed)?;
+    let mut inner = parse_kdbx4_inner_header(&decompressed)?;
     let xml = Zeroizing::new(
-        String::from_utf8(decompressed[xml_offset..].to_vec())
+        String::from_utf8(decompressed[inner.xml_offset..].to_vec())
             .map_err(|_| CoreError::KdbxError("invalid kdbx4 xml utf8".to_string()))?,
     );
-    let mut db = parse_kdbx_xml(&xml, &mut inner_stream, inner_binaries, true)?;
+    let mut db = parse_kdbx_xml(&xml, &mut inner.stream, inner.binaries, true)?;
+    db.minor_version = header.minor_version;
     db.cipher = cipher_kind;
     db.kdf = kdf_model;
     db.compression_gzip = header.compression_gzip;
+    db.extra_outer_fields = header.extra_fields;
+    db.extra_inner_fields = inner.extra_fields;
     Ok(db)
 }
 
@@ -850,6 +878,95 @@ fn encode_kdbx4_datetime(dt: DateTime<Utc>) -> String {
     B64.encode(secs_since_0001.to_le_bytes())
 }
 
+enum ExtraOwner {
+    Meta,
+    Group,
+    Entry,
+}
+
+fn is_modeled_meta_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "Generator"
+            | "DatabaseName"
+            | "DatabaseDescription"
+            | "DefaultUserName"
+            | "MemoryProtection"
+            | "Binaries"
+            | "RecycleBinEnabled"
+            | "RecycleBinUUID"
+            | "HistoryMaxItems"
+            | "HistoryMaxSize"
+            | "SettingsChanged"
+            | "CustomData"
+            | "HeaderHash"
+    )
+}
+
+fn is_modeled_group_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "UUID"
+            | "Name"
+            | "Notes"
+            | "Tags"
+            | "IconID"
+            | "Times"
+            | "IsExpanded"
+            | "CustomData"
+            | "Entry"
+            | "Group"
+    )
+}
+
+fn is_modeled_entry_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "UUID"
+            | "IconID"
+            | "ForegroundColor"
+            | "BackgroundColor"
+            | "OverrideURL"
+            | "Tags"
+            | "Times"
+            | "String"
+            | "Binary"
+            | "CustomData"
+            | "History"
+    )
+}
+
+fn extra_owner_for(parent: &str, tag: &str) -> Option<ExtraOwner> {
+    if parent == "Meta" && !is_modeled_meta_tag(tag) {
+        Some(ExtraOwner::Meta)
+    } else if parent == "Group" && !is_modeled_group_tag(tag) {
+        Some(ExtraOwner::Group)
+    } else if parent == "Entry" && !is_modeled_entry_tag(tag) {
+        Some(ExtraOwner::Entry)
+    } else {
+        None
+    }
+}
+
+fn has_extra_tag(extras: &[String], tag: &str) -> bool {
+    let open_gt = format!("<{tag}>");
+    let open_sp = format!("<{tag} ");
+    let open_sl = format!("<{tag}/>");
+    extras
+        .iter()
+        .any(|s| s.starts_with(&open_gt) || s.starts_with(&open_sp) || s.starts_with(&open_sl))
+}
+
+fn write_extra_xml<W: Write>(writer: &mut Writer<W>, extras: &[String]) -> Result<(), CoreError> {
+    for raw in extras {
+        writer
+            .get_mut()
+            .write_all(raw.as_bytes())
+            .map_err(|e| CoreError::KdbxError(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn parse_kdbx_xml(
     xml: &str,
     stream: &mut ProtectedStream,
@@ -871,18 +988,86 @@ fn parse_kdbx_xml(
     let mut cur_str_protected = false;
     let mut cur_custom_key = String::new();
     let mut cur_custom_val = String::new();
+    let mut cur_custom_mtime: Option<DateTime<Utc>> = None;
     let mut cur_bin_id: Option<usize> = None;
     let mut cur_bin_compressed = false;
     let mut cur_bin_b64 = String::new();
     let mut cur_del_uuid: Option<Uuid> = None;
     let mut cur_del_time = Utc::now();
     let mut text_buf = String::new();
+    let mut raw_capture: Option<(ExtraOwner, usize, Writer<Vec<u8>>)> = None;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+        let ev = match reader.read_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(err) => {
+                return Err(CoreError::KdbxError(format!("xml parse error: {err}")));
+            }
+        };
+        if let Some((owner, mut depth, mut cap_writer)) = raw_capture.take() {
+            let mut finished = false;
+            match ev {
+                Event::Start(e) => {
+                    depth += 1;
+                    cap_writer
+                        .write_event(Event::Start(e))
+                        .map_err(|err| CoreError::KdbxError(err.to_string()))?;
+                }
+                Event::End(e) => {
+                    cap_writer
+                        .write_event(Event::End(e))
+                        .map_err(|err| CoreError::KdbxError(err.to_string()))?;
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        finished = true;
+                    }
+                }
+                Event::Eof => {
+                    return Err(CoreError::KdbxError(
+                        "unexpected eof in xml subtree".to_string(),
+                    ));
+                }
+                other => {
+                    cap_writer
+                        .write_event(other)
+                        .map_err(|err| CoreError::KdbxError(err.to_string()))?;
+                }
+            }
+            if finished {
+                let raw = String::from_utf8_lossy(&cap_writer.into_inner()).into_owned();
+                match owner {
+                    ExtraOwner::Meta => meta.extra_xml.push(raw),
+                    ExtraOwner::Group => {
+                        if let Some(group) = group_stack.last_mut() {
+                            group.extra_xml.push(raw);
+                        }
+                    }
+                    ExtraOwner::Entry => {
+                        if let Some(entry) = entry_stack.last_mut() {
+                            entry.extra_xml.push(raw);
+                        }
+                    }
+                }
+            } else {
+                raw_capture = Some((owner, depth, cap_writer));
+            }
+            buf.clear();
+            continue;
+        }
+        match ev {
+            Event::Start(e) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let parent = path_stack.last().map(String::as_str).unwrap_or("");
+                if let Some(owner) = extra_owner_for(parent, &tag) {
+                    let mut cap_writer = Writer::new(Vec::new());
+                    cap_writer
+                        .write_event(Event::Start(e))
+                        .map_err(|err| CoreError::KdbxError(err.to_string()))?;
+                    raw_capture = Some((owner, 1, cap_writer));
+                    text_buf.clear();
+                    buf.clear();
+                    continue;
+                }
                 text_buf.clear();
 
                 match tag.as_str() {
@@ -945,6 +1130,7 @@ fn parse_kdbx_xml(
                     "Item" if parent == "CustomData" => {
                         cur_custom_key.clear();
                         cur_custom_val.clear();
+                        cur_custom_mtime = None;
                     }
                     "DeletedObject" => {
                         cur_del_uuid = None;
@@ -954,9 +1140,31 @@ fn parse_kdbx_xml(
                 }
                 path_stack.push(tag);
             }
-            Ok(Event::Empty(e)) => {
+            Event::Empty(e) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let parent = path_stack.last().map(String::as_str).unwrap_or("");
+                if let Some(owner) = extra_owner_for(parent, &tag) {
+                    let mut cap_writer = Writer::new(Vec::new());
+                    cap_writer
+                        .write_event(Event::Empty(e))
+                        .map_err(|err| CoreError::KdbxError(err.to_string()))?;
+                    let raw = String::from_utf8_lossy(&cap_writer.into_inner()).into_owned();
+                    match owner {
+                        ExtraOwner::Meta => meta.extra_xml.push(raw),
+                        ExtraOwner::Group => {
+                            if let Some(group) = group_stack.last_mut() {
+                                group.extra_xml.push(raw);
+                            }
+                        }
+                        ExtraOwner::Entry => {
+                            if let Some(entry) = entry_stack.last_mut() {
+                                entry.extra_xml.push(raw);
+                            }
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
                 if tag == "Value" && parent == "String" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"Protected" {
@@ -982,17 +1190,17 @@ fn parse_kdbx_xml(
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
+            Event::Text(t) => {
                 if let Ok(unescaped) = t.unescape() {
                     text_buf.push_str(unescaped.as_ref());
                 }
             }
-            Ok(Event::CData(c)) => {
+            Event::CData(c) => {
                 if let Ok(s) = std::str::from_utf8(c.as_ref()) {
                     text_buf.push_str(s);
                 }
             }
-            Ok(Event::End(e)) => {
+            Event::End(e) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 path_stack.pop();
                 let parent = path_stack.last().map(String::as_str).unwrap_or("");
@@ -1074,6 +1282,9 @@ fn parse_kdbx_xml(
                     ("Item", "Value") if grand == "CustomData" => {
                         cur_custom_val = text_buf.clone();
                     }
+                    ("Item", "LastModificationTime") if grand == "CustomData" => {
+                        cur_custom_mtime = Some(decode_kdbx_datetime(&text_buf, is_kdbx4));
+                    }
                     ("CustomData", "Item") => {
                         if !cur_custom_key.is_empty() {
                             if grand == "Entry" {
@@ -1081,16 +1292,25 @@ fn parse_kdbx_xml(
                                     entry
                                         .custom_data
                                         .insert(cur_custom_key.clone(), cur_custom_val.clone());
+                                    if let Some(mt) = cur_custom_mtime {
+                                        entry.custom_data_mtime.insert(cur_custom_key.clone(), mt);
+                                    }
                                 }
                             } else if grand == "Group" {
                                 if let Some(group) = group_stack.last_mut() {
                                     group
                                         .custom_data
                                         .insert(cur_custom_key.clone(), cur_custom_val.clone());
+                                    if let Some(mt) = cur_custom_mtime {
+                                        group.custom_data_mtime.insert(cur_custom_key.clone(), mt);
+                                    }
                                 }
                             } else if grand == "Meta" {
                                 meta.custom_data
                                     .insert(cur_custom_key.clone(), cur_custom_val.clone());
+                                if let Some(mt) = cur_custom_mtime {
+                                    meta.custom_data_mtime.insert(cur_custom_key.clone(), mt);
+                                }
                             }
                         }
                     }
@@ -1250,10 +1470,7 @@ fn parse_kdbx_xml(
                 }
                 text_buf.clear();
             }
-            Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(CoreError::KdbxError(format!("xml parse error: {err}")));
-            }
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -1261,6 +1478,7 @@ fn parse_kdbx_xml(
 
     let root = root_group.unwrap_or_else(|| KdbxGroup::new("Root"));
     Ok(KdbxDatabase {
+        minor_version: 0,
         cipher: KdbxCipher::Aes256Cbc,
         kdf: KdbxKdfParams::standard(),
         compression_gzip: true,
@@ -1268,6 +1486,8 @@ fn parse_kdbx_xml(
         root,
         deleted_objects,
         binaries,
+        extra_outer_fields: Vec::new(),
+        extra_inner_fields: Vec::new(),
     })
 }
 
@@ -1371,6 +1591,7 @@ fn write_times_xml<W: Write>(writer: &mut Writer<W>, times: &KdbxTimes) -> Resul
 fn write_custom_data_xml<W: Write>(
     writer: &mut Writer<W>,
     custom_data: &BTreeMap<String, String>,
+    custom_data_mtime: &BTreeMap<String, DateTime<Utc>>,
 ) -> Result<(), CoreError> {
     if custom_data.is_empty() {
         return Ok(());
@@ -1384,6 +1605,9 @@ fn write_custom_data_xml<W: Write>(
             .map_err(|e| CoreError::KdbxError(e.to_string()))?;
         write_text_elem(writer, "Key", k)?;
         write_text_elem(writer, "Value", v)?;
+        if let Some(mt) = custom_data_mtime.get(k) {
+            write_text_elem(writer, "LastModificationTime", &encode_kdbx4_datetime(*mt))?;
+        }
         writer
             .write_event(Event::End(BytesEnd::new("Item")))
             .map_err(|e| CoreError::KdbxError(e.to_string()))?;
@@ -1399,6 +1623,7 @@ fn write_entry_xml<W: Write>(
     entry: &KdbxEntry,
     meta: &KdbxMeta,
     stream: &mut ProtectedStream,
+    bin_map: &BTreeMap<usize, usize>,
     include_history: bool,
 ) -> Result<(), CoreError> {
     writer
@@ -1460,12 +1685,13 @@ fn write_entry_xml<W: Write>(
     }
 
     for (name, bin_ref) in &entry.binary_refs {
+        let mapped_ref = bin_map.get(bin_ref).copied().unwrap_or(*bin_ref);
         writer
             .write_event(Event::Start(BytesStart::new("Binary")))
             .map_err(|e| CoreError::KdbxError(e.to_string()))?;
         write_text_elem(writer, "Key", name)?;
         let mut ref_tag = BytesStart::new("Value");
-        let ref_str = bin_ref.to_string();
+        let ref_str = mapped_ref.to_string();
         ref_tag.push_attribute(("Ref", ref_str.as_str()));
         writer
             .write_event(Event::Empty(ref_tag))
@@ -1475,23 +1701,26 @@ fn write_entry_xml<W: Write>(
             .map_err(|e| CoreError::KdbxError(e.to_string()))?;
     }
 
-    writer
-        .write_event(Event::Start(BytesStart::new("AutoType")))
-        .map_err(|e| CoreError::KdbxError(e.to_string()))?;
-    write_text_elem(writer, "Enabled", "True")?;
-    write_text_elem(writer, "DataTransferObfuscation", "0")?;
-    writer
-        .write_event(Event::End(BytesEnd::new("AutoType")))
-        .map_err(|e| CoreError::KdbxError(e.to_string()))?;
+    if !has_extra_tag(&entry.extra_xml, "AutoType") {
+        writer
+            .write_event(Event::Start(BytesStart::new("AutoType")))
+            .map_err(|e| CoreError::KdbxError(e.to_string()))?;
+        write_text_elem(writer, "Enabled", "True")?;
+        write_text_elem(writer, "DataTransferObfuscation", "0")?;
+        writer
+            .write_event(Event::End(BytesEnd::new("AutoType")))
+            .map_err(|e| CoreError::KdbxError(e.to_string()))?;
+    }
+    write_extra_xml(writer, &entry.extra_xml)?;
 
-    write_custom_data_xml(writer, &entry.custom_data)?;
+    write_custom_data_xml(writer, &entry.custom_data, &entry.custom_data_mtime)?;
 
     if include_history {
         writer
             .write_event(Event::Start(BytesStart::new("History")))
             .map_err(|e| CoreError::KdbxError(e.to_string()))?;
         for hist in &entry.history {
-            write_entry_xml(writer, hist, meta, stream, false)?;
+            write_entry_xml(writer, hist, meta, stream, bin_map, false)?;
         }
         writer
             .write_event(Event::End(BytesEnd::new("History")))
@@ -1509,6 +1738,7 @@ fn write_group_xml<W: Write>(
     group: &KdbxGroup,
     meta: &KdbxMeta,
     stream: &mut ProtectedStream,
+    bin_map: &BTreeMap<usize, usize>,
 ) -> Result<(), CoreError> {
     writer
         .write_event(Event::Start(BytesStart::new("Group")))
@@ -1526,21 +1756,30 @@ fn write_group_xml<W: Write>(
         "IsExpanded",
         if group.is_expanded { "True" } else { "False" },
     )?;
-    write_text_elem(writer, "DefaultAutoTypeSequence", "")?;
-    write_text_elem(writer, "EnableAutoType", "null")?;
-    write_text_elem(writer, "EnableSearching", "null")?;
-    write_text_elem(
-        writer,
-        "LastTopVisibleEntry",
-        &encode_kdbx_uuid(Uuid::nil()),
-    )?;
-    write_custom_data_xml(writer, &group.custom_data)?;
+    if !has_extra_tag(&group.extra_xml, "DefaultAutoTypeSequence") {
+        write_text_elem(writer, "DefaultAutoTypeSequence", "")?;
+    }
+    if !has_extra_tag(&group.extra_xml, "EnableAutoType") {
+        write_text_elem(writer, "EnableAutoType", "null")?;
+    }
+    if !has_extra_tag(&group.extra_xml, "EnableSearching") {
+        write_text_elem(writer, "EnableSearching", "null")?;
+    }
+    if !has_extra_tag(&group.extra_xml, "LastTopVisibleEntry") {
+        write_text_elem(
+            writer,
+            "LastTopVisibleEntry",
+            &encode_kdbx_uuid(Uuid::nil()),
+        )?;
+    }
+    write_extra_xml(writer, &group.extra_xml)?;
+    write_custom_data_xml(writer, &group.custom_data, &group.custom_data_mtime)?;
 
     for entry in &group.entries {
-        write_entry_xml(writer, entry, meta, stream, true)?;
+        write_entry_xml(writer, entry, meta, stream, bin_map, true)?;
     }
     for child in &group.groups {
-        write_group_xml(writer, child, meta, stream)?;
+        write_group_xml(writer, child, meta, stream, bin_map)?;
     }
 
     writer
@@ -1552,6 +1791,7 @@ fn write_group_xml<W: Write>(
 fn render_kdbx4_xml(
     db: &KdbxDatabase,
     stream: &mut ProtectedStream,
+    bin_map: &BTreeMap<usize, usize>,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer
@@ -1569,22 +1809,39 @@ fn render_kdbx4_xml(
         .write_event(Event::Start(BytesStart::new("Meta")))
         .map_err(|e| CoreError::KdbxError(e.to_string()))?;
     let now_enc = encode_kdbx4_datetime(db.meta.settings_changed);
+    let m_extra = &db.meta.extra_xml;
     write_text_elem(&mut writer, "Generator", &db.meta.generator)?;
     write_text_elem(&mut writer, "DatabaseName", &db.meta.database_name)?;
-    write_text_elem(&mut writer, "DatabaseNameChanged", &now_enc)?;
+    if !has_extra_tag(m_extra, "DatabaseNameChanged") {
+        write_text_elem(&mut writer, "DatabaseNameChanged", &now_enc)?;
+    }
     write_text_elem(
         &mut writer,
         "DatabaseDescription",
         &db.meta.database_description,
     )?;
-    write_text_elem(&mut writer, "DatabaseDescriptionChanged", &now_enc)?;
+    if !has_extra_tag(m_extra, "DatabaseDescriptionChanged") {
+        write_text_elem(&mut writer, "DatabaseDescriptionChanged", &now_enc)?;
+    }
     write_text_elem(&mut writer, "DefaultUserName", &db.meta.default_username)?;
-    write_text_elem(&mut writer, "DefaultUserNameChanged", &now_enc)?;
-    write_text_elem(&mut writer, "MaintenanceHistoryDays", "365")?;
-    write_text_elem(&mut writer, "Color", "")?;
-    write_text_elem(&mut writer, "MasterKeyChanged", &now_enc)?;
-    write_text_elem(&mut writer, "MasterKeyChangeRec", "-1")?;
-    write_text_elem(&mut writer, "MasterKeyChangeForce", "-1")?;
+    if !has_extra_tag(m_extra, "DefaultUserNameChanged") {
+        write_text_elem(&mut writer, "DefaultUserNameChanged", &now_enc)?;
+    }
+    if !has_extra_tag(m_extra, "MaintenanceHistoryDays") {
+        write_text_elem(&mut writer, "MaintenanceHistoryDays", "365")?;
+    }
+    if !has_extra_tag(m_extra, "Color") {
+        write_text_elem(&mut writer, "Color", "")?;
+    }
+    if !has_extra_tag(m_extra, "MasterKeyChanged") {
+        write_text_elem(&mut writer, "MasterKeyChanged", &now_enc)?;
+    }
+    if !has_extra_tag(m_extra, "MasterKeyChangeRec") {
+        write_text_elem(&mut writer, "MasterKeyChangeRec", "-1")?;
+    }
+    if !has_extra_tag(m_extra, "MasterKeyChangeForce") {
+        write_text_elem(&mut writer, "MasterKeyChangeForce", "-1")?;
+    }
 
     writer
         .write_event(Event::Start(BytesStart::new("MemoryProtection")))
@@ -1634,9 +1891,11 @@ fn render_kdbx4_xml(
         .write_event(Event::End(BytesEnd::new("MemoryProtection")))
         .map_err(|e| CoreError::KdbxError(e.to_string()))?;
 
-    writer
-        .write_event(Event::Empty(BytesStart::new("CustomIcons")))
-        .map_err(|e| CoreError::KdbxError(e.to_string()))?;
+    if !has_extra_tag(m_extra, "CustomIcons") {
+        writer
+            .write_event(Event::Empty(BytesStart::new("CustomIcons")))
+            .map_err(|e| CoreError::KdbxError(e.to_string()))?;
+    }
     write_text_elem(
         &mut writer,
         "RecycleBinEnabled",
@@ -1651,23 +1910,33 @@ fn render_kdbx4_xml(
         "RecycleBinUUID",
         &encode_kdbx_uuid(db.meta.recycle_bin_uuid),
     )?;
-    write_text_elem(&mut writer, "RecycleBinChanged", &now_enc)?;
-    write_text_elem(
-        &mut writer,
-        "EntryTemplatesGroup",
-        &encode_kdbx_uuid(Uuid::nil()),
-    )?;
-    write_text_elem(&mut writer, "EntryTemplatesGroupChanged", &now_enc)?;
-    write_text_elem(
-        &mut writer,
-        "LastSelectedGroup",
-        &encode_kdbx_uuid(Uuid::nil()),
-    )?;
-    write_text_elem(
-        &mut writer,
-        "LastTopVisibleGroup",
-        &encode_kdbx_uuid(Uuid::nil()),
-    )?;
+    if !has_extra_tag(m_extra, "RecycleBinChanged") {
+        write_text_elem(&mut writer, "RecycleBinChanged", &now_enc)?;
+    }
+    if !has_extra_tag(m_extra, "EntryTemplatesGroup") {
+        write_text_elem(
+            &mut writer,
+            "EntryTemplatesGroup",
+            &encode_kdbx_uuid(Uuid::nil()),
+        )?;
+    }
+    if !has_extra_tag(m_extra, "EntryTemplatesGroupChanged") {
+        write_text_elem(&mut writer, "EntryTemplatesGroupChanged", &now_enc)?;
+    }
+    if !has_extra_tag(m_extra, "LastSelectedGroup") {
+        write_text_elem(
+            &mut writer,
+            "LastSelectedGroup",
+            &encode_kdbx_uuid(Uuid::nil()),
+        )?;
+    }
+    if !has_extra_tag(m_extra, "LastTopVisibleGroup") {
+        write_text_elem(
+            &mut writer,
+            "LastTopVisibleGroup",
+            &encode_kdbx_uuid(Uuid::nil()),
+        )?;
+    }
     write_text_elem(
         &mut writer,
         "HistoryMaxItems",
@@ -1679,7 +1948,12 @@ fn render_kdbx4_xml(
         &db.meta.history_max_size.to_string(),
     )?;
     write_text_elem(&mut writer, "SettingsChanged", &now_enc)?;
-    write_custom_data_xml(&mut writer, &db.meta.custom_data)?;
+    write_extra_xml(&mut writer, m_extra)?;
+    write_custom_data_xml(
+        &mut writer,
+        &db.meta.custom_data,
+        &db.meta.custom_data_mtime,
+    )?;
     writer
         .write_event(Event::End(BytesEnd::new("Meta")))
         .map_err(|e| CoreError::KdbxError(e.to_string()))?;
@@ -1687,7 +1961,7 @@ fn render_kdbx4_xml(
     writer
         .write_event(Event::Start(BytesStart::new("Root")))
         .map_err(|e| CoreError::KdbxError(e.to_string()))?;
-    write_group_xml(&mut writer, &db.root, &db.meta, stream)?;
+    write_group_xml(&mut writer, &db.root, &db.meta, stream, bin_map)?;
 
     writer
         .write_event(Event::Start(BytesStart::new("DeletedObjects")))
@@ -1739,39 +2013,54 @@ pub fn write_kdbx4_bytes(
     let mut encryption_iv = vec![0u8; iv_len];
     rng.fill_bytes(&mut encryption_iv);
 
-    let kdf_uuid = match db.kdf.algo {
-        KdbxKdfAlgo::Argon2id => KDF_ARGON2ID,
-        KdbxKdfAlgo::Argon2d => KDF_ARGON2D,
-    };
     let mut kdf_dict = Vec::new();
     kdf_dict.extend_from_slice(&0x0100u16.to_le_bytes());
-    write_variant_entry(&mut kdf_dict, 0x42, "$UUID", &kdf_uuid);
-    write_variant_entry(&mut kdf_dict, 0x42, "S", &kdf_salt);
-    write_variant_entry(
-        &mut kdf_dict,
-        0x04,
-        "P",
-        &db.kdf.parallelism.max(1).to_le_bytes(),
-    );
-    write_variant_entry(
-        &mut kdf_dict,
-        0x05,
-        "M",
-        &db.kdf.memory_bytes.max(1024 * 1024).to_le_bytes(),
-    );
-    write_variant_entry(
-        &mut kdf_dict,
-        0x05,
-        "I",
-        &db.kdf.iterations.max(1).to_le_bytes(),
-    );
-    write_variant_entry(&mut kdf_dict, 0x04, "V", &0x13u32.to_le_bytes());
+    match db.kdf.algo {
+        KdbxKdfAlgo::Aes => {
+            write_variant_entry(&mut kdf_dict, 0x42, "$UUID", &KDF_AES);
+            write_variant_entry(&mut kdf_dict, 0x42, "S", &kdf_salt);
+            write_variant_entry(
+                &mut kdf_dict,
+                0x05,
+                "R",
+                &db.kdf.iterations.max(1).to_le_bytes(),
+            );
+        }
+        KdbxKdfAlgo::Argon2id | KdbxKdfAlgo::Argon2d => {
+            let kdf_uuid = match db.kdf.algo {
+                KdbxKdfAlgo::Argon2id => KDF_ARGON2ID,
+                KdbxKdfAlgo::Argon2d => KDF_ARGON2D,
+                KdbxKdfAlgo::Aes => KDF_AES,
+            };
+            write_variant_entry(&mut kdf_dict, 0x42, "$UUID", &kdf_uuid);
+            write_variant_entry(&mut kdf_dict, 0x42, "S", &kdf_salt);
+            write_variant_entry(
+                &mut kdf_dict,
+                0x04,
+                "P",
+                &db.kdf.parallelism.max(1).to_le_bytes(),
+            );
+            write_variant_entry(
+                &mut kdf_dict,
+                0x05,
+                "M",
+                &db.kdf.memory_bytes.max(1024 * 1024).to_le_bytes(),
+            );
+            write_variant_entry(
+                &mut kdf_dict,
+                0x05,
+                "I",
+                &db.kdf.iterations.max(1).to_le_bytes(),
+            );
+            write_variant_entry(&mut kdf_dict, 0x04, "V", &0x13u32.to_le_bytes());
+        }
+    }
     kdf_dict.push(0x00);
 
     let mut header = Vec::new();
     header.extend_from_slice(&KDBX_SIG1.to_le_bytes());
     header.extend_from_slice(&KDBX_SIG2.to_le_bytes());
-    header.extend_from_slice(&0u16.to_le_bytes());
+    header.extend_from_slice(&db.minor_version.to_le_bytes());
     header.extend_from_slice(&4u16.to_le_bytes());
     write_header_field_v4(&mut header, 2, &cipher_uuid);
     write_header_field_v4(
@@ -1782,6 +2071,9 @@ pub fn write_kdbx4_bytes(
     write_header_field_v4(&mut header, 4, &master_seed);
     write_header_field_v4(&mut header, 7, &encryption_iv);
     write_header_field_v4(&mut header, 11, &kdf_dict);
+    for (field_id, field_data) in &db.extra_outer_fields {
+        write_header_field_v4(&mut header, *field_id, field_data);
+    }
     write_header_field_v4(&mut header, 0, &[0x0D, 0x0A, 0x0D, 0x0A]);
 
     let parsed_dict = parse_variant_dict(&kdf_dict)?;
@@ -1804,8 +2096,14 @@ pub fn write_kdbx4_bytes(
     hdr_mac.update(&header);
     let header_hmac = hdr_mac.finalize().into_bytes();
 
+    let bin_map: BTreeMap<usize, usize> = db
+        .binaries
+        .keys()
+        .enumerate()
+        .map(|(new_idx, old_idx)| (*old_idx, new_idx))
+        .collect();
     let mut inner_stream = ProtectedStream::from_chacha20(&inner_stream_key[..])?;
-    let xml_bytes = render_kdbx4_xml(db, &mut inner_stream)?;
+    let xml_bytes = render_kdbx4_xml(db, &mut inner_stream, &bin_map)?;
 
     let mut inner_plain = Zeroizing::new(Vec::new());
     write_header_field_v4(&mut inner_plain, 1, &3u32.to_le_bytes());
@@ -1815,6 +2113,9 @@ pub fn write_kdbx4_bytes(
         entry.push(if bin.memory_protected { 0x01 } else { 0x00 });
         entry.extend_from_slice(&bin.data);
         write_header_field_v4(&mut inner_plain, 3, &entry);
+    }
+    for (field_id, field_data) in &db.extra_inner_fields {
+        write_header_field_v4(&mut inner_plain, *field_id, field_data);
     }
     write_header_field_v4(&mut inner_plain, 0, &[]);
     inner_plain.extend_from_slice(&xml_bytes);

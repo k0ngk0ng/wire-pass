@@ -19,6 +19,7 @@ struct UnlockedSession {
     db_path: PathBuf,
     composite: CompositeKey,
     db: KdbxDatabase,
+    read_only: bool,
 }
 
 static SESSION: OnceLock<Mutex<Option<UnlockedSession>>> = OnceLock::new();
@@ -124,28 +125,34 @@ fn collect_groups(group: &KdbxGroup, recycle_id: Option<Uuid>, prefix: &str, out
     }
 }
 
+fn entry_summary_json(entry: &KdbxEntry, group_path: &str, match_snippet: Option<String>) -> Value {
+    let tags: Vec<String> = entry
+        .tags
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut obj = json!({
+        "id": entry.uuid.to_string(),
+        "title": entry.title(),
+        "username": entry.username(),
+        "url": entry.url(),
+        "group": group_path,
+        "reference": entry_reference(group_path, entry.title()),
+        "tags": tags,
+        "has_totp": entry.totp_secret().is_some()
+    });
+    if let Some(snippet) = match_snippet {
+        obj["match_snippet"] = json!(snippet);
+    }
+    obj
+}
+
 fn list_entries_json(db: &KdbxDatabase) -> Vec<Value> {
     db.all_entries(false)
         .into_iter()
-        .map(|(entry, _, group_path)| {
-            let tags: Vec<String> = entry
-                .tags
-                .split([';', ','])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            json!({
-                "id": entry.uuid.to_string(),
-                "title": entry.title(),
-                "username": entry.username(),
-                "url": entry.url(),
-                "group": group_path,
-                "reference": entry_reference(&group_path, entry.title()),
-                "tags": tags,
-                "has_totp": entry.totp_secret().is_some()
-            })
-        })
+        .map(|(entry, _, group_path)| entry_summary_json(entry, &group_path, None))
         .collect()
 }
 
@@ -203,6 +210,7 @@ fn session_snapshot_json(db: &KdbxDatabase, composite_b64: Option<String>) -> Va
 #[derive(Debug, Deserialize)]
 struct MobileEntryInput {
     id: Option<String>,
+    group_id: Option<String>,
     group: Option<String>,
     title: String,
     username: Option<String>,
@@ -411,6 +419,7 @@ pub extern "C" fn wire_pass_session_create_db(
         db_path,
         composite,
         db,
+        read_only: false,
     });
     ok_json(snap)
 }
@@ -459,6 +468,7 @@ pub extern "C" fn wire_pass_session_open(
         db_path,
         composite,
         db,
+        read_only: false,
     });
     ok_json(snap)
 }
@@ -494,6 +504,7 @@ pub extern "C" fn wire_pass_session_open_with_key(
         db_path,
         composite,
         db,
+        read_only: false,
     });
     ok_json(snap)
 }
@@ -509,6 +520,157 @@ pub extern "C" fn wire_pass_session_list() -> *mut c_char {
         return err_json("vault is locked");
     };
     ok_json(session_snapshot_json(&session.db, None))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_browse(group_uuid: *const c_char) -> *mut c_char {
+    let gid_opt = match read_opt_c_str(group_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_ref() else {
+        return err_json("vault is locked");
+    };
+    let (group, path, is_root) = match gid_opt {
+        Some(id_str) => {
+            let uuid = match Uuid::parse_str(&id_str) {
+                Ok(u) => u,
+                Err(_) => return err_json("invalid group uuid"),
+            };
+            let Some((g, p)) = session.db.root.find_group_with_path(uuid) else {
+                return err_json("group not found");
+            };
+            (g, p, uuid == session.db.root.uuid)
+        }
+        None => (&session.db.root, session.db.root.name.clone(), true),
+    };
+    let recycle_id = session.db.active_recycle_bin();
+    let folders: Vec<Value> = group
+        .groups
+        .iter()
+        .filter(|child| {
+            if recycle_id == Some(child.uuid) {
+                return !child.entries.is_empty() || !child.groups.is_empty();
+            }
+            true
+        })
+        .map(|child| {
+            let child_path = format!("{path}/{}", child.name);
+            json!({
+                "id": child.uuid.to_string(),
+                "name": child.name,
+                "path": child_path,
+                "entry_count": child.entries.len(),
+                "folder_count": child.groups.len(),
+                "is_recycle_bin": recycle_id == Some(child.uuid)
+            })
+        })
+        .collect();
+    let entries: Vec<Value> = group
+        .entries
+        .iter()
+        .map(|e| entry_summary_json(e, &path, None))
+        .collect();
+    ok_json(json!({
+        "group_id": group.uuid.to_string(),
+        "name": if is_root { session.db.meta.database_name.clone() } else { group.name.clone() },
+        "path": path,
+        "is_root": is_root,
+        "folders": folders,
+        "entries": entries
+    }))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_search(query: *const c_char) -> *mut c_char {
+    let q = match read_c_str(query) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_ref() else {
+        return err_json("vault is locked");
+    };
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return ok_json(json!([]));
+    }
+    let hits: Vec<Value> = session
+        .db
+        .all_entries(false)
+        .into_iter()
+        .filter(|(entry, _, group_path)| entry.matches_query(trimmed, group_path))
+        .map(|(entry, _, group_path)| {
+            let snippet = entry.search_snippet(trimmed);
+            entry_summary_json(entry, &group_path, snippet)
+        })
+        .collect();
+    ok_json(json!(hits))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_create_group(
+    parent_uuid: *const c_char,
+    name: *const c_char,
+) -> *mut c_char {
+    let pid_opt = match read_opt_c_str(parent_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let raw_name = match read_c_str(name) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return err_json("group name is required");
+    }
+    let mut guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_mut() else {
+        return err_json("vault is locked");
+    };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
+    let new_group = KdbxGroup::new(trimmed);
+    let new_id = new_group.uuid;
+    let parent = match pid_opt {
+        Some(id_str) => {
+            let pid = match Uuid::parse_str(&id_str) {
+                Ok(u) => u,
+                Err(_) => return err_json("invalid parent group uuid"),
+            };
+            let Some(p) = session.db.root.find_group_mut(pid) else {
+                return err_json("parent group not found");
+            };
+            p
+        }
+        None => &mut session.db.root,
+    };
+    parent.groups.push(new_group);
+    if let Err(e) = save_kdbx4_atomic(&session.db_path, &session.db, &session.composite, true) {
+        return err_json(e.to_string());
+    }
+    ok_json(json!({
+        "id": new_id.to_string(),
+        "name": trimmed,
+        "entry_count": 0,
+        "folder_count": 0,
+        "is_recycle_bin": false
+    }))
 }
 
 #[no_mangle]
@@ -624,6 +786,9 @@ pub extern "C" fn wire_pass_session_save_entry(entry_json: *const c_char) -> *mu
     let Some(session) = guard.as_mut() else {
         return err_json("vault is locked");
     };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
     let target_uuid = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(id_str) => {
             let uuid = match Uuid::parse_str(id_str) {
@@ -658,13 +823,25 @@ pub extern "C" fn wire_pass_session_save_entry(entry_json: *const c_char) -> *mu
             uuid
         }
         None => {
-            let group_name = input
-                .group
+            let explicit_gid = input
+                .group_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("日常网站");
-            let gid = session.db.ensure_group_by_name(group_name);
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|u| session.db.root.find_group(*u).is_some());
+            let gid = match explicit_gid {
+                Some(u) => u,
+                None => {
+                    let group_name = input
+                        .group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("日常网站");
+                    session.db.ensure_group_by_name(group_name)
+                }
+            };
             let mut entry = KdbxEntry::new(title);
             if let Some(u) = &input.username {
                 entry.set_str("UserName", u, false);
@@ -721,6 +898,9 @@ pub extern "C" fn wire_pass_session_delete_entry(
     let Some(session) = guard.as_mut() else {
         return err_json("vault is locked");
     };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
     if let Err(e) = session.db.delete_entry(uuid, permanent != 0) {
         return err_json(e.to_string());
     }
@@ -758,6 +938,9 @@ pub extern "C" fn wire_pass_session_sync(
             let Some(session) = guard.as_ref() else {
                 return err_json("vault is locked");
             };
+            if session.read_only {
+                return err_json("数据库为只读模式");
+            }
             (session.db_path.clone(), session.composite.clone())
         };
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -803,6 +986,86 @@ pub extern "C" fn wire_pass_session_sync(
 
 #[no_mangle]
 #[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_open_remote(
+    db_path: *const c_char,
+    target_json: *const c_char,
+    password: *const c_char,
+    keyfile_path: *const c_char,
+) -> *mut c_char {
+    #[cfg(feature = "sync")]
+    {
+        let db_path = match read_c_str(db_path) {
+            Ok(v) => PathBuf::from(v),
+            Err(e) => return err_json(e),
+        };
+        let raw_target = match read_c_str(target_json) {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let pw = match read_opt_c_str(password) {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let kf_path = match read_opt_c_str(keyfile_path) {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let target: wire_pass_sync::SyncTarget = match serde_json::from_str(&raw_target) {
+            Ok(t) => t,
+            Err(e) => return err_json(format!("invalid sync target: {e}")),
+        };
+        let kf_bytes = match kf_path {
+            Some(p) => match load_keyfile(Path::new(&p)) {
+                Ok(b) => Some(b),
+                Err(e) => return err_json(e.to_string()),
+            },
+            None => None,
+        };
+        let composite = match CompositeKey::from_credentials(pw.as_deref(), kf_bytes.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return err_json(e.to_string()),
+        };
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => return err_json(e.to_string()),
+        };
+        if let Err(e) = rt.block_on(wire_pass_sync::sync_database_with_remote(
+            &db_path, &target, &composite, None, true,
+        )) {
+            if !db_path.exists() {
+                return err_json(e.to_string());
+            }
+        }
+        let (db, _) = match open_kdbx_file(&db_path, &composite) {
+            Ok(pair) => pair,
+            Err(e) => return err_json(e.to_string()),
+        };
+        let key_b64 = B64.encode(composite.as_bytes());
+        let snap = session_snapshot_json(&db, Some(key_b64));
+        let mut guard = match session_lock() {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        *guard = Some(UnlockedSession {
+            db_path,
+            composite,
+            db,
+            read_only: false,
+        });
+        ok_json(snap)
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let _ = (db_path, target_json, password, keyfile_path);
+        err_json("offline build disables direct network sync")
+    }
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
 pub extern "C" fn wire_pass_sync_test(target_json: *const c_char) -> *mut c_char {
     #[cfg(feature = "sync")]
     {
@@ -834,6 +1097,20 @@ pub extern "C" fn wire_pass_sync_test(target_json: *const c_char) -> *mut c_char
         let _ = target_json;
         err_json("offline build disables direct network sync")
     }
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_set_read_only(read_only: c_int) -> *mut c_char {
+    let mut guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_mut() else {
+        return err_json("vault is locked");
+    };
+    session.read_only = read_only != 0;
+    ok_json(json!({ "read_only": session.read_only }))
 }
 
 #[no_mangle]

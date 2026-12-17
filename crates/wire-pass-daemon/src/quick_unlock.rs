@@ -113,7 +113,17 @@ impl QuickUnlockStore {
         Ok(CompositeKey::from_raw(arr))
     }
 
-    pub fn unlock_os_biometric(&self, slot_id: &str) -> Result<CompositeKey, DaemonError> {
+    pub fn has_os_biometric_slot(&self, slot_id: &str) -> bool {
+        self.slots
+            .get(slot_id)
+            .is_some_and(|s| s.session_gate_key.is_some())
+    }
+
+    pub fn unlock_os_biometric(
+        &self,
+        slot_id: &str,
+        verify: impl FnOnce() -> Result<(), DaemonError>,
+    ) -> Result<CompositeKey, DaemonError> {
         let slot = self
             .slots
             .get(slot_id)
@@ -121,6 +131,7 @@ impl QuickUnlockStore {
         let wrap_key = slot.session_gate_key.as_ref().ok_or_else(|| {
             DaemonError::Unauthorized("slot requires hardware secret".to_string())
         })?;
+        verify()?;
         let aad = format!("wirepass-quick-unlock:{slot_id}");
         let plain = Zeroizing::new(
             decrypt_aead(wrap_key, &slot.encrypted_composite, aad.as_bytes())

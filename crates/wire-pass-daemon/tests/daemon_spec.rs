@@ -247,3 +247,88 @@ fn ssh_agent_signs_keys_from_kdbx_entries() {
     let sig = Signature::from_slice(&sig_bytes).unwrap();
     assert!(verifying.verify(challenge, &sig).is_ok());
 }
+
+#[test]
+fn read_only_mode_and_noop_merge_never_modify_disk_or_create_backup() {
+    let (dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    let db_path = dir.path().join("vault.kdbx");
+    let backup_path = dir.path().join("vault.old.kdbx");
+    let orig_bytes = std::fs::read(&db_path).unwrap();
+
+    daemon
+        .unlock_with_options(Some("Master-Kdbx-2026!"), None, false, true)
+        .unwrap();
+    assert!(daemon.status().read_only);
+    assert!(!daemon.status().locked);
+    assert!(daemon.list_entries(false).is_ok());
+
+    assert!(matches!(
+        daemon.create_group("Blocked", None),
+        Err(DaemonError::ReadOnly)
+    ));
+    assert!(matches!(
+        daemon.create_entry(EntryMutationInput {
+            group_uuid: None,
+            group_name: None,
+            title: "Blocked".to_string(),
+            username: None,
+            password: None,
+            url: None,
+            notes: None,
+            tags: None,
+            totp_secret: None,
+            ssh_private_key: None,
+            custom_fields: None,
+            ai_policy: None,
+        }),
+        Err(DaemonError::ReadOnly)
+    ));
+    assert!(matches!(
+        daemon.merge_external_changes(),
+        Err(DaemonError::ReadOnly)
+    ));
+    assert!(matches!(
+        daemon.prepare_remote_sync(),
+        Err(DaemonError::ReadOnly)
+    ));
+    assert_eq!(std::fs::read(&db_path).unwrap(), orig_bytes);
+    assert!(!backup_path.exists());
+
+    daemon.lock("test");
+    assert!(!daemon.status().read_only);
+
+    daemon
+        .unlock_with_options(Some("Master-Kdbx-2026!"), None, false, false)
+        .unwrap();
+    assert!(!daemon.status().read_only);
+    let report = daemon.merge_external_changes().unwrap();
+    assert_eq!(report.entries_added, 0);
+    assert_eq!(report.entries_updated, 0);
+    assert_eq!(report.entries_deleted, 0);
+    assert_eq!(std::fs::read(&db_path).unwrap(), orig_bytes);
+    assert!(!backup_path.exists());
+}
+
+#[test]
+fn os_quick_unlock_requires_verified_biometric_gate() {
+    use wire_pass_daemon::quick_unlock::QuickUnlockStore;
+
+    let composite = CompositeKey::from_credentials(Some("Gate-2026!"), None).unwrap();
+    let mut store = QuickUnlockStore::default();
+    store
+        .enroll_os_biometric("macos-touch-id", "Touch ID", "macos_touch_id", &composite)
+        .unwrap();
+
+    let denied = store.unlock_os_biometric("macos-touch-id", || {
+        Err(DaemonError::Unauthorized("user cancelled".to_string()))
+    });
+    assert!(denied.is_err());
+
+    let missing = store.unlock_os_biometric("no-such-slot", || Ok(()));
+    assert!(missing.is_err());
+
+    let allowed = store
+        .unlock_os_biometric("macos-touch-id", || Ok(()))
+        .unwrap();
+    assert_eq!(allowed.as_bytes(), composite.as_bytes());
+}

@@ -1,17 +1,19 @@
 import SwiftUI
 
 struct SyncSettingsView: View {
-    @Binding var config: SyncConfig
-    let isUnlocked: Bool
+    let title: String
+    let showNameField: Bool
+    let saveLabel: String
+    @State private var displayName: String
+    @State private var config: SyncConfig
     let onTest: (SyncConfig) async -> String
-    let onSaveAndSync: (SyncConfig) async -> String
+    let onSave: (String, SyncConfig) async -> String?
 
     @Environment(\.dismiss) private var dismiss
     @State private var busy = false
     @State private var statusMessage = ""
 
     private let providers: [(String, String)] = [
-        ("none", "关闭"),
         ("webdav", "WebDAV"),
         ("s3", "S3"),
         ("onedrive", "OneDrive"),
@@ -19,11 +21,39 @@ struct SyncSettingsView: View {
         ("dropbox", "Dropbox")
     ]
 
+    init(
+        title: String = "远程连接",
+        initialName: String = "",
+        initialConfig: SyncConfig = SyncConfig(),
+        showNameField: Bool = false,
+        saveLabel: String = "保存",
+        onTest: @escaping (SyncConfig) async -> String,
+        onSave: @escaping (String, SyncConfig) async -> String?
+    ) {
+        self.title = title
+        self.showNameField = showNameField
+        self.saveLabel = saveLabel
+        var normalized = initialConfig
+        if normalized.kind == "none" || normalized.kind.isEmpty {
+            normalized.kind = "webdav"
+        }
+        _displayName = State(initialValue: initialName)
+        _config = State(initialValue: normalized)
+        self.onTest = onTest
+        self.onSave = onSave
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("协议与网盘") {
-                    Picker("方式", selection: $config.kind) {
+                if showNameField {
+                    Section {
+                        TextField("名称", text: $displayName)
+                    }
+                }
+
+                Section {
+                    Picker("协议", selection: $config.kind) {
                         ForEach(providers, id: \.0) { item in
                             Text(item.1).tag(item.0)
                         }
@@ -87,25 +117,12 @@ struct SyncSettingsView: View {
                 }
 
                 Section {
-                    if config.kind != "none" {
-                        Button("测试连接") {
-                            busy = true
-                            statusMessage = ""
-                            let snapshot = config
-                            Task {
-                                statusMessage = await onTest(snapshot)
-                                busy = false
-                            }
-                        }
-                        .disabled(busy)
-                    }
-
-                    Button(isUnlocked ? "保存并同步" : "保存") {
+                    Button("测试连接") {
                         busy = true
                         statusMessage = ""
                         let snapshot = config
                         Task {
-                            statusMessage = await onSaveAndSync(snapshot)
+                            statusMessage = await onTest(snapshot)
                             busy = false
                         }
                     }
@@ -120,13 +137,44 @@ struct SyncSettingsView: View {
                     }
                 }
             }
-            .navigationTitle("远程同步")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saveLabel) {
+                        busy = true
+                        statusMessage = ""
+                        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalName = name.isEmpty ? config.suggestedName : name
+                        let snapshot = config
+                        Task {
+                            if let err = await onSave(finalName, snapshot) {
+                                statusMessage = err
+                                busy = false
+                            } else {
+                                busy = false
+                                dismiss()
+                            }
+                        }
+                    }
+                    .disabled(busy || !isValid)
                 }
             }
+        }
+    }
+
+    private var isValid: Bool {
+        switch config.kind {
+        case "webdav":
+            return !config.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case "s3":
+            return !config.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !config.bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        default:
+            return !config.access_token.isEmpty || !config.refresh_token.isEmpty
         }
     }
 }

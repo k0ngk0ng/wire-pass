@@ -2,7 +2,8 @@ use crate::audit::AuditEvent;
 use crate::broker::{
     execute_proxy_http_request, run_with_injected_secrets, BrokerExecResult, ProxyCallResult,
 };
-use crate::clipboard::copy_concealed_with_auto_clear;
+use crate::clipboard::{clear_clipboard_if_ours, copy_concealed_with_auto_clear};
+use crate::error::DaemonError;
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
     AgentLease, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySummaryDto,
@@ -19,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
+use wire_pass_bio::platform::verify_native_os_biometric;
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx_model::MergeReport;
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
@@ -39,12 +41,14 @@ pub struct UnlockRequest {
     pub master_password: Option<String>,
     pub keyfile_path: Option<PathBuf>,
     pub enable_quick_unlock: Option<bool>,
+    pub read_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct QuickUnlockRequest {
     pub slot_id: String,
     pub hardware_secret_hex: Option<String>,
+    pub read_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +76,7 @@ pub struct CreateGroupRequest {
 #[derive(Debug, Deserialize)]
 pub struct ListEntriesQuery {
     pub include_recycle_bin: Option<bool>,
+    pub q: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,7 +262,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bio/quick-enroll", post(handle_bio_quick_enroll))
         .route("/v1/bio/quick-clear", post(handle_bio_quick_clear))
         .route("/v1/tools/genpass", post(handle_genpass))
-        .route("/v1/tools/clipboard", post(handle_clipboard))
+        .route(
+            "/v1/tools/clipboard",
+            post(handle_clipboard).delete(handle_clear_clipboard),
+        )
         .route("/v1/audit", get(handle_audit))
         .layer(middleware::from_fn(local_cors_middleware))
         .with_state(state)
@@ -296,10 +304,11 @@ async fn handle_unlock(
     check_auth(&headers, &st.bearer_token)?;
     let mut daemon = st.daemon.lock().await;
     daemon
-        .unlock(
+        .unlock_with_options(
             req.master_password.as_deref(),
             req.keyfile_path.as_deref(),
             req.enable_quick_unlock.unwrap_or(true),
+            req.read_only.unwrap_or(false),
         )
         .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
     Ok(Json(daemon.status()))
@@ -311,15 +320,36 @@ async fn handle_quick_unlock(
     Json(req): Json<QuickUnlockRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
-    let hw_bytes = match req.hardware_secret_hex {
-        Some(h) => {
-            Some(hex::decode(&h).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?)
-        }
-        None => None,
+    let read_only = req.read_only.unwrap_or(false);
+    if let Some(h) = req.hardware_secret_hex {
+        let hw_bytes =
+            hex::decode(&h).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .unlock_quick_hardware(&req.slot_id, &hw_bytes, read_only)
+            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        return Ok(Json(daemon.status()));
+    }
+    let has_slot = {
+        let daemon = st.daemon.lock().await;
+        daemon.has_os_biometric_slot(&req.slot_id)
     };
+    if !has_slot {
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "快速解锁凭据不可用，请使用主密码",
+        ));
+    }
+    let verified = tokio::task::spawn_blocking(|| verify_native_os_biometric("解锁 WirePass"))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut daemon = st.daemon.lock().await;
+    if let Err(err) = verified {
+        daemon.record_audit_denied("biometric", "unlock_quick", &req.slot_id);
+        return Err(err_resp(StatusCode::UNAUTHORIZED, err.to_string()));
+    }
     daemon
-        .unlock_quick(&req.slot_id, hw_bytes.as_deref())
+        .unlock_quick_os_verified(&req.slot_id, read_only, || Ok(()))
         .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
     Ok(Json(daemon.status()))
 }
@@ -355,7 +385,7 @@ async fn handle_create_group(
     let mut daemon = st.daemon.lock().await;
     let g = daemon
         .create_group(&req.name, req.parent_uuid)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(g))
 }
 
@@ -367,7 +397,7 @@ async fn handle_list_entries(
     check_auth(&headers, &st.bearer_token)?;
     let mut daemon = st.daemon.lock().await;
     let list = daemon
-        .list_entries(q.include_recycle_bin.unwrap_or(false))
+        .search_entries(q.include_recycle_bin.unwrap_or(false), q.q.as_deref())
         .map_err(|e| err_resp(StatusCode::LOCKED, e.to_string()))?;
     Ok(Json(list))
 }
@@ -394,7 +424,7 @@ async fn handle_create_entry(
     let mut daemon = st.daemon.lock().await;
     let created = daemon
         .create_entry(req)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(created))
 }
 
@@ -408,7 +438,7 @@ async fn handle_update_entry(
     let mut daemon = st.daemon.lock().await;
     let updated = daemon
         .update_entry(id, req)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(updated))
 }
 
@@ -422,7 +452,7 @@ async fn handle_delete_entry(
     let mut daemon = st.daemon.lock().await;
     daemon
         .delete_entry(id, q.permanent.unwrap_or(false))
-        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e.to_string()))?;
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -450,7 +480,7 @@ async fn handle_merge_external(
     let mut daemon = st.daemon.lock().await;
     let report = daemon
         .merge_external_changes()
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(report))
 }
 
@@ -497,7 +527,7 @@ async fn handle_sync_run(
         let mut daemon = st.daemon.lock().await;
         daemon
             .prepare_remote_sync()
-            .map_err(|e| err_resp(StatusCode::LOCKED, e.to_string()))?
+            .map_err(|e| mutation_err(StatusCode::LOCKED, e))?
     };
     if !target.is_enabled() {
         let report = {
@@ -738,6 +768,24 @@ async fn handle_clipboard(
     copy_concealed_with_auto_clear(&req.text, req.clear_after_secs.unwrap_or(20))
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn handle_clear_clipboard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    clear_clipboard_if_ours();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn mutation_err(fallback: StatusCode, err: DaemonError) -> (StatusCode, Json<ApiErrorBody>) {
+    let code = match err {
+        DaemonError::ReadOnly => StatusCode::FORBIDDEN,
+        DaemonError::VaultLocked => StatusCode::LOCKED,
+        _ => fallback,
+    };
+    err_resp(code, err.to_string())
 }
 
 async fn handle_audit(

@@ -6,11 +6,67 @@ struct FfiEnvelope<T: Decodable>: Decodable {
     let error: String?
 }
 
+struct SavedDatabase: Codable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var sourceKind: String
+    var sourceLabel: String
+    var bookmarkData: Data?
+    var keyfileBookmarkData: Data?
+    var keyfileName: String?
+    var lastEtag: String?
+    var preferReadOnly: Bool? = nil
+
+    var isRemote: Bool {
+        sourceKind != "file"
+    }
+
+    var iconName: String {
+        switch sourceKind {
+        case "file":
+            return sourceLabel == "本机" ? "internaldrive.fill" : "folder.fill"
+        case "s3":
+            return "externaldrive.connected.to.line.below.fill"
+        case "webdav":
+            return "server.rack"
+        default:
+            return "cloud.fill"
+        }
+    }
+}
+
+enum VaultRoute: Hashable {
+    case folder(id: String?, title: String, isRoot: Bool)
+    case entry(id: String, title: String)
+}
+
 struct KdbxGroupInfo: Decodable, Identifiable, Hashable {
     let id: String
     let name: String
     let path: String
     let entry_count: Int
+}
+
+struct BrowseFolderItem: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let path: String?
+    let entry_count: Int
+    let folder_count: Int
+    let is_recycle_bin: Bool
+
+    var totalCount: Int {
+        entry_count + folder_count
+    }
+}
+
+struct BrowseResult: Decodable, Hashable {
+    let group_id: String
+    let name: String
+    let path: String
+    let is_root: Bool
+    let folders: [BrowseFolderItem]
+    let entries: [KdbxEntrySummary]
 }
 
 struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
@@ -21,6 +77,7 @@ struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
     let group: String
     let reference: String?
     let has_totp: Bool
+    let match_snippet: String?
 }
 
 struct KdbxEntrySecret: Decodable, Identifiable {
@@ -70,7 +127,8 @@ struct RemoteSyncResult: Decodable {
 
 struct MobileEntryInput: Encodable {
     let id: String?
-    let group: String
+    let group_id: String?
+    let group: String?
     let title: String
     let username: String
     let password: String
@@ -80,7 +138,7 @@ struct MobileEntryInput: Encodable {
 }
 
 struct SyncConfig: Codable, Equatable {
-    var kind: String = "none"
+    var kind: String = "webdav"
     var url: String = ""
     var username: String = ""
     var password: String = ""
@@ -99,36 +157,66 @@ struct SyncConfig: Codable, Equatable {
     var access_token: String = ""
     var refresh_token: String = ""
 
+    var providerLabel: String {
+        switch kind {
+        case "webdav": return "WebDAV"
+        case "s3": return "S3"
+        case "onedrive": return "OneDrive"
+        case "google_drive": return "Google Drive"
+        case "dropbox": return "Dropbox"
+        default: return kind
+        }
+    }
+
+    var suggestedName: String {
+        let raw: String
+        switch kind {
+        case "webdav":
+            raw = URL(string: url)?.deletingPathExtension().lastPathComponent ?? ""
+        case "s3":
+            raw = (key as NSString).lastPathComponent
+        case "google_drive":
+            raw = file_name
+        default:
+            raw = (remote_path as NSString).lastPathComponent
+        }
+        let cleaned = raw
+            .replacingOccurrences(of: ".kdbx", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? providerLabel : cleaned
+    }
+
     func toTargetJson() -> String {
         var dict: [String: Any] = ["kind": kind]
         switch kind {
         case "webdav":
-            dict["url"] = url
+            dict["url"] = url.trimmingCharacters(in: .whitespacesAndNewlines)
             dict["username"] = username
             dict["password"] = password
             dict["bearer_token"] = bearer_token
             dict["allow_insecure_http"] = allow_insecure_http
         case "s3":
-            dict["endpoint"] = endpoint
-            dict["region"] = region
-            dict["bucket"] = bucket
-            dict["key"] = key
+            dict["endpoint"] = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            dict["region"] = region.trimmingCharacters(in: .whitespacesAndNewlines)
+            dict["bucket"] = bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+            dict["key"] = key.trimmingCharacters(in: .whitespacesAndNewlines)
             dict["access_key_id"] = access_key_id
             dict["secret_access_key"] = secret_access_key
             dict["path_style"] = path_style
             dict["allow_insecure_http"] = allow_insecure_http
         case "onedrive":
-            dict["remote_path"] = remote_path
+            dict["remote_path"] = remote_path.trimmingCharacters(in: .whitespacesAndNewlines)
             dict["client_id"] = client_id
             dict["access_token"] = access_token
             dict["refresh_token"] = refresh_token
         case "google_drive":
-            dict["file_name"] = file_name
+            dict["file_name"] = file_name.trimmingCharacters(in: .whitespacesAndNewlines)
             dict["client_id"] = client_id
             dict["access_token"] = access_token
             dict["refresh_token"] = refresh_token
         case "dropbox":
-            dict["remote_path"] = remote_path.hasPrefix("/") ? remote_path : "/\(remote_path)"
+            let trimmed = remote_path.trimmingCharacters(in: .whitespacesAndNewlines)
+            dict["remote_path"] = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
             dict["client_id"] = client_id
             dict["access_token"] = access_token
             dict["refresh_token"] = refresh_token

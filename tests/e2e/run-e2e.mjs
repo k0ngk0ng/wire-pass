@@ -710,8 +710,13 @@ try {
     const bioRes = await runCli(['bio', 'list']);
     assert.equal(bioRes.platform, process.platform === 'darwin' ? 'macos' : process.platform);
     assert.ok(Array.isArray(bioRes.devices));
-    if (process.platform === 'darwin') {
-      assert.ok(bioRes.devices.some((d) => d.driver === 'macos_touch_id'));
+    const hasTouchId = bioRes.devices.some((d) => d.driver === 'macos_touch_id');
+    const stNow = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'status']);
+    if (!hasTouchId) {
+      assert.ok(
+        !stNow.quick_unlock_slots.some((s) => s.provider === 'macos_touch_id'),
+        'must not enroll fake macOS Touch ID slot when unavailable'
+      );
     }
 
     const androidManifest = fs.readFileSync(
@@ -800,7 +805,8 @@ try {
         assert.ok(dom.includes('分组'), 'Desktop group tree rendered');
         assert.ok(dom.includes('设置'), 'Desktop Settings navigation rendered');
         assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state');
-        assert.ok(dom.includes('GitHub Web'), 'Desktop UI rendered KDBX entry');
+        assert.ok(dom.includes('日常网站'), 'Desktop UI rendered top-level folder');
+        assert.ok(dom.includes('status-bar'), 'Desktop UI rendered bottom status bar');
         assert.ok(!dom.includes('KeePassXC'), 'Desktop UI must not mention competitor KeePassXC');
         assert.ok(!dom.includes('1Password'), 'Desktop UI must not mention competitor 1Password');
         assert.ok(!dom.includes('（'), 'Desktop UI must not contain full-width parenthetical clutter');
@@ -994,6 +1000,95 @@ try {
       davServer.close();
     }
   });
+
+  await scenario('Full non-secret search (notes matched, password excluded) & read-only open', async () => {
+    const createResp = await fetch(`${daemonUrl}/v1/entries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        group_name: '日常网站',
+        title: 'Cloud Notes Item',
+        username: 'ops',
+        password: 'DO_NOT_SEARCH_SECRET_XYZ',
+        notes: '包含特殊关键词 樱花运维备忘',
+        custom_fields: { RegionCode: 'ap-northeast-1' }
+      })
+    });
+    assert.equal(createResp.status, 200);
+
+    const byNoteResp = await fetch(
+      `${daemonUrl}/v1/entries?q=${encodeURIComponent('樱花运维备忘')}`,
+      { headers: { Authorization: `Bearer ${bearerToken}` } }
+    );
+    const byNote = await byNoteResp.json();
+    assert.equal(byNote.length, 1);
+    assert.equal(byNote[0].title, 'Cloud Notes Item');
+    assert.ok(byNote[0].match_snippet.includes('樱花运维备忘'));
+
+    const byCustomResp = await fetch(
+      `${daemonUrl}/v1/entries?q=${encodeURIComponent('ap-northeast-1')}`,
+      { headers: { Authorization: `Bearer ${bearerToken}` } }
+    );
+    const byCustom = await byCustomResp.json();
+    assert.equal(byCustom.length, 1);
+
+    const byPassResp = await fetch(
+      `${daemonUrl}/v1/entries?q=${encodeURIComponent('DO_NOT_SEARCH_SECRET_XYZ')}`,
+      { headers: { Authorization: `Bearer ${bearerToken}` } }
+    );
+    const byPass = await byPassResp.json();
+    assert.equal(byPass.length, 0);
+
+    const cliNote = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'list',
+      '--search',
+      '樱花运维备忘'
+    ]);
+    assert.equal(cliNote.length, 1);
+
+    const oldBackup = path.join(tmpDir, 'WirePass.old.kdbx');
+    if (fs.existsSync(oldBackup)) {
+      fs.unlinkSync(oldBackup);
+    }
+    const beforeBytes = fs.readFileSync(dbPath);
+
+    await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'lock']);
+    const roUnlock = await fetch(`${daemonUrl}/v1/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        master_password: MASTER_PW,
+        keyfile_path: keyfilePath,
+        read_only: true
+      })
+    });
+    assert.equal(roUnlock.status, 200);
+    const roStatus = await roUnlock.json();
+    assert.equal(roStatus.read_only, true);
+
+    const roWrite = await fetch(`${daemonUrl}/v1/entries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({ title: 'Should Be Blocked' })
+    });
+    assert.equal(roWrite.status, 403);
+    assert.ok(Buffer.compare(fs.readFileSync(dbPath), beforeBytes) === 0);
+    assert.equal(fs.existsSync(oldBackup), false);
+    return { notesMatched: true, customFieldMatched: true, passwordExcluded: true, readOnlyBlocked: true };
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -1019,7 +1114,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.1 E2E Verification Report',
+  '# WirePass v0.2.2 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

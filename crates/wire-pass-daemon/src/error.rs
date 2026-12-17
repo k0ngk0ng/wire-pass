@@ -7,6 +7,8 @@ use wire_pass_ipc::error::IpcError;
 pub enum DaemonError {
     #[error("vault is locked")]
     VaultLocked,
+    #[error("数据库为只读模式")]
+    ReadOnly,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("unauthorized: {0}")]

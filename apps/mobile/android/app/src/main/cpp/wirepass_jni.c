@@ -125,6 +125,38 @@ Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionList(JNIEnv *env, jobject thiz) {
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionBrowse(
+    JNIEnv *env, jobject thiz, jstring group_uuid) {
+    (void)thiz;
+    const char *gid = borrow_utf(env, group_uuid);
+    char *res = wire_pass_session_browse(gid);
+    release_utf(env, group_uuid, gid);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionSearch(
+    JNIEnv *env, jobject thiz, jstring query) {
+    (void)thiz;
+    const char *q = borrow_utf(env, query);
+    char *res = wire_pass_session_search(q);
+    release_utf(env, query, q);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionCreateGroup(
+    JNIEnv *env, jobject thiz, jstring parent_uuid, jstring name) {
+    (void)thiz;
+    const char *pid = borrow_utf(env, parent_uuid);
+    const char *nm = borrow_utf(env, name);
+    char *res = wire_pass_session_create_group(pid, nm);
+    release_utf(env, name, nm);
+    release_utf(env, parent_uuid, pid);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionGetEntry(
     JNIEnv *env, jobject thiz, jstring entry_uuid) {
     (void)thiz;
@@ -187,6 +219,22 @@ Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionSync(
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionOpenRemote(
+    JNIEnv *env, jobject thiz, jstring db_path, jstring target_json, jstring password, jstring keyfile_path) {
+    (void)thiz;
+    const char *db = borrow_utf(env, db_path);
+    const char *tgt = borrow_utf(env, target_json);
+    const char *pw = borrow_utf(env, password);
+    const char *kf = borrow_utf(env, keyfile_path);
+    char *res = wire_pass_session_open_remote(db, tgt, pw, kf);
+    release_utf(env, keyfile_path, kf);
+    release_utf(env, password, pw);
+    release_utf(env, target_json, tgt);
+    release_utf(env, db_path, db);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_k0ngk0ng_wirepass_WirePassFfi_syncTest(
     JNIEnv *env, jobject thiz, jstring target_json) {
     (void)thiz;
@@ -194,6 +242,13 @@ Java_com_k0ngk0ng_wirepass_WirePassFfi_syncTest(
     char *res = wire_pass_sync_test(tgt);
     release_utf(env, target_json, tgt);
     return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionSetReadOnly(
+    JNIEnv *env, jobject thiz, jboolean read_only) {
+    (void)thiz;
+    return finish_json(env, wire_pass_session_set_read_only(read_only == JNI_TRUE ? 1 : 0));
 }
 
 JNIEXPORT jstring JNICALL
