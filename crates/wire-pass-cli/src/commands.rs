@@ -50,7 +50,14 @@ pub enum Commands {
         #[arg(long)]
         keyfile: Option<PathBuf>,
     },
-    Lock,
+    Lock {
+        #[arg(long, default_value_t = false)]
+        keep_ssh: bool,
+    },
+    Ssh {
+        #[command(subcommand)]
+        action: SshCommand,
+    },
     List {
         #[arg(long)]
         group: Option<String>,
@@ -139,6 +146,11 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum BioCommand {
     List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SshCommand {
+    Clear,
 }
 
 fn default_token_path() -> PathBuf {
@@ -342,15 +354,31 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Commands::Lock => {
+        Commands::Lock { keep_ssh } => {
             let token = read_token(cli.token_file.as_ref())?;
-            let res = daemon_post(&daemon_url, &token, "/v1/lock", json!({})).await?;
+            let payload = if keep_ssh {
+                json!({ "keep_ssh_keys": true })
+            } else {
+                json!({})
+            };
+            let res = daemon_post(&daemon_url, &token, "/v1/lock", payload).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
             );
             Ok(())
         }
+        Commands::Ssh { action } => match action {
+            SshCommand::Clear => {
+                let token = read_token(cli.token_file.as_ref())?;
+                let res = daemon_post(&daemon_url, &token, "/v1/ssh/clear", json!({})).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+        },
         Commands::List {
             group,
             search,

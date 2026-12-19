@@ -9,6 +9,7 @@ use crate::state::{
     AgentLease, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySummaryDto,
     GroupNodeDto, SyncStatusDto,
 };
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -64,7 +65,14 @@ pub struct UpdateConfigRequest {
     pub warm_ttl_secs: Option<u64>,
     pub max_distinct_domains_in_window: Option<usize>,
     pub backup_before_save: Option<bool>,
+    pub sync_system_ssh_agent: Option<bool>,
+    pub clear_ssh_agent_on_lock: Option<bool>,
     pub reset_circuit: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LockRequest {
+    pub keep_ssh_keys: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +236,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/unlock", post(handle_unlock))
         .route("/v1/unlock/quick", post(handle_quick_unlock))
         .route("/v1/lock", post(handle_lock))
+        .route("/v1/ssh/clear", post(handle_ssh_clear))
         .route(
             "/v1/groups",
             get(handle_list_groups).post(handle_create_group),
@@ -291,6 +300,8 @@ async fn handle_update_config(
         req.warm_ttl_secs,
         req.max_distinct_domains_in_window,
         req.backup_before_save,
+        req.sync_system_ssh_agent,
+        req.clear_ssh_agent_on_lock,
         req.reset_circuit.unwrap_or(false),
     );
     Ok(Json(daemon.status()))
@@ -357,10 +368,27 @@ async fn handle_quick_unlock(
 async fn handle_lock(
     State(st): State<AppState>,
     headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let req = if body.is_empty() {
+        LockRequest::default()
+    } else {
+        serde_json::from_slice::<LockRequest>(&body).unwrap_or_default()
+    };
+    let clear_override = req.keep_ssh_keys.map(|keep| !keep);
+    let mut daemon = st.daemon.lock().await;
+    daemon.lock_with_options("api_requested", clear_override);
+    Ok(Json(daemon.status()))
+}
+
+async fn handle_ssh_clear(
+    State(st): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     let mut daemon = st.daemon.lock().await;
-    daemon.lock("api_requested");
+    daemon.clear_ssh_agent_keys();
     Ok(Json(daemon.status()))
 }
 

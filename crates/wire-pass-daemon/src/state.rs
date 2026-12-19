@@ -4,10 +4,12 @@ use crate::clipboard::clear_clipboard_if_ours;
 use crate::error::DaemonError;
 use crate::hitl::{ApprovalDecision, ApprovalRequest, HitlApprover};
 use crate::quick_unlock::{QuickUnlockSlotInfo, QuickUnlockStore};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
+use crate::ssh_agent::{
+    add_keys_to_system_agent, entry_has_ssh_key, extract_entry_ssh_keys,
+    remove_blobs_from_system_agent, resolve_system_ssh_agent_socket, ExtractedSshKey,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +23,7 @@ use wire_pass_bio::platform::{
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx::{file_sha256, open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{
-    AiEntryPolicy, CompositeKey, KdbxDatabase, KdbxEntry, KdbxGroup, MergeReport,
+    AiEntryPolicy, CompositeKey, KdbxBinary, KdbxDatabase, KdbxEntry, KdbxGroup, MergeReport,
 };
 use wire_pass_core::keyfile::load_keyfile;
 use wire_pass_core::schema::{CompartmentId, EntryKind, SecurityTier};
@@ -40,6 +42,10 @@ pub struct DaemonConfig {
     pub domain_window_secs: u64,
     pub max_browser_requests_in_window: usize,
     pub backup_before_save: bool,
+    pub sync_system_ssh_agent: bool,
+    pub clear_ssh_agent_on_lock: bool,
+    pub system_ssh_agent_socket: Option<PathBuf>,
+    pub own_ssh_agent_socket: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -50,6 +56,10 @@ impl Default for DaemonConfig {
             domain_window_secs: 5,
             max_browser_requests_in_window: 20,
             backup_before_save: true,
+            sync_system_ssh_agent: false,
+            clear_ssh_agent_on_lock: true,
+            system_ssh_agent_socket: None,
+            own_ssh_agent_socket: None,
         }
     }
 }
@@ -79,6 +89,9 @@ pub struct DaemonStatus {
     pub warm_ttl_secs: u64,
     pub max_distinct_domains_in_window: usize,
     pub backup_before_save: bool,
+    pub sync_system_ssh_agent: bool,
+    pub clear_ssh_agent_on_lock: bool,
+    pub ssh_loaded_keys: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +209,14 @@ pub struct DaemonCore {
     sync_target: SyncTarget,
     last_sync_etag: Option<String>,
     last_synced_at: Option<String>,
+    loaded_system_ssh_blobs: Vec<Vec<u8>>,
+    active_system_ssh_socket: Option<PathBuf>,
+}
+
+impl Drop for DaemonCore {
+    fn drop(&mut self) {
+        self.clear_system_ssh_agent_keys();
+    }
 }
 
 impl DaemonCore {
@@ -235,6 +256,8 @@ impl DaemonCore {
             sync_target: SyncTarget::None,
             last_sync_etag: None,
             last_synced_at: None,
+            loaded_system_ssh_blobs: Vec::new(),
+            active_system_ssh_socket: None,
         })
     }
 
@@ -312,6 +335,7 @@ impl DaemonCore {
                 let (db, hash) = open_kdbx_file(&self.db_path, composite)?;
                 self.open_db = Some(db);
                 self.last_file_hash = Some(hash);
+                self.sync_system_ssh_agent_keys();
             }
         }
         self.last_sync_etag = etag;
@@ -365,6 +389,7 @@ impl DaemonCore {
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
+        self.sync_system_ssh_agent_keys();
         self.audit.record(
             "user",
             "unlock",
@@ -433,6 +458,7 @@ impl DaemonCore {
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
+        self.sync_system_ssh_agent_keys();
         self.audit
             .record("biometric", "unlock_quick", slot_id, "ok");
         Ok(())
@@ -452,12 +478,21 @@ impl DaemonCore {
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
+        self.sync_system_ssh_agent_keys();
         self.audit
             .record("biometric", "unlock_quick", slot_id, "ok");
         Ok(())
     }
 
     pub fn lock(&mut self, reason: &str) {
+        self.lock_with_options(reason, None);
+    }
+
+    pub fn lock_with_options(&mut self, reason: &str, clear_ssh_override: Option<bool>) {
+        let should_clear = clear_ssh_override.unwrap_or(self.config.clear_ssh_agent_on_lock);
+        if should_clear {
+            self.clear_system_ssh_agent_keys();
+        }
         self.open_db = None;
         self.read_only = false;
         self.active_composite = None;
@@ -465,6 +500,66 @@ impl DaemonCore {
         self.leases.clear();
         clear_clipboard_if_ours();
         self.audit.record("daemon", "lock", reason, "ok");
+    }
+
+    pub fn clear_ssh_agent_keys(&mut self) {
+        self.clear_system_ssh_agent_keys();
+    }
+
+    fn collect_unlocked_ssh_keys(&self) -> Vec<ExtractedSshKey> {
+        let Some(db) = self.open_db.as_ref() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for (entry, _, _) in db.all_entries(false) {
+            keys.extend(extract_entry_ssh_keys(entry, &db.binaries));
+        }
+        keys
+    }
+
+    fn sync_system_ssh_agent_keys(&mut self) {
+        self.clear_system_ssh_agent_keys();
+        if !self.config.sync_system_ssh_agent || self.open_db.is_none() {
+            return;
+        }
+        let keys = self.collect_unlocked_ssh_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let Some(sock) = resolve_system_ssh_agent_socket(
+            self.config.system_ssh_agent_socket.as_deref(),
+            self.config.own_ssh_agent_socket.as_deref(),
+        ) else {
+            return;
+        };
+        let added = add_keys_to_system_agent(&sock, &keys);
+        if !added.is_empty() {
+            let count = added.len();
+            self.active_system_ssh_socket = Some(sock);
+            self.loaded_system_ssh_blobs = added;
+            self.audit
+                .record("daemon", "ssh_agent_load", &format!("{count} keys"), "ok");
+        }
+    }
+
+    fn clear_system_ssh_agent_keys(&mut self) {
+        if self.loaded_system_ssh_blobs.is_empty() {
+            self.active_system_ssh_socket = None;
+            return;
+        }
+        let blobs = std::mem::take(&mut self.loaded_system_ssh_blobs);
+        let sock = self.active_system_ssh_socket.take().or_else(|| {
+            resolve_system_ssh_agent_socket(
+                self.config.system_ssh_agent_socket.as_deref(),
+                self.config.own_ssh_agent_socket.as_deref(),
+            )
+        });
+        let count = blobs.len();
+        if let Some(s) = sock {
+            remove_blobs_from_system_agent(&s, &blobs);
+        }
+        self.audit
+            .record("daemon", "ssh_agent_clear", &format!("{count} keys"), "ok");
     }
 
     pub fn forget_quick_unlock(&mut self) {
@@ -478,6 +573,8 @@ impl DaemonCore {
         warm_ttl_secs: Option<u64>,
         max_distinct_domains: Option<usize>,
         backup_before_save: Option<bool>,
+        sync_system_ssh_agent: Option<bool>,
+        clear_ssh_agent_on_lock: Option<bool>,
         reset_circuit: bool,
     ) {
         if let Some(secs) = warm_ttl_secs {
@@ -496,12 +593,28 @@ impl DaemonCore {
         if let Some(b) = backup_before_save {
             self.config.backup_before_save = b;
         }
+        if let Some(clear_ssh) = clear_ssh_agent_on_lock {
+            self.config.clear_ssh_agent_on_lock = clear_ssh;
+        }
+        if let Some(sync_ssh) = sync_system_ssh_agent {
+            if self.config.sync_system_ssh_agent != sync_ssh {
+                self.config.sync_system_ssh_agent = sync_ssh;
+                if sync_ssh {
+                    self.sync_system_ssh_agent_keys();
+                } else {
+                    self.clear_system_ssh_agent_keys();
+                }
+            }
+        }
         self.audit.record(
             "admin",
             "config_update",
             &format!(
-                "warm_ttl_secs={},max_domains={}",
-                self.config.warm_ttl_secs, self.config.max_distinct_domains_in_window
+                "warm_ttl_secs={},max_domains={},sync_ssh={},clear_ssh_on_lock={}",
+                self.config.warm_ttl_secs,
+                self.config.max_distinct_domains_in_window,
+                self.config.sync_system_ssh_agent,
+                self.config.clear_ssh_agent_on_lock
             ),
             "ok",
         );
@@ -557,6 +670,9 @@ impl DaemonCore {
             warm_ttl_secs: self.config.warm_ttl_secs,
             max_distinct_domains_in_window: self.config.max_distinct_domains_in_window,
             backup_before_save: self.config.backup_before_save,
+            sync_system_ssh_agent: self.config.sync_system_ssh_agent,
+            clear_ssh_agent_on_lock: self.config.clear_ssh_agent_on_lock,
+            ssh_loaded_keys: self.loaded_system_ssh_blobs.len(),
         }
     }
 
@@ -613,6 +729,7 @@ impl DaemonCore {
         };
         self.open_db = Some(remote_db);
         self.last_file_hash = Some(disk_hash);
+        self.sync_system_ssh_agent_keys();
         self.touch_activity();
         self.audit.record("sync", "kdbx_merge", "reload", "ok");
         Ok(report)
@@ -684,7 +801,8 @@ impl DaemonCore {
                 None => true,
             })
             .map(|(entry, gid, path)| {
-                let mut dto = to_entry_summary(entry, gid, &path, bin_uuid == Some(gid));
+                let mut dto =
+                    to_entry_summary(entry, &db.binaries, gid, &path, bin_uuid == Some(gid));
                 if let Some(term) = q {
                     dto.match_snippet = entry.search_snippet(term);
                 }
@@ -701,7 +819,7 @@ impl DaemonCore {
             .root
             .find_entry(uuid)
             .ok_or_else(|| DaemonError::NotFound(uuid.to_string()))?;
-        let dto = to_entry_detail(entry, gid, &path);
+        let dto = to_entry_detail(entry, &db.binaries, gid, &path);
         self.touch_activity();
         self.audit
             .record("admin", "entry_read", &dto.reference, "ok");
@@ -742,6 +860,7 @@ impl DaemonCore {
             group.entries.push(entry);
         }
         self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
         self.touch_activity();
         self.audit.record("admin", "entry_create", title, "ok");
         self.get_entry_detail(entry_id)
@@ -766,6 +885,7 @@ impl DaemonCore {
             entry.times.last_modification_time = Utc::now();
         }
         self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
         self.touch_activity();
         self.audit
             .record("admin", "entry_update", &uuid.to_string(), "ok");
@@ -780,6 +900,7 @@ impl DaemonCore {
             db.delete_entry(uuid, permanent)?;
         }
         self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
         self.touch_activity();
         self.audit
             .record("admin", "entry_delete", &uuid.to_string(), "ok");
@@ -1205,18 +1326,14 @@ impl DaemonCore {
 
     pub fn list_ssh_identities(&mut self) -> Result<Vec<(VerifyingKey, String)>, DaemonError> {
         self.check_idle_timeout();
-        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let mut keys = Vec::new();
-        for (entry, _, _) in db.all_entries(false) {
-            if let Some(seed_b64) = entry.ssh_private_key() {
-                if let Ok(raw) = B64.decode(seed_b64.as_bytes()) {
-                    if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
-                        let sk = SigningKey::from_bytes(&seed);
-                        keys.push((sk.verifying_key(), entry.title().to_string()));
-                    }
-                }
-            }
+        if self.open_db.is_none() {
+            return Err(DaemonError::VaultLocked);
         }
+        let keys = self
+            .collect_unlocked_ssh_keys()
+            .into_iter()
+            .filter_map(|k| k.ed25519_key.map(|sk| (sk.verifying_key(), k.label)))
+            .collect();
         Ok(keys)
     }
 
@@ -1226,35 +1343,32 @@ impl DaemonCore {
         data_to_sign: &[u8],
     ) -> Result<Vec<u8>, DaemonError> {
         self.check_idle_timeout();
-        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let mut matched: Option<(SigningKey, String)> = None;
-        for (entry, _, _) in db.all_entries(false) {
-            if let Some(seed_b64) = entry.ssh_private_key() {
-                if let Ok(raw) = B64.decode(seed_b64.as_bytes()) {
-                    if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
-                        let sk = SigningKey::from_bytes(&seed);
-                        let blob =
-                            crate::ssh_agent::openssh_ed25519_public_blob(&sk.verifying_key());
-                        if blob.as_slice() == key_blob {
-                            matched = Some((sk, entry.title().to_string()));
-                            break;
-                        }
-                    }
-                }
-            }
+        if self.open_db.is_none() {
+            return Err(DaemonError::VaultLocked);
         }
-        let Some((sk, label)) = matched else {
+        let matched = self.collect_unlocked_ssh_keys().into_iter().find_map(|k| {
+            let sk = k.ed25519_key?;
+            let blob = crate::ssh_agent::openssh_ed25519_public_blob(&sk.verifying_key());
+            if blob.as_slice() == key_blob {
+                Some((sk, k.label, k.confirm))
+            } else {
+                None
+            }
+        });
+        let Some((sk, label, confirm)) = matched else {
             return Err(DaemonError::NotFound("ssh identity not found".to_string()));
         };
-        let decision = self.approver.request_approval(&ApprovalRequest {
-            caller: "ssh-agent".to_string(),
-            action: "ssh_sign".to_string(),
-            target: label.clone(),
-            detail: label.clone(),
-        });
-        if decision == ApprovalDecision::Deny {
-            self.audit.record("ssh-agent", "ssh_sign", &label, "denied");
-            return Err(DaemonError::PolicyDenied("ssh sign denied".to_string()));
+        if confirm {
+            let decision = self.approver.request_approval(&ApprovalRequest {
+                caller: "ssh-agent".to_string(),
+                action: "ssh_sign".to_string(),
+                target: label.clone(),
+                detail: label.clone(),
+            });
+            if decision == ApprovalDecision::Deny {
+                self.audit.record("ssh-agent", "ssh_sign", &label, "denied");
+                return Err(DaemonError::PolicyDenied("ssh sign denied".to_string()));
+            }
         }
         let sig = sk.sign(data_to_sign);
         self.touch_activity();
@@ -1328,6 +1442,7 @@ fn parse_tags(raw: &str) -> Vec<String> {
 
 fn to_entry_summary(
     entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
     group_uuid: Uuid,
     group_path: &str,
     in_recycle_bin: bool,
@@ -1342,7 +1457,7 @@ fn to_entry_summary(
         url: entry.url().to_string(),
         tags: parse_tags(&entry.tags),
         has_totp: entry.totp_secret().is_some(),
-        has_ssh_key: entry.ssh_private_key().is_some(),
+        has_ssh_key: entry_has_ssh_key(entry, binaries),
         ai_policy: entry.ai_policy(),
         updated_at: entry.times.last_modification_time,
         history_count: entry.history.len(),
@@ -1351,7 +1466,12 @@ fn to_entry_summary(
     }
 }
 
-fn to_entry_detail(entry: &KdbxEntry, group_uuid: Uuid, group_path: &str) -> EntryDetailDto {
+fn to_entry_detail(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+    group_uuid: Uuid,
+    group_path: &str,
+) -> EntryDetailDto {
     let totp_secret = entry.totp_secret();
     let (totp_code, totp_remaining_secs) = match &totp_secret {
         Some(sec) => {
@@ -1410,7 +1530,7 @@ fn to_entry_detail(entry: &KdbxEntry, group_uuid: Uuid, group_path: &str) -> Ent
         totp_secret,
         totp_code,
         totp_remaining_secs,
-        ssh_private_key_present: entry.ssh_private_key().is_some(),
+        ssh_private_key_present: entry_has_ssh_key(entry, binaries),
         custom_fields,
         ai_policy: entry.ai_policy(),
         created_at: entry.times.creation_time,

@@ -1085,6 +1085,12 @@ textarea {
   background: var(--critical-soft);
 }
 
+.status-ssh {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
 .status-msg {
   color: var(--ok);
   overflow: hidden;

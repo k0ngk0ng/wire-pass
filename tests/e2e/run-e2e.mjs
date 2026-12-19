@@ -1089,6 +1089,188 @@ try {
     assert.equal(fs.existsSync(oldBackup), false);
     return { notesMatched: true, customFieldMatched: true, passwordExcluded: true, readOnlyBlocked: true };
   });
+
+  if (process.platform !== 'win32') {
+    await scenario('System SSH Agent auto-load, keep-on-lock & selective clear', async () => {
+      const sshDir = path.join(tmpDir, 'ssh-e2e');
+      fs.mkdirSync(sshDir, { recursive: true });
+      const agentSock = path.join(sshDir, 'agent.sock');
+      const userKeyPath = path.join(sshDir, 'user_id_ed25519');
+      const unencKeyPath = path.join(sshDir, 'wp_unenc_ed25519');
+      const encKeyPath = path.join(sshDir, 'wp_enc_ed25519');
+      const encPass = 'SshKeyPass-2026!';
+
+      await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'existing-user-key', '-f', userKeyPath]);
+      await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'wp-unenc-key', '-f', unencKeyPath]);
+      await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', encPass, '-C', 'wp-enc-key', '-f', encKeyPath]);
+
+      const agentProc = spawn('ssh-agent', ['-D', '-a', agentSock], { stdio: 'ignore' });
+      const sshDbPath = path.join(sshDir, 'ssh-test.kdbx');
+      const sshTokPath = path.join(sshDir, 'ssh-daemon.token');
+      const sshPort = await findFreePort();
+      const sshUrl = `http://127.0.0.1:${sshPort}`;
+      let sshDaemon = null;
+
+      try {
+        for (let i = 0; i < 40; i += 1) {
+          if (fs.existsSync(agentSock)) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.ok(fs.existsSync(agentSock), 'isolated ssh-agent socket did not appear');
+
+        await execFileAsync('ssh-add', [userKeyPath], {
+          env: { ...process.env, SSH_AUTH_SOCK: agentSock }
+        });
+
+        await runCli(
+          ['init', sshDbPath, '--name', 'SshE2E', '--password-env', 'SSH_DB_PW', '--fast-kdf'],
+          { SSH_DB_PW: MASTER_PW }
+        );
+
+        sshDaemon = spawn(
+          DAEMON_BIN,
+          [
+            '--db',
+            sshDbPath,
+            '--bind',
+            `127.0.0.1:${sshPort}`,
+            '--token-file',
+            sshTokPath,
+            '--hitl',
+            'auto-approve',
+            '--sync-system-ssh-agent',
+            '--system-ssh-agent-socket',
+            agentSock
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        await waitForFile(sshTokPath);
+        const sshTok = fs.readFileSync(sshTokPath, 'utf8').trim();
+        await waitForDaemon(sshUrl, sshTok);
+
+        await runCli(
+          ['--daemon', sshUrl, '--token-file', sshTokPath, 'unlock', '--password-env', 'SSH_DB_PW'],
+          { SSH_DB_PW: MASTER_PW }
+        );
+
+        const unencPem = fs.readFileSync(unencKeyPath, 'utf8');
+        const encPem = fs.readFileSync(encKeyPath, 'utf8');
+
+        const add1 = await fetch(`${sshUrl}/v1/entries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sshTok}` },
+          body: JSON.stringify({ title: 'Prod Unenc SSH', ssh_private_key: unencPem })
+        });
+        assert.equal(add1.status, 200);
+
+        const add2 = await fetch(`${sshUrl}/v1/entries`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sshTok}` },
+          body: JSON.stringify({
+            title: 'Prod Enc SSH',
+            password: encPass,
+            ssh_private_key: encPem
+          })
+        });
+        assert.equal(add2.status, 200);
+
+        const listAgentKeys = async () => {
+          const { stdout } = await execFileAsync('ssh-add', ['-l'], {
+            env: { ...process.env, SSH_AUTH_SOCK: agentSock }
+          });
+          return stdout.trim();
+        };
+
+        const stUnlocked = await runCli(['--daemon', sshUrl, '--token-file', sshTokPath, 'status']);
+        assert.equal(stUnlocked.ssh_loaded_keys, 2);
+        const loadedList = await listAgentKeys();
+        assert.ok(loadedList.includes('existing-user-key'));
+        assert.ok(loadedList.includes('wp-unenc-key'));
+        assert.ok(loadedList.includes('wp-enc-key'));
+
+        const keptLock = await runCli([
+          '--daemon',
+          sshUrl,
+          '--token-file',
+          sshTokPath,
+          'lock',
+          '--keep-ssh'
+        ]);
+        assert.equal(keptLock.locked, true);
+        assert.equal(keptLock.ssh_loaded_keys, 2);
+        const blockedEntries = await fetch(`${sshUrl}/v1/entries`, {
+          headers: { Authorization: `Bearer ${sshTok}` }
+        });
+        assert.equal(blockedEntries.status, 423);
+        const afterKeepLock = await listAgentKeys();
+        assert.ok(afterKeepLock.includes('wp-unenc-key'));
+        assert.ok(afterKeepLock.includes('wp-enc-key'));
+        assert.ok(afterKeepLock.includes('existing-user-key'));
+
+        const clearedWhileLocked = await runCli([
+          '--daemon',
+          sshUrl,
+          '--token-file',
+          sshTokPath,
+          'ssh',
+          'clear'
+        ]);
+        assert.equal(clearedWhileLocked.locked, true);
+        assert.equal(clearedWhileLocked.ssh_loaded_keys, 0);
+        const afterManualClear = await listAgentKeys();
+        assert.ok(afterManualClear.includes('existing-user-key'));
+        assert.ok(!afterManualClear.includes('wp-unenc-key'));
+        assert.ok(!afterManualClear.includes('wp-enc-key'));
+
+        await runCli(
+          ['--daemon', sshUrl, '--token-file', sshTokPath, 'unlock', '--password-env', 'SSH_DB_PW'],
+          { SSH_DB_PW: MASTER_PW }
+        );
+        const cfgKeep = await fetch(`${sshUrl}/v1/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sshTok}` },
+          body: JSON.stringify({ clear_ssh_agent_on_lock: false })
+        });
+        assert.equal(cfgKeep.status, 200);
+        const plainLockKept = await runCli(['--daemon', sshUrl, '--token-file', sshTokPath, 'lock']);
+        assert.equal(plainLockKept.locked, true);
+        assert.equal(plainLockKept.ssh_loaded_keys, 2);
+        assert.ok((await listAgentKeys()).includes('wp-unenc-key'));
+
+        await runCli(
+          ['--daemon', sshUrl, '--token-file', sshTokPath, 'unlock', '--password-env', 'SSH_DB_PW'],
+          { SSH_DB_PW: MASTER_PW }
+        );
+        const cfgClear = await fetch(`${sshUrl}/v1/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sshTok}` },
+          body: JSON.stringify({ clear_ssh_agent_on_lock: true })
+        });
+        assert.equal(cfgClear.status, 200);
+        const plainLockCleared = await runCli(['--daemon', sshUrl, '--token-file', sshTokPath, 'lock']);
+        assert.equal(plainLockCleared.locked, true);
+        assert.equal(plainLockCleared.ssh_loaded_keys, 0);
+        const finalKeys = await listAgentKeys();
+        assert.ok(finalKeys.includes('existing-user-key'));
+        assert.ok(!finalKeys.includes('wp-unenc-key'));
+        assert.ok(!finalKeys.includes('wp-enc-key'));
+
+        return {
+          unencryptedAndEncryptedLoaded: true,
+          keepSshOnLockVerified: true,
+          manualClearWhileLockedVerified: true,
+          userKeyPreserved: true
+        };
+      } finally {
+        if (sshDaemon) {
+          sshDaemon.kill('SIGTERM');
+        }
+        agentProc.kill('SIGTERM');
+      }
+    });
+  }
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();

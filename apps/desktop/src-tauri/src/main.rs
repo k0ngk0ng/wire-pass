@@ -55,6 +55,8 @@ struct DesktopSettings {
     gen_passphrase_words: usize,
     gen_passphrase_separator: String,
     ssh_agent_enabled: bool,
+    ssh_agent_sync_system: bool,
+    ssh_agent_clear_on_lock: bool,
 }
 
 impl Default for DesktopSettings {
@@ -79,6 +81,8 @@ impl Default for DesktopSettings {
             gen_passphrase_words: 6,
             gen_passphrase_separator: "-".to_string(),
             ssh_agent_enabled: true,
+            ssh_agent_sync_system: true,
+            ssh_agent_clear_on_lock: true,
         }
     }
 }
@@ -206,19 +210,35 @@ fn discover_kdbx_files() -> (String, Vec<String>) {
     (default_path, found)
 }
 
-fn dispatch_window_event(app: &tauri::AppHandle, event_name: &str, focus_window: bool) {
+fn focus_main_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     if let Some(win) = app.get_webview_window("main") {
-        if focus_window {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn dispatch_window_event(app: &tauri::AppHandle, event_name: &str, focus_window: bool) {
+    if focus_window {
+        focus_main_window(app);
+    }
+    if let Some(win) = app.get_webview_window("main") {
         let script = format!("window.dispatchEvent(new CustomEvent('{event_name}'));");
         let _ = win.eval(&script);
     }
 }
 
 fn lock_embedded_daemon(app: &tauri::AppHandle, reason: &str) {
+    lock_embedded_daemon_with_options(app, reason, None);
+}
+
+fn lock_embedded_daemon_with_options(
+    app: &tauri::AppHandle,
+    reason: &str,
+    clear_ssh_override: Option<bool>,
+) {
     let state = app.state::<ManagedDesktopState>();
     let maybe_daemon = state
         .holder
@@ -227,9 +247,37 @@ fn lock_embedded_daemon(app: &tauri::AppHandle, reason: &str) {
         .and_then(|guard| guard.daemon.clone());
     if let Some(daemon) = maybe_daemon {
         if let Ok(mut d) = daemon.try_lock() {
-            d.lock(reason);
+            d.lock_with_options(reason, clear_ssh_override);
         }
         dispatch_window_event(app, "wirepass-state-changed", false);
+    }
+}
+
+fn clear_embedded_daemon_ssh_keys(app: &tauri::AppHandle) {
+    let state = app.state::<ManagedDesktopState>();
+    let maybe_daemon = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.daemon.clone());
+    if let Some(daemon) = maybe_daemon {
+        if let Ok(mut d) = daemon.try_lock() {
+            d.clear_ssh_agent_keys();
+        }
+        dispatch_window_event(app, "wirepass-state-changed", false);
+    }
+}
+
+fn lock_embedded_daemon_sync(app: &tauri::AppHandle, reason: &str) {
+    let state = app.state::<ManagedDesktopState>();
+    let maybe_daemon = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.daemon.clone());
+    if let Some(daemon) = maybe_daemon {
+        let mut d = daemon.blocking_lock();
+        d.lock_with_options(reason, Some(true));
     }
 }
 
@@ -457,10 +505,15 @@ fn start_embedded_daemon(
     }
 
     let prefs = load_prefs();
+    let ssh_sock_path = ssh_agent_socket_path();
+    let ssh_enabled = prefs.settings.ssh_agent_enabled;
     let config = DaemonConfig {
         warm_ttl_secs: prefs.settings.auto_lock_secs.clamp(30, 86_400),
         max_distinct_domains_in_window: prefs.settings.max_domains_per_5s.clamp(2, 50),
         backup_before_save: prefs.settings.backup_before_save,
+        sync_system_ssh_agent: prefs.settings.ssh_agent_sync_system,
+        clear_ssh_agent_on_lock: prefs.settings.ssh_agent_clear_on_lock,
+        own_ssh_agent_socket: (cfg!(unix) && ssh_enabled).then(|| ssh_sock_path.clone()),
         ..DaemonConfig::default()
     };
 
@@ -486,8 +539,6 @@ fn start_embedded_daemon(
     let bearer_token = hex::encode(token_bytes);
     write_restricted(&daemon_token_path(), &bearer_token)?;
 
-    let ssh_sock_path = ssh_agent_socket_path();
-    let ssh_enabled = prefs.settings.ssh_agent_enabled;
     let ssh_sock_str = if cfg!(unix) && ssh_enabled {
         ssh_sock_path.to_string_lossy().into_owned()
     } else {
@@ -812,6 +863,8 @@ fn save_desktop_settings(
                     Some(settings.auto_lock_secs),
                     Some(settings.max_domains_per_5s),
                     Some(settings.backup_before_save),
+                    Some(settings.ssh_agent_sync_system),
+                    Some(settings.ssh_agent_clear_on_lock),
                     false,
                 );
             }
@@ -1217,6 +1270,117 @@ fn pick_keyfile() -> Result<Option<String>, String> {
     }
 }
 
+#[tauri::command]
+fn pick_ssh_key_file() -> Result<Option<String>, String> {
+    let chosen: Option<String> = {
+        #[cfg(target_os = "macos")]
+        {
+            let script = match dirs::home_dir()
+                .map(|h| h.join(".ssh"))
+                .filter(|p| p.is_dir())
+            {
+                Some(ssh_dir) => format!(
+                    "POSIX path of (choose file with prompt \"选择 SSH 私钥文件\" default location (POSIX file \"{}\") with invisibles)",
+                    ssh_dir.to_string_lossy().replace('"', "\\\"")
+                ),
+                None => "POSIX path of (choose file with prompt \"选择 SSH 私钥文件\" with invisibles)"
+                    .to_string(),
+            };
+            let out = Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                None
+            } else {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-Command", script])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("zenity")
+                .args(["--file-selection", "--title=选择 SSH 私钥文件"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                None
+            } else {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            None
+        }
+    };
+
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if bytes.len() > 65_536 {
+        return Err("私钥文件过大".to_string());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "文件不是有效的文本格式私钥".to_string())?;
+    Ok(Some(text))
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_tray_template_icon() -> tauri::image::Image<'static> {
+    let size: u32 = 44;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let samples: u32 = 8;
+    let inv_total = 1.0f32 / (samples * samples) as f32;
+
+    for py in 0..size {
+        for px in 0..size {
+            let mut hits = 0u32;
+            for sy in 0..samples {
+                for sx in 0..samples {
+                    let x = (px as f32 + (sx as f32 + 0.5) / samples as f32) * 0.5;
+                    let y = (py as f32 + (sy as f32 + 0.5) / samples as f32) * 0.5;
+
+                    let dx = (x - 11.0).abs();
+                    let shackle_sdf = if y <= 7.75 {
+                        (dx.hypot(y - 7.75) - 3.5).abs() - 1.15
+                    } else {
+                        (dx - 3.5).hypot((y - 11.0).max(0.0)) - 1.15
+                    };
+
+                    let qx = dx - 4.0;
+                    let qy = (y - 14.3).abs() - 2.7;
+                    let body_sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 2.2;
+
+                    let hole_head = dx.hypot(y - 13.4) - 1.35;
+                    let hole_stem = dx.hypot((y - 13.4).clamp(0.0, 2.9) - (y - 13.4)) - 0.62;
+                    let hole_sdf = hole_head.min(hole_stem);
+
+                    if shackle_sdf.min(body_sdf) <= 0.0 && hole_sdf > 0.0 {
+                        hits += 1;
+                    }
+                }
+            }
+            let alpha = (hits as f32 * inv_total * 255.0).round().clamp(0.0, 255.0) as u8;
+            let idx = ((py * size + px) * 4) as usize;
+            rgba[idx + 3] = alpha;
+        }
+    }
+
+    tauri::image::Image::new_owned(rgba, size, size)
+}
+
 fn build_app_menu(
     app: &tauri::AppHandle,
     settings: &DesktopSettings,
@@ -1273,6 +1437,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("tray-show", "打开 WirePass").build(app)?;
     let quick_item = MenuItemBuilder::with_id("tray-quick-pick", "快速搜索复制").build(app)?;
     let lock_item = MenuItemBuilder::with_id("tray-lock", "锁定保险库").build(app)?;
+    let lock_keep_ssh_item =
+        MenuItemBuilder::with_id("tray-lock-keep-ssh", "仅锁定数据库").build(app)?;
+    let clear_ssh_item = MenuItemBuilder::with_id("tray-ssh-clear", "清理 SSH 密钥").build(app)?;
     let settings_item = MenuItemBuilder::with_id("tray-settings", "设置…").build(app)?;
     let quit_item = MenuItemBuilder::with_id("tray-quit", "退出 WirePass").build(app)?;
 
@@ -1280,6 +1447,8 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .item(&show_item)
         .item(&quick_item)
         .item(&lock_item)
+        .item(&lock_keep_ssh_item)
+        .item(&clear_ssh_item)
         .separator()
         .item(&settings_item)
         .separator()
@@ -1290,17 +1459,18 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .menu(&tray_menu)
         .tooltip("WirePass")
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray-show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
+            "tray-show" => focus_main_window(app),
             "tray-quick-pick" => dispatch_window_event(app, "wirepass-summon", true),
             "tray-lock" => lock_embedded_daemon(app, "tray_lock"),
+            "tray-lock-keep-ssh" => {
+                lock_embedded_daemon_with_options(app, "tray_lock_keep_ssh", Some(false));
+            }
+            "tray-ssh-clear" => clear_embedded_daemon_ssh_keys(app),
             "tray-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
-            "tray-quit" => app.exit(0),
+            "tray-quit" => {
+                lock_embedded_daemon_sync(app, "tray_quit");
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -1310,17 +1480,19 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                focus_main_window(tray.app_handle());
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon_templated(build_macos_tray_template_icon());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
     }
     builder.build(app)?;
     Ok(())
@@ -1359,7 +1531,7 @@ fn main() {
 
     let _ = harden_process();
 
-    let _ = tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -1425,7 +1597,16 @@ fn main() {
             install_ai_skill,
             pick_kdbx_file,
             save_kdbx_file,
-            pick_keyfile
+            pick_keyfile,
+            pick_ssh_key_file
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
+
+    if let Ok(built) = app {
+        built.run(|handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                lock_embedded_daemon_sync(handle, "app_exit");
+            }
+        });
+    }
 }

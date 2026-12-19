@@ -332,3 +332,131 @@ fn os_quick_unlock_requires_verified_biometric_gate() {
         .unwrap();
     assert_eq!(allowed.as_bytes(), composite.as_bytes());
 }
+
+#[test]
+fn ssh_agent_parses_openssh_pem_attachments_respects_flags_and_returns_empty_when_locked() {
+    use wire_pass_core::kdbx_model::{KdbxBinary, KdbxEntry};
+    use wire_pass_daemon::ssh_agent::encode_openssh_ed25519_pem;
+    use zeroize::Zeroizing;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("ssh-vault.kdbx");
+    let composite = CompositeKey::from_credentials(Some("Ssh-Vault-2026!"), None).unwrap();
+    let mut db = KdbxDatabase::new("SshVault", KdbxKdfParams::fast_for_tests());
+    let gid = db.ensure_group_by_name("SSH");
+
+    let seed_a = [0x22u8; 32];
+    let sk_a = SigningKey::from_bytes(&seed_a);
+    let pem_a = encode_openssh_ed25519_pem(&sk_a, "prod-server");
+
+    let seed_b = [0x33u8; 32];
+    let sk_b = SigningKey::from_bytes(&seed_b);
+    let pem_b = encode_openssh_ed25519_pem(&sk_b, "kpxc-attach");
+
+    let seed_skip = [0x44u8; 32];
+    let sk_skip = SigningKey::from_bytes(&seed_skip);
+    let pem_skip = encode_openssh_ed25519_pem(&sk_skip, "manual-only");
+
+    let mut e1 = KdbxEntry::new("Prod PEM");
+    e1.set_ssh_private_key(Some(&pem_a));
+
+    let mut e2 = KdbxEntry::new("KPXC Attach");
+    e2.binary_refs.insert("id_ed25519".to_string(), 0);
+    db.binaries.insert(
+        0,
+        KdbxBinary {
+            data: Zeroizing::new(pem_b.into_bytes()),
+            memory_protected: true,
+        },
+    );
+
+    let mut e3 = KdbxEntry::new("Disabled Key");
+    e3.binary_refs.insert("id_ed25519_skip".to_string(), 1);
+    e3.custom_data.insert(
+        "KPXC_SSH_AGENT_SETTINGS".to_string(),
+        r#"{"AddAtDatabaseOpen":false,"RemoveAtDatabaseClose":true}"#.to_string(),
+    );
+    db.binaries.insert(
+        1,
+        KdbxBinary {
+            data: Zeroizing::new(pem_skip.into_bytes()),
+            memory_protected: true,
+        },
+    );
+
+    let mut e4 = KdbxEntry::new("Corrupt Key");
+    e4.set_ssh_private_key(Some(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nnot-valid!\n-----END OPENSSH PRIVATE KEY-----",
+    ));
+
+    let g = db.root.find_group_mut(gid).unwrap();
+    g.entries.push(e1);
+    g.entries.push(e2);
+    g.entries.push(e3);
+    g.entries.push(e4);
+    save_kdbx4_atomic(&db_path, &db, &composite, false).unwrap();
+
+    let mut daemon = DaemonCore::new(
+        db_path,
+        None,
+        DaemonConfig::default(),
+        Arc::new(StaticHitlApprover::always_deny()),
+    )
+    .unwrap();
+
+    let locked_reply = handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    let locked_ids = parse_identities_answer(&locked_reply).unwrap();
+    assert!(locked_ids.is_empty());
+
+    daemon
+        .unlock_with_options(Some("Ssh-Vault-2026!"), None, false, true)
+        .unwrap();
+
+    let id_reply = handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    let ids = parse_identities_answer(&id_reply).unwrap();
+    assert_eq!(ids.len(), 2);
+
+    let challenge = b"openssh-pem-auth-challenge";
+    let sign_reply =
+        handle_ssh_agent_message(&mut daemon, &build_sign_request(&ids[0].0, challenge)).unwrap();
+    let sig_bytes = parse_sign_response(&sign_reply).unwrap();
+    let sig = Signature::from_slice(&sig_bytes).unwrap();
+    assert!(
+        sk_a.verifying_key().verify(challenge, &sig).is_ok()
+            || sk_b.verifying_key().verify(challenge, &sig).is_ok()
+    );
+
+    daemon.lock("test");
+    let after_lock = handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    assert!(parse_identities_answer(&after_lock).unwrap().is_empty());
+    let denied_sign =
+        handle_ssh_agent_message(&mut daemon, &build_sign_request(&ids[0].0, challenge)).unwrap();
+    assert_eq!(
+        denied_sign,
+        vec![wire_pass_daemon::ssh_agent::SSH_AGENT_FAILURE]
+    );
+}
+
+#[test]
+fn lock_respects_clear_ssh_agent_on_lock_setting_and_explicit_override() {
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    assert!(daemon.status().clear_ssh_agent_on_lock);
+
+    daemon.update_config(None, None, None, None, Some(false), false);
+    assert!(!daemon.status().clear_ssh_agent_on_lock);
+
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+    assert!(!daemon.status().locked);
+
+    daemon.lock_with_options("api_requested", Some(false));
+    assert!(daemon.status().locked);
+    assert!(daemon.list_entries(false).is_err());
+
+    daemon.clear_ssh_agent_keys();
+    assert_eq!(daemon.status().ssh_loaded_keys, 0);
+
+    daemon.update_config(None, None, None, None, Some(true), false);
+    assert!(daemon.status().clear_ssh_agent_on_lock);
+}

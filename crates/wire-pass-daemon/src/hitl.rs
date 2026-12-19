@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use wire_pass_bio::error::BioError;
+#[cfg(target_os = "macos")]
+use wire_pass_bio::platform::verify_native_os_biometric;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
@@ -55,17 +59,12 @@ impl HitlApprover for NativeOsHitlApprover {
         );
         #[cfg(target_os = "macos")]
         {
-            let bio_script = format!(
-                "import LocalAuthentication\nimport Foundation\nlet ctx = LAContext()\nvar err: NSError?\nif ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) {{\n let sema = DispatchSemaphore(value: 0)\n var ok = false\n ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: {:?}) {{ s, _ in ok = s; sema.signal() }}\n sema.wait()\n exit(ok ? 0 : 1)\n}}\nexit(2)\n",
-                prompt
-            );
-            if let Ok(status) = Command::new("swift").arg("-e").arg(bio_script).status() {
-                if status.code() == Some(0) {
-                    return ApprovalDecision::ApproveOnce;
-                }
-                if status.code() == Some(1) {
+            match verify_native_os_biometric(&prompt) {
+                Ok(()) => return ApprovalDecision::ApproveOnce,
+                Err(BioError::UserCancelled) | Err(BioError::VerificationFailed(_)) => {
                     return ApprovalDecision::Deny;
                 }
+                Err(_) => {}
             }
             let escaped = prompt.replace('"', "\\\"");
             let osa = format!(

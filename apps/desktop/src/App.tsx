@@ -143,7 +143,10 @@ const ACTION_LABELS: Record<string, string> = {
   lease_revoke: '吊销 AI 租约',
   quick_enroll: '启用快速解锁',
   quick_clear: '清除快速解锁',
-  config_update: '更新安全设置'
+  config_update: '更新安全设置',
+  ssh_agent_load: '加载 SSH 密钥',
+  ssh_agent_clear: '清理 SSH 密钥',
+  ssh_sign: 'SSH 代理签名'
 };
 
 const DEFAULT_BROWSERS: BrowserIntegrationStatus[] = [
@@ -711,15 +714,29 @@ export function App() {
     }
   }, [isReadOnly, nav, flatGroups, groupRoot]);
 
-  const handleLock = useCallback(async () => {
+  const handleLock = useCallback(
+    async (keepSshKeys?: boolean) => {
+      try {
+        const nextStatus = await client.lock(keepSshKeys);
+        setClipboardTimer(null);
+        setQuickPickOpen(false);
+        await refresh();
+        notify(nextStatus.ssh_loaded_keys > 0 ? '已锁定数据库，SSH 密钥保持加载' : '已锁定数据库');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '锁定失败');
+      }
+    },
+    [client, refresh, notify]
+  );
+
+  const handleClearSshKeys = useCallback(async () => {
     try {
-      await client.lock();
-      setClipboardTimer(null);
-      setQuickPickOpen(false);
+      const nextStatus = await client.clearSshKeys();
+      setStatus(nextStatus);
       await refresh();
-      notify('已锁定数据库');
+      notify('已清理 SSH 密钥');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '锁定失败');
+      setError(err instanceof Error ? err.message : '清理 SSH 密钥失败');
     }
   }, [client, refresh, notify]);
 
@@ -764,6 +781,12 @@ export function App() {
       if (status && !status.locked) {
         setQuickPickQuery('');
         setQuickPickOpen(true);
+      } else {
+        setShowWizard(false);
+        setNav('all');
+        window.setTimeout(() => {
+          document.getElementById('unlock-pass')?.focus();
+        }, 40);
       }
     };
     const onOpenSettings = () => {
@@ -1018,13 +1041,18 @@ export function App() {
       setSettings(next);
     }
     if (token) {
-      await client
+      const updated = await client
         .updateConfig({
           warm_ttl_secs: next.auto_lock_secs,
           max_distinct_domains_in_window: next.max_domains_per_5s,
-          backup_before_save: next.backup_before_save
+          backup_before_save: next.backup_before_save,
+          sync_system_ssh_agent: next.ssh_agent_sync_system,
+          clear_ssh_agent_on_lock: next.ssh_agent_clear_on_lock
         })
         .catch(() => null);
+      if (updated) {
+        setStatus(updated);
+      }
     }
     notify('设置已保存并立即生效');
   }
@@ -1433,6 +1461,7 @@ export function App() {
             dbPath={dbPath}
             keyfilePath={keyfilePath}
             sshAgentSocket={sshAgentSocket}
+            sshLoadedKeys={status?.ssh_loaded_keys ?? 0}
             daemonUrl={daemonUrl}
             token={token}
             circuitTripped={status?.circuit_tripped ?? false}
@@ -1451,6 +1480,7 @@ export function App() {
               await refresh();
               notify('已清除快速解锁缓存');
             }}
+            onClearSshKeys={handleClearSshKeys}
             onSaveSync={async (target: SyncTarget) => {
               const updated = await client.saveSyncConfig(target);
               setSyncStatus(updated);
@@ -2157,9 +2187,31 @@ export function App() {
                     </div>
 
                     <div className="field-group">
-                      <label className="field-label" htmlFor="ed-ssh">
-                        SSH 私钥
-                      </label>
+                      <div className="section-head">
+                        <label className="field-label" htmlFor="ed-ssh">
+                          SSH 私钥
+                        </label>
+                        {isTauri && (
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            onClick={() =>
+                              void tauriInvoke?.<string | null>('pick_ssh_key_file')
+                                .then((pem) => {
+                                  if (pem) {
+                                    setForm((f) => ({ ...f, sshPrivateKey: pem }));
+                                    notify('已导入 SSH 私钥');
+                                  }
+                                })
+                                .catch((err) => {
+                                  setError(typeof err === 'string' ? err : '读取私钥文件失败');
+                                })
+                            }
+                          >
+                            导入文件
+                          </button>
+                        )}
+                      </div>
                       <textarea
                         id="ed-ssh"
                         className="input area mono"
@@ -2511,6 +2563,23 @@ export function App() {
           <>
             <span className="status-sep" />
             <span>{counts.active} 项</span>
+          </>
+        )}
+        {status && status.ssh_loaded_keys > 0 && (
+          <>
+            <span className="status-sep" />
+            <span className="status-ssh">
+              <span className="status-pill">SSH {status.ssh_loaded_keys}</span>
+              <button
+                type="button"
+                className="clip-clear-btn"
+                aria-label="清理 SSH 密钥"
+                title="清理 SSH 密钥"
+                onClick={() => void handleClearSshKeys()}
+              >
+                <XIcon size={10} />
+              </button>
+            </span>
           </>
         )}
         {toast && (

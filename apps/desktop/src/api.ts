@@ -28,6 +28,9 @@ export interface DaemonStatus {
   warm_ttl_secs: number;
   max_distinct_domains_in_window: number;
   backup_before_save: boolean;
+  sync_system_ssh_agent: boolean;
+  clear_ssh_agent_on_lock: boolean;
+  ssh_loaded_keys: number;
 }
 
 export interface GroupNodeDto {
@@ -270,6 +273,8 @@ export interface UpdateConfigParams {
   warm_ttl_secs?: number;
   max_distinct_domains_in_window?: number;
   backup_before_save?: boolean;
+  sync_system_ssh_agent?: boolean;
+  clear_ssh_agent_on_lock?: boolean;
   reset_circuit?: boolean;
 }
 
@@ -344,8 +349,17 @@ export class DaemonClient {
     });
   }
 
-  lock(): Promise<DaemonStatus> {
-    return this.request<DaemonStatus>('/v1/lock', { method: 'POST' });
+  lock(keepSshKeys?: boolean): Promise<DaemonStatus> {
+    return this.request<DaemonStatus>('/v1/lock', {
+      method: 'POST',
+      body: JSON.stringify(
+        keepSshKeys === undefined ? {} : { keep_ssh_keys: keepSshKeys }
+      )
+    });
+  }
+
+  clearSshKeys(): Promise<DaemonStatus> {
+    return this.request<DaemonStatus>('/v1/ssh/clear', { method: 'POST' });
   }
 
   listGroups(): Promise<GroupNodeDto> {

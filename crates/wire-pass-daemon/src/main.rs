@@ -28,6 +28,12 @@ struct Args {
     token_file: Option<PathBuf>,
     #[arg(long)]
     ssh_agent_socket: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    sync_system_ssh_agent: bool,
+    #[arg(long, default_value_t = false)]
+    keep_ssh_on_lock: bool,
+    #[arg(long)]
+    system_ssh_agent_socket: Option<PathBuf>,
     #[arg(long, default_value_t = 900)]
     warm_ttl_secs: u64,
     #[arg(long, default_value = "native")]
@@ -58,6 +64,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = DaemonConfig {
         warm_ttl_secs: args.warm_ttl_secs,
+        sync_system_ssh_agent: args.sync_system_ssh_agent,
+        clear_ssh_agent_on_lock: !args.keep_ssh_on_lock,
+        system_ssh_agent_socket: args.system_ssh_agent_socket,
+        own_ssh_agent_socket: args.ssh_agent_socket.clone(),
         ..DaemonConfig::default()
     };
     let core = DaemonCore::new(args.db, args.keyfile, config, approver)?;
@@ -96,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_restricted_file(&token_path, &bearer_token)?;
 
     let app_state = AppState {
-        daemon: daemon_arc,
+        daemon: Arc::clone(&daemon_arc),
         bearer_token: Arc::new(bearer_token),
     };
     let router = build_router(app_state);
@@ -106,8 +116,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token_file = %token_path.display(),
         "wire-passd listening"
     );
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    daemon_arc
+        .lock()
+        .await
+        .lock_with_options("daemon_exit", Some(true));
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(unix)]

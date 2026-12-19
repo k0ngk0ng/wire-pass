@@ -42,6 +42,8 @@ export interface DesktopSettings {
   gen_passphrase_words: number;
   gen_passphrase_separator: string;
   ssh_agent_enabled: boolean;
+  ssh_agent_sync_system: boolean;
+  ssh_agent_clear_on_lock: boolean;
 }
 
 export const DEFAULT_SETTINGS: DesktopSettings = {
@@ -63,7 +65,9 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   gen_include_symbols: true,
   gen_passphrase_words: 6,
   gen_passphrase_separator: '-',
-  ssh_agent_enabled: true
+  ssh_agent_enabled: true,
+  ssh_agent_sync_system: true,
+  ssh_agent_clear_on_lock: true
 };
 
 type SettingsTab = 'general' | 'security' | 'sync' | 'shortcuts' | 'browser' | 'cli' | 'generator';
@@ -302,6 +306,7 @@ interface SettingsPageProps {
   dbPath: string;
   keyfilePath: string | null;
   sshAgentSocket: string;
+  sshLoadedKeys: number;
   daemonUrl: string;
   token: string;
   circuitTripped: boolean;
@@ -312,6 +317,7 @@ interface SettingsPageProps {
   onSaveSettings: (next: DesktopSettings) => Promise<void>;
   onResetCircuit: () => Promise<void>;
   onClearQuickUnlock: () => Promise<void>;
+  onClearSshKeys: () => Promise<void>;
   onSaveSync: (target: SyncTarget) => Promise<void>;
   onTestSync: (target: SyncTarget) => Promise<ConnectionProbe>;
   onRunSync: () => Promise<RemoteSyncResult>;
@@ -363,6 +369,7 @@ export function SettingsPage({
   dbPath,
   keyfilePath,
   sshAgentSocket,
+  sshLoadedKeys,
   daemonUrl,
   token,
   circuitTripped,
@@ -373,6 +380,7 @@ export function SettingsPage({
   onSaveSettings,
   onResetCircuit,
   onClearQuickUnlock,
+  onClearSshKeys,
   onSaveSync,
   onTestSync,
   onRunSync,
@@ -1390,7 +1398,35 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
               </div>
               <div className="setting-list">
                 <ToggleRow
-                  label="启用内置代理"
+                  label="自动同步到系统 SSH Agent"
+                  badge={sshLoadedKeys > 0 ? `${sshLoadedKeys} 个已加载` : undefined}
+                  checked={settings.ssh_agent_sync_system}
+                  disabled={saving}
+                  onChange={(v) => void commit({ ssh_agent_sync_system: v })}
+                />
+                <ToggleRow
+                  label="锁定时清理 SSH 密钥"
+                  checked={settings.ssh_agent_clear_on_lock}
+                  disabled={saving}
+                  onChange={(v) => void commit({ ssh_agent_clear_on_lock: v })}
+                />
+                {sshLoadedKeys > 0 && (
+                  <div className="setting-row">
+                    <div className="setting-meta">
+                      <span className="setting-title">已加载到系统代理</span>
+                      <span className="badge ok">{sshLoadedKeys} 个密钥</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn danger-ghost compact-btn"
+                      onClick={() => void onClearSshKeys()}
+                    >
+                      立即清理
+                    </button>
+                  </div>
+                )}
+                <ToggleRow
+                  label="启用独立代理"
                   badge="重启生效"
                   checked={settings.ssh_agent_enabled}
                   disabled={saving}
