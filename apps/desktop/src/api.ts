@@ -262,6 +262,19 @@ export interface CliAndSkillStatus {
   skill_content: string;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  asset_sha256: string | null;
+  notes: string;
+  published_at: string;
+}
+
 export interface GenPassParams {
   length?: number;
   symbols?: boolean;

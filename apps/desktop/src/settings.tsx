@@ -6,7 +6,8 @@ import {
   RemoteSyncResult,
   SyncStatusDto,
   SyncTarget,
-  SyncTargetKind
+  SyncTargetKind,
+  UpdateCheckResult
 } from './api';
 import {
   BotIcon,
@@ -44,6 +45,7 @@ export interface DesktopSettings {
   ssh_agent_enabled: boolean;
   ssh_agent_sync_system: boolean;
   ssh_agent_clear_on_lock: boolean;
+  auto_check_updates: boolean;
 }
 
 export function isMacPlatform(): boolean {
@@ -73,7 +75,8 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   gen_passphrase_separator: '-',
   ssh_agent_enabled: true,
   ssh_agent_sync_system: true,
-  ssh_agent_clear_on_lock: true
+  ssh_agent_clear_on_lock: true,
+  auto_check_updates: true
 };
 
 type SettingsTab = 'general' | 'security' | 'sync' | 'shortcuts' | 'browser' | 'cli' | 'generator';
@@ -317,6 +320,12 @@ interface SettingsPageProps {
   browsers: BrowserIntegrationStatus[];
   cliStatus: CliAndSkillStatus | null;
   syncStatus: SyncStatusDto | null;
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  onCheckUpdate: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+  onOpenReleasePage: (url: string) => Promise<void>;
   onSaveSettings: (next: DesktopSettings) => Promise<void>;
   onResetCircuit: () => Promise<void>;
   onClearQuickUnlock: () => Promise<void>;
@@ -381,6 +390,12 @@ export function SettingsPage({
   browsers,
   cliStatus,
   syncStatus,
+  updateInfo,
+  checkingUpdate,
+  installingUpdate,
+  onCheckUpdate,
+  onInstallUpdate,
+  onOpenReleasePage,
   onSaveSettings,
   onResetCircuit,
   onClearQuickUnlock,
@@ -577,8 +592,62 @@ export function SettingsPage({
                   disabled={saving}
                   onChange={(v) => void commit({ backup_before_save: v })}
                 />
+                <ToggleRow
+                  label="自动检查更新"
+                  checked={settings.auto_check_updates}
+                  disabled={saving}
+                  onChange={(v) => void commit({ auto_check_updates: v })}
+                />
               </div>
             </div>
+
+            {isTauri && (
+              <div className="panel">
+                <div className="section-head">
+                  <div className="title-with-icon">
+                    <RefreshIcon size={16} />
+                    <h2>软件更新</h2>
+                  </div>
+                  <span className={`badge ${updateInfo?.update_available ? 'warn' : 'ok'}`}>
+                    {updateInfo
+                      ? updateInfo.update_available
+                        ? `可更新 v${updateInfo.latest_version}`
+                        : `v${updateInfo.current_version} 最新`
+                      : 'v0.2.3'}
+                  </span>
+                </div>
+                <div className="pill-row">
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={checkingUpdate || installingUpdate}
+                    onClick={() => void onCheckUpdate()}
+                  >
+                    <RefreshIcon size={13} />
+                    <span>{checkingUpdate ? '检查中…' : '检查更新'}</span>
+                  </button>
+                  {updateInfo?.update_available && updateInfo.download_url && (
+                    <button
+                      type="button"
+                      className="btn primary compact-btn"
+                      disabled={installingUpdate}
+                      onClick={() => void onInstallUpdate()}
+                    >
+                      <span>{installingUpdate ? '正在下载校验…' : '立即更新'}</span>
+                    </button>
+                  )}
+                  {updateInfo?.update_available && (
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      onClick={() => void onOpenReleasePage(updateInfo.release_url)}
+                    >
+                      <span>发布页</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="panel">
               <div className="section-head">

@@ -24,6 +24,9 @@ use wire_pass_core::memory::{harden_process, ZeroingSystemAlloc};
 use wire_pass_daemon::hitl::NativeOsHitlApprover;
 use wire_pass_daemon::server::{build_router, AppState};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
+use wire_pass_sync::updater::{
+    check_for_update, download_and_verify_update, validate_download_url, UpdateCheckResult,
+};
 use wire_pass_sync::{discover_cloud_databases, discover_cloud_folders, SyncTarget};
 
 #[global_allocator]
@@ -57,6 +60,7 @@ struct DesktopSettings {
     ssh_agent_enabled: bool,
     ssh_agent_sync_system: bool,
     ssh_agent_clear_on_lock: bool,
+    auto_check_updates: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -93,6 +97,7 @@ impl Default for DesktopSettings {
             ssh_agent_enabled: true,
             ssh_agent_sync_system: true,
             ssh_agent_clear_on_lock: true,
+            auto_check_updates: true,
         }
     }
 }
@@ -1528,6 +1533,189 @@ fn sync_tray_lock_state(app: tauri::AppHandle, locked: bool) {
     update_tray_lock_icon(&app, locked);
 }
 
+#[tauri::command]
+async fn check_app_update() -> Result<UpdateCheckResult, String> {
+    check_for_update(env!("CARGO_PKG_VERSION"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    validate_download_url(&url, false).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = url;
+        Err("unsupported platform".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_current_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.as_path();
+    while let Some(parent) = cur.parent() {
+        if parent
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            return Some(parent.to_path_buf());
+        }
+        cur = parent;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: tauri::AppHandle,
+    download_url: String,
+    asset_name: Option<String>,
+    expected_sha256: Option<String>,
+) -> Result<String, String> {
+    let file_name = asset_name
+        .as_deref()
+        .and_then(|n| Path::new(n).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("WirePass-update.bin")
+        .to_string();
+    let update_dir = std::env::temp_dir().join("wire-pass-update");
+    let dest_path = update_dir.join(&file_name);
+
+    download_and_verify_update(&download_url, expected_sha256.as_deref(), &dest_path, false)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let is_dmg = dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmg"));
+        if is_dmg {
+            if let Some(target_app) = find_current_macos_app_bundle() {
+                let parent_writable = target_app
+                    .parent()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .is_some_and(|m| !m.permissions().readonly());
+                if parent_writable {
+                    let mount_point = update_dir.join("mnt");
+                    let _ = fs::create_dir_all(&mount_point);
+                    let attach = Command::new("hdiutil")
+                        .args([
+                            "attach",
+                            "-nobrowse",
+                            "-readonly",
+                            "-mountpoint",
+                            &mount_point.to_string_lossy(),
+                            &dest_path.to_string_lossy(),
+                        ])
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    let mounted_app = mount_point.join("WirePass.app");
+                    if attach.status.success() && mounted_app.is_dir() {
+                        let staged_app = update_dir.join("WirePass.new.app");
+                        let _ = fs::remove_dir_all(&staged_app);
+                        let copied = Command::new("ditto")
+                            .args([
+                                mounted_app.to_string_lossy().as_ref(),
+                                staged_app.to_string_lossy().as_ref(),
+                            ])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        let _ = Command::new("hdiutil")
+                            .args(["detach", "-quiet", &mount_point.to_string_lossy()])
+                            .status();
+                        if copied {
+                            let pid = std::process::id();
+                            let script_path = update_dir.join("apply-update.sh");
+                            let target_q = shell_quote(&target_app.to_string_lossy());
+                            let staged_q = shell_quote(&staged_app.to_string_lossy());
+                            let dmg_q = shell_quote(&dest_path.to_string_lossy());
+                            let script = format!(
+                                "#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nrm -rf {target_q}\nmv {staged_q} {target_q}\nrm -f {dmg_q}\nopen -n {target_q}\n"
+                            );
+                            fs::write(&script_path, script).map_err(|e| e.to_string())?;
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(
+                                &script_path,
+                                fs::Permissions::from_mode(0o700),
+                            );
+                            lock_embedded_daemon_sync(&app, "app_update");
+                            let _ = Command::new("/bin/sh").arg(&script_path).spawn();
+                            app.exit(0);
+                            return Ok("正在替换并重启 WirePass".to_string());
+                        }
+                    } else {
+                        let _ = Command::new("hdiutil")
+                            .args(["detach", "-quiet", &mount_point.to_string_lossy()])
+                            .status();
+                    }
+                }
+            }
+        }
+        let _ = Command::new("open").arg(&dest_path).spawn();
+        Ok("已完成下载校验，请安装打开的镜像".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        lock_embedded_daemon_sync(&app, "app_update");
+        Command::new("cmd")
+            .args(["/C", "start", "", &dest_path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok("已启动新版安装程序".to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        if let Some(parent) = dest_path.parent() {
+            let _ = Command::new("xdg-open").arg(parent).spawn();
+        }
+        Ok(format!("已下载并校验：{}", dest_path.display()))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = app;
+        Ok(format!("已下载：{}", dest_path.display()))
+    }
+}
+
 fn build_app_menu(
     app: &tauri::AppHandle,
     settings: &DesktopSettings,
@@ -1760,7 +1948,10 @@ fn main() {
             save_kdbx_file,
             pick_keyfile,
             pick_ssh_key_file,
-            sync_tray_lock_state
+            sync_tray_lock_state,
+            check_app_update,
+            install_app_update,
+            open_external_url
         ])
         .build(tauri::generate_context!());
 

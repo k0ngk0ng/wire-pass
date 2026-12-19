@@ -213,6 +213,62 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: Generate latest.json and SHA256SUMS.txt
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          tag = os.environ["TAG_NAME"].strip()
+          version = tag.lstrip("vV")
+          repo = os.environ["REPO_NAME"].strip()
+          root = pathlib.Path("release-assets")
+          files = sorted(p for p in root.iterdir() if p.is_file() and p.name not in ("latest.json", "SHA256SUMS.txt"))
+
+          sums = []
+          by_name = {}
+          for p in files:
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              sums.append(f"{h}  {p.name}")
+              by_name[p.name] = h
+
+          (root / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+          def pick(pred):
+              for name in sorted(by_name):
+                  if pred(name):
+                      return {
+                          "name": name,
+                          "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                          "sha256": by_name[name],
+                      }
+              return None
+
+          assets = {}
+          candidates = {
+              "macos-arm64": pick(lambda n: n.endswith(".dmg") and ("aarch64" in n or "arm64" in n)) or pick(lambda n: n.endswith(".dmg")),
+              "macos-x64": pick(lambda n: n.endswith(".dmg") and ("x64" in n or "x86_64" in n)),
+              "windows-x64": pick(lambda n: n.endswith("-setup.exe")) or pick(lambda n: n.endswith(".msi")),
+              "linux-x64": pick(lambda n: n.endswith(".AppImage")) or pick(lambda n: n.endswith(".deb")),
+              "android-sync": pick(lambda n: n == "WirePass-android-sync.apk"),
+              "android-offline": pick(lambda n: n == "WirePass-android-offline.apk"),
+          }
+          for key, item in candidates.items():
+              if item:
+                  assets[key] = item
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": f"WirePass {tag}",
+              "assets": assets,
+          }
+          (root / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          cat release-assets/latest.json
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*

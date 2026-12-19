@@ -1,6 +1,7 @@
 pub mod discovery;
 pub mod providers;
 pub mod s3;
+pub mod updater;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};

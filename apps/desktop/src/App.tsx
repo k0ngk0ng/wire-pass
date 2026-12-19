@@ -13,7 +13,8 @@ import {
   EntrySummaryDto,
   GroupNodeDto,
   SyncStatusDto,
-  SyncTarget
+  SyncTarget,
+  UpdateCheckResult
 } from './api';
 import {
   ArrowLeftIcon,
@@ -284,6 +285,9 @@ export function App() {
   const [keyfilePath, setKeyfilePath] = useState<string | null>(null);
   const [sshAgentSocket, setSshAgentSocket] = useState('');
   const [shortcutConflict, setShortcutConflict] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
 
   const [daemonUrl, setDaemonUrl] = useState(initial.url);
   const [token, setToken] = useState(initial.token);
@@ -438,6 +442,69 @@ export function App() {
     }
   }, [client, token, unlockKeyfile]);
 
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      if (!tauriInvoke) {
+        return;
+      }
+      if (!silent) {
+        setCheckingUpdate(true);
+        setError(null);
+      }
+      try {
+        const res = await tauriInvoke<UpdateCheckResult>('check_app_update');
+        setUpdateInfo(res);
+        if (!silent) {
+          notify(res.update_available ? `发现新版本 v${res.latest_version}` : '当前已是最新版本');
+        }
+      } catch (err) {
+        if (!silent) {
+          setError(typeof err === 'string' ? err : '检查更新失败');
+        }
+      } finally {
+        if (!silent) {
+          setCheckingUpdate(false);
+        }
+      }
+    },
+    [tauriInvoke, notify]
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!tauriInvoke || !updateInfo?.download_url) {
+      return;
+    }
+    setInstallingUpdate(true);
+    setError(null);
+    try {
+      const msg = await tauriInvoke<string>('install_app_update', {
+        downloadUrl: updateInfo.download_url,
+        assetName: updateInfo.asset_name,
+        expectedSha256: updateInfo.asset_sha256
+      });
+      notify(msg);
+    } catch (err) {
+      setError(typeof err === 'string' ? err : '更新失败');
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }, [tauriInvoke, updateInfo, notify]);
+
+  const handleOpenReleasePage = useCallback(
+    async (url: string) => {
+      if (!tauriInvoke) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      try {
+        await tauriInvoke('open_external_url', { url });
+      } catch (err) {
+        setError(typeof err === 'string' ? err : '无法打开发布页');
+      }
+    },
+    [tauriInvoke]
+  );
+
   useEffect(() => {
     if (!tauriInvoke) {
       return;
@@ -474,6 +541,11 @@ export function App() {
           setShowWizard(true);
         }
         void refreshIntegrations();
+        if (res.settings.auto_check_updates !== false) {
+          window.setTimeout(() => {
+            void handleCheckUpdate(true);
+          }, 3000);
+        }
       })
       .catch((err) => {
         if (active) {
@@ -488,7 +560,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [tauriInvoke, initial.forceWizard, refreshIntegrations]);
+  }, [tauriInvoke, initial.forceWizard, refreshIntegrations, handleCheckUpdate]);
 
   useEffect(() => {
     if (token) {
@@ -1573,6 +1645,12 @@ export function App() {
             browsers={browsers}
             cliStatus={cliStatus}
             syncStatus={syncStatus}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            installingUpdate={installingUpdate}
+            onCheckUpdate={() => handleCheckUpdate(false)}
+            onInstallUpdate={handleInstallUpdate}
+            onOpenReleasePage={handleOpenReleasePage}
             onSaveSettings={handleSaveSettings}
             onResetCircuit={async () => {
               await client.updateConfig({ reset_circuit: true });
@@ -2696,6 +2774,16 @@ export function App() {
         )}
       </div>
       <div className="status-right">
+        {updateInfo?.update_available && (
+          <button
+            type="button"
+            className="status-pill warn"
+            style={{ cursor: 'pointer' }}
+            onClick={() => setNav('settings')}
+          >
+            新版本 v{updateInfo.latest_version}
+          </button>
+        )}
         {clipboardTimer && (
           <div className="clip-meter" aria-label="剪贴板清空倒计时">
             <span className="clip-label mono">剪贴板 {clipRemainSecs}s</span>

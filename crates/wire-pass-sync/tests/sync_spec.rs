@@ -3,14 +3,19 @@
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::routing::any;
+use axum::routing::{any, get};
 use axum::Router;
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use wire_pass_core::kdbx::{open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxKdfParams};
 use wire_pass_sync::s3::sign_s3_headers;
+use wire_pass_sync::updater::{
+    check_for_update_with_base, current_platform_key, download_and_verify_update, is_newer_version,
+    parse_release_tag_from_location, parse_semver, validate_download_url, verify_file_sha256,
+};
 use wire_pass_sync::{
     sync_database_with_remote, test_sync_connection, SyncAction, SyncError, SyncTarget,
 };
@@ -256,6 +261,192 @@ fn webdav_auth_failure_and_corrupt_remote_do_not_clobber_local() {
             .await
             .unwrap();
         assert_eq!(same.action, SyncAction::UpToDate);
+
+        srv.abort();
+    });
+}
+
+#[test]
+fn updater_parses_semver_release_tags_validates_urls_and_verifies_sha256() {
+    assert_eq!(parse_semver("0.2.3"), Some((0, 2, 3)));
+    assert_eq!(parse_semver("v1.10.2-beta.1"), Some((1, 10, 2)));
+    assert_eq!(parse_semver("not-a-version"), None);
+
+    assert!(is_newer_version("0.2.2", "v0.2.3"));
+    assert!(is_newer_version("0.2.9", "0.10.0"));
+    assert!(!is_newer_version("0.2.3", "v0.2.3"));
+    assert!(!is_newer_version("0.3.0", "0.2.9"));
+
+    assert_eq!(
+        parse_release_tag_from_location(
+            "https://github.com/k0ngk0ng/wire-pass/releases/tag/v0.2.3"
+        ),
+        Some("v0.2.3".to_string())
+    );
+    assert_eq!(
+        parse_release_tag_from_location(
+            "https://github.com/k0ngk0ng/wire-pass/releases/tag/v0.2.3/"
+        ),
+        Some("v0.2.3".to_string())
+    );
+    assert_eq!(
+        parse_release_tag_from_location("https://github.com/k0ngk0ng/wire-pass/releases"),
+        None
+    );
+
+    assert!(validate_download_url(
+        "https://github.com/k0ngk0ng/wire-pass/releases/download/v0.2.3/WirePass.dmg",
+        false
+    )
+    .is_ok());
+    assert!(validate_download_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/foo.dmg",
+        false
+    )
+    .is_ok());
+    assert!(validate_download_url(
+        "https://api.github.com/repos/k0ngk0ng/wire-pass/releases/latest",
+        false
+    )
+    .is_err());
+    assert!(validate_download_url(
+        "http://github.com/k0ngk0ng/wire-pass/releases/download/v0.2.3/WirePass.dmg",
+        false
+    )
+    .is_err());
+    assert!(validate_download_url("https://evil.example/WirePass.dmg", false).is_err());
+
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("pkg.bin");
+    std::fs::write(&p, b"wirepass-release-binary").unwrap();
+    let expected = hex::encode(Sha256::digest(b"wirepass-release-binary"));
+    assert!(verify_file_sha256(&p, &expected).is_ok());
+    assert!(verify_file_sha256(&p, &expected.to_uppercase()).is_ok());
+    assert!(verify_file_sha256(&p, &"0".repeat(64)).is_err());
+    assert!(verify_file_sha256(&p, "short").is_err());
+}
+
+#[test]
+fn updater_checks_manifest_falls_back_to_redirect_and_rejects_tampered_sha256() {
+    let probe = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    let probe_addr = probe.local_addr().unwrap();
+    let _t = std::thread::spawn(move || probe.accept());
+    if std::net::TcpStream::connect_timeout(&probe_addr, std::time::Duration::from_millis(200))
+        .is_err()
+    {
+        return;
+    }
+
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{addr}/k0ngk0ng/wire-pass");
+
+    let good_bytes = b"wirepass-installer-payload-v0.3.0".to_vec();
+    let good_sha = hex::encode(Sha256::digest(&good_bytes));
+    let plat = current_platform_key().to_string();
+    let manifest_enabled = Arc::new(Mutex::new(true));
+    let manifest_flag = Arc::clone(&manifest_enabled);
+    let base_for_manifest = base.clone();
+    let good_bytes_srv = good_bytes.clone();
+    let good_sha_srv = good_sha.clone();
+    let plat_srv = plat.clone();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let tokio_listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let base_redirect = base_for_manifest.clone();
+        let app = Router::new()
+            .route(
+                "/k0ngk0ng/wire-pass/releases/latest/download/latest.json",
+                get(move || {
+                    let enabled = *manifest_flag.lock().unwrap();
+                    let body = serde_json::json!({
+                        "version": "0.3.0",
+                        "tag": "v0.3.0",
+                        "notes": "Auto update test",
+                        "assets": {
+                            plat_srv.clone(): {
+                                "name": "WirePass-test.pkg",
+                                "url": format!("{base_for_manifest}/releases/download/v0.3.0/WirePass-test.pkg"),
+                                "sha256": good_sha_srv.clone()
+                            }
+                        }
+                    });
+                    async move {
+                        if enabled {
+                            (StatusCode::OK, body.to_string())
+                        } else {
+                            (StatusCode::NOT_FOUND, "not found".to_string())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/k0ngk0ng/wire-pass/releases/latest",
+                any(move || {
+                    let loc = format!("{base_redirect}/releases/tag/v0.3.1");
+                    async move {
+                        let mut hdrs = HeaderMap::new();
+                        hdrs.insert("location", HeaderValue::from_str(&loc).unwrap());
+                        (StatusCode::FOUND, hdrs, "")
+                    }
+                }),
+            )
+            .route(
+                "/k0ngk0ng/wire-pass/releases/download/v0.3.0/WirePass-test.pkg",
+                get(move || {
+                    let data = good_bytes_srv.clone();
+                    async move { (StatusCode::OK, data) }
+                }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(tokio_listener, app).await;
+        });
+
+        let check = check_for_update_with_base("0.2.2", &base, true)
+            .await
+            .unwrap();
+        assert!(check.update_available);
+        assert_eq!(check.latest_version, "0.3.0");
+        assert_eq!(check.asset_sha256.as_deref(), Some(good_sha.as_str()));
+
+        let dl_dir = tempdir().unwrap();
+        let dl_path = dl_dir.path().join("WirePass-test.pkg");
+        download_and_verify_update(
+            check.download_url.as_deref().unwrap(),
+            check.asset_sha256.as_deref(),
+            &dl_path,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dl_path).unwrap(), good_bytes);
+
+        let bad_path = dl_dir.path().join("WirePass-bad.pkg");
+        let err = download_and_verify_update(
+            check.download_url.as_deref().unwrap(),
+            Some(&"f".repeat(64)),
+            &bad_path,
+            true,
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!bad_path.exists());
+
+        *manifest_enabled.lock().unwrap() = false;
+        let fallback = check_for_update_with_base("0.3.0", &base, true)
+            .await
+            .unwrap();
+        assert!(fallback.update_available);
+        assert_eq!(fallback.latest_version, "0.3.1");
+        assert_eq!(fallback.latest_tag, "v0.3.1");
 
         srv.abort();
     });
