@@ -72,6 +72,7 @@ interface BootstrapResponse {
   default_db_path: string;
   suggested_kdbx_files: string[];
   ssh_agent_socket: string;
+  shortcut_conflict?: string | null;
   settings: DesktopSettings;
 }
 
@@ -282,6 +283,7 @@ export function App() {
   const [dbPath, setDbPath] = useState('');
   const [keyfilePath, setKeyfilePath] = useState<string | null>(null);
   const [sshAgentSocket, setSshAgentSocket] = useState('');
+  const [shortcutConflict, setShortcutConflict] = useState<string | null>(null);
 
   const [daemonUrl, setDaemonUrl] = useState(initial.url);
   const [token, setToken] = useState(initial.token);
@@ -316,6 +318,8 @@ export function App() {
 
   const [addingGroup, setAddingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
+  const [lockMenuOpen, setLockMenuOpen] = useState(false);
+  const lockMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [masterPass, setMasterPass] = useState('');
   const [showMasterPass, setShowMasterPass] = useState(false);
@@ -449,6 +453,12 @@ export function App() {
         setUnlockKeyfile(res.keyfile_path ?? '');
         setSshAgentSocket(res.ssh_agent_socket);
         setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+        if (res.shortcut_conflict) {
+          setShortcutConflict(res.shortcut_conflict);
+          setError(res.shortcut_conflict);
+        } else {
+          setShortcutConflict(null);
+        }
         if (res.mode === 'ready' && res.token) {
           setDaemonUrl(res.daemon_url);
           setToken(res.token);
@@ -741,9 +751,24 @@ export function App() {
   }, [client, refresh, notify]);
 
   useEffect(() => {
+    if (!lockMenuOpen) {
+      return;
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      if (lockMenuRef.current && !lockMenuRef.current.contains(e.target as Node)) {
+        setLockMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [lockMenuOpen]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (quickPickOpen) {
+        if (lockMenuOpen) {
+          setLockMenuOpen(false);
+        } else if (quickPickOpen) {
           setQuickPickOpen(false);
         } else if (editorMode !== 'view') {
           setEditorMode('view');
@@ -774,7 +799,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settings, status, quickPickOpen, editorMode, openCreateForm, handleLock]);
+  }, [settings, status, lockMenuOpen, quickPickOpen, editorMode, openCreateForm, handleLock]);
 
   useEffect(() => {
     const onSummon = () => {
@@ -1034,27 +1059,38 @@ export function App() {
 
   async function handleSaveSettings(next: DesktopSettings) {
     setError(null);
-    if (tauriInvoke) {
-      const saved = await tauriInvoke<DesktopSettings>('save_desktop_settings', { settings: next });
-      setSettings(saved);
-    } else {
-      setSettings(next);
-    }
-    if (token) {
-      const updated = await client
-        .updateConfig({
-          warm_ttl_secs: next.auto_lock_secs,
-          max_distinct_domains_in_window: next.max_domains_per_5s,
-          backup_before_save: next.backup_before_save,
-          sync_system_ssh_agent: next.ssh_agent_sync_system,
-          clear_ssh_agent_on_lock: next.ssh_agent_clear_on_lock
-        })
-        .catch(() => null);
-      if (updated) {
-        setStatus(updated);
+    try {
+      if (tauriInvoke) {
+        const saved = await tauriInvoke<DesktopSettings>('save_desktop_settings', {
+          settings: next
+        });
+        setSettings(saved);
+      } else {
+        setSettings(next);
+      }
+      setShortcutConflict(null);
+      if (token) {
+        const updated = await client
+          .updateConfig({
+            warm_ttl_secs: next.auto_lock_secs,
+            max_distinct_domains_in_window: next.max_domains_per_5s,
+            backup_before_save: next.backup_before_save,
+            sync_system_ssh_agent: next.ssh_agent_sync_system,
+            clear_ssh_agent_on_lock: next.ssh_agent_clear_on_lock
+          })
+          .catch(() => null);
+        if (updated) {
+          setStatus(updated);
+        }
+      }
+      notify('设置已保存并立即生效');
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '保存设置失败';
+      setError(msg);
+      if (msg.includes('快捷键')) {
+        setShortcutConflict(msg);
       }
     }
-    notify('设置已保存并立即生效');
   }
 
   async function handleToggleBrowser(browserId: string, enabled: boolean, extId?: string) {
@@ -1411,10 +1447,74 @@ export function App() {
 
         <div className="sidebar-footer">
           {status && !status.locked ? (
-            <button type="button" className="foot-btn danger" onClick={() => void handleLock()}>
-              <LockIcon size={13} />
-              <span>锁定</span>
-            </button>
+            <div className="lock-split" ref={lockMenuRef}>
+              {lockMenuOpen && (
+                <div className="lock-menu" role="menu" aria-label="锁定选项">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="lock-menu-item danger"
+                    onClick={() => {
+                      setLockMenuOpen(false);
+                      void handleLock(false);
+                    }}
+                  >
+                    <span>锁定全部</span>
+                    <span className="lock-menu-tag">清空 SSH</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="lock-menu-item"
+                    onClick={() => {
+                      setLockMenuOpen(false);
+                      void handleLock(true);
+                    }}
+                  >
+                    <span>仅锁数据库</span>
+                    <span className="lock-menu-tag">保留 SSH</span>
+                  </button>
+                  {status.ssh_loaded_keys > 0 && (
+                    <>
+                      <div className="lock-menu-divider" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="lock-menu-item"
+                        onClick={() => {
+                          setLockMenuOpen(false);
+                          void handleClearSshKeys();
+                        }}
+                      >
+                        <span>仅清理 SSH</span>
+                        <span className="lock-menu-tag mono">{status.ssh_loaded_keys}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                className="foot-btn danger split-main"
+                onClick={() => {
+                  setLockMenuOpen(false);
+                  void handleLock();
+                }}
+              >
+                <LockIcon size={13} />
+                <span>{settings.ssh_agent_clear_on_lock ? '锁定全部' : '仅锁库'}</span>
+              </button>
+              <button
+                type="button"
+                className="foot-btn danger split-caret"
+                aria-label="选择锁定范围"
+                aria-haspopup="menu"
+                aria-expanded={lockMenuOpen}
+                onClick={() => setLockMenuOpen((v) => !v)}
+              >
+                <ChevronDownIcon size={12} />
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -1462,6 +1562,7 @@ export function App() {
             keyfilePath={keyfilePath}
             sshAgentSocket={sshAgentSocket}
             sshLoadedKeys={status?.ssh_loaded_keys ?? 0}
+            shortcutConflict={shortcutConflict}
             daemonUrl={daemonUrl}
             token={token}
             circuitTripped={status?.circuit_tripped ?? false}

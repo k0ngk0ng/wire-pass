@@ -251,6 +251,80 @@ textarea {
   padding: 7px;
 }
 
+.lock-split {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+}
+
+.foot-btn.split-main {
+  flex: 1;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: none;
+  padding: 7px 6px;
+}
+
+.foot-btn.split-caret {
+  flex: 0 0 26px;
+  padding: 7px 4px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.lock-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: 196px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.lock-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lock-menu-item:hover {
+  background: var(--surface-2);
+}
+
+.lock-menu-item.danger {
+  color: #fda4af;
+}
+
+.lock-menu-tag {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.lock-menu-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 3px 4px;
+}
+
 .main-stage {
   display: flex;
   flex-direction: column;

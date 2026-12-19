@@ -46,8 +46,14 @@ export interface DesktopSettings {
   ssh_agent_clear_on_lock: boolean;
 }
 
+export function isMacPlatform(): boolean {
+  return (
+    typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+  );
+}
+
 export const DEFAULT_SETTINGS: DesktopSettings = {
-  global_summon_shortcut: 'CommandOrControl+Shift+Space',
+  global_summon_shortcut: isMacPlatform() ? 'Control+Super+K' : 'Control+Alt+K',
   quick_pick_shortcut: 'CommandOrControl+K',
   lock_shortcut: 'CommandOrControl+Shift+L',
   new_entry_shortcut: 'CommandOrControl+N',
@@ -89,10 +95,6 @@ const CODE_KEY_MAP: Record<string, string> = {
   Enter: 'Enter',
   Backspace: 'Backspace'
 };
-
-export function isMacPlatform(): boolean {
-  return /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
-}
 
 export function formatShortcutDisplay(shortcut: string): string {
   const trimmed = shortcut.trim();
@@ -307,6 +309,7 @@ interface SettingsPageProps {
   keyfilePath: string | null;
   sshAgentSocket: string;
   sshLoadedKeys: number;
+  shortcutConflict: string | null;
   daemonUrl: string;
   token: string;
   circuitTripped: boolean;
@@ -370,6 +373,7 @@ export function SettingsPage({
   keyfilePath,
   sshAgentSocket,
   sshLoadedKeys,
+  shortcutConflict,
   daemonUrl,
   token,
   circuitTripped,
@@ -690,6 +694,12 @@ export function SettingsPage({
                 checked={settings.lock_on_minimize}
                 disabled={saving}
                 onChange={(v) => void commit({ lock_on_minimize: v })}
+              />
+              <ToggleRow
+                label="锁定时清理 SSH 密钥"
+                checked={settings.ssh_agent_clear_on_lock}
+                disabled={saving}
+                onChange={(v) => void commit({ ssh_agent_clear_on_lock: v })}
               />
               <div className="setting-row">
                 <div className="setting-meta">
@@ -1201,6 +1211,12 @@ export function SettingsPage({
                 恢复默认
               </button>
             </div>
+
+            {shortcutConflict && (
+              <div className="alert" role="alert">
+                {shortcutConflict}
+              </div>
+            )}
 
             <div className="setting-list">
               <ShortcutRecorderRow

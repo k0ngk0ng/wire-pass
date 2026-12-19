@@ -59,10 +59,20 @@ struct DesktopSettings {
     ssh_agent_clear_on_lock: bool,
 }
 
+#[cfg(target_os = "macos")]
+fn default_global_summon_shortcut() -> String {
+    "Control+Super+K".to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_global_summon_shortcut() -> String {
+    "Control+Alt+K".to_string()
+}
+
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
-            global_summon_shortcut: "CommandOrControl+Shift+Space".to_string(),
+            global_summon_shortcut: default_global_summon_shortcut(),
             quick_pick_shortcut: "CommandOrControl+K".to_string(),
             lock_shortcut: "CommandOrControl+Shift+L".to_string(),
             new_entry_shortcut: "CommandOrControl+N".to_string(),
@@ -90,6 +100,7 @@ impl Default for DesktopSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopPrefs {
+    prefs_version: u32,
     db_path: String,
     keyfile_path: Option<String>,
     settings: DesktopSettings,
@@ -103,6 +114,7 @@ struct EmbeddedDaemonHolder {
     bearer_token: Option<String>,
     db_path: Option<String>,
     ssh_agent_socket: Option<String>,
+    shortcut_conflict: Option<String>,
     daemon: Option<Arc<Mutex<DaemonCore>>>,
 }
 
@@ -120,6 +132,7 @@ struct BootstrapResponse {
     default_db_path: String,
     suggested_kdbx_files: Vec<String>,
     ssh_agent_socket: String,
+    shortcut_conflict: Option<String>,
     settings: DesktopSettings,
 }
 
@@ -182,10 +195,20 @@ fn write_restricted(path: &Path, content: &str) -> Result<(), String> {
 }
 
 fn load_prefs() -> DesktopPrefs {
-    fs::read_to_string(prefs_path())
+    let mut prefs = fs::read_to_string(prefs_path())
         .ok()
         .and_then(|raw| serde_json::from_str::<DesktopPrefs>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if prefs.prefs_version < 2 {
+        if prefs.settings.global_summon_shortcut == "CommandOrControl+Shift+Space" {
+            prefs.settings.global_summon_shortcut = default_global_summon_shortcut();
+        }
+        prefs.prefs_version = 2;
+        if prefs_path().exists() {
+            let _ = write_prefs(&prefs);
+        }
+    }
+    prefs
 }
 
 fn write_prefs(prefs: &DesktopPrefs) -> Result<(), String> {
@@ -281,6 +304,51 @@ fn lock_embedded_daemon_sync(app: &tauri::AppHandle, reason: &str) {
     }
 }
 
+fn format_shortcut_label(shortcut_str: &str) -> String {
+    shortcut_str
+        .split('+')
+        .map(|part| match part.trim() {
+            "CommandOrControl" | "CmdOrCtrl" => {
+                if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl"
+                }
+            }
+            "Control" | "Ctrl" => {
+                if cfg!(target_os = "macos") {
+                    "⌃"
+                } else {
+                    "Ctrl"
+                }
+            }
+            "Super" | "Meta" => {
+                if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Win"
+                }
+            }
+            "Alt" | "Option" => {
+                if cfg!(target_os = "macos") {
+                    "⌥"
+                } else {
+                    "Alt"
+                }
+            }
+            "Shift" => {
+                if cfg!(target_os = "macos") {
+                    "⇧"
+                } else {
+                    "Shift"
+                }
+            }
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(if cfg!(target_os = "macos") { " " } else { "+" })
+}
+
 fn apply_global_shortcut(app: &tauri::AppHandle, shortcut_str: &str) -> Result<(), String> {
     let mgr = app.global_shortcut();
     let _ = mgr.unregister_all();
@@ -288,11 +356,12 @@ fn apply_global_shortcut(app: &tauri::AppHandle, shortcut_str: &str) -> Result<(
     if trimmed.is_empty() {
         return Ok(());
     }
+    let label = format_shortcut_label(trimmed);
     let parsed: Shortcut = trimmed
         .parse()
-        .map_err(|_| format!("快捷键格式无效：{trimmed}"))?;
+        .map_err(|_| format!("快捷键格式无效：{label}"))?;
     mgr.register(parsed)
-        .map_err(|e| format!("无法注册全局快捷键（可能已被其他应用占用）：{e}"))
+        .map_err(|_| format!("全局快捷键 {label} 已被其他应用占用，请在设置中更改"))
 }
 
 fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
@@ -618,6 +687,11 @@ fn bootstrap_desktop(
 ) -> Result<BootstrapResponse, String> {
     let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
     let prefs = load_prefs();
+    let shortcut_conflict = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.shortcut_conflict.clone());
 
     if !prefs.db_path.trim().is_empty() {
         let path = PathBuf::from(&prefs.db_path);
@@ -638,6 +712,7 @@ fn bootstrap_desktop(
                 default_db_path,
                 suggested_kdbx_files,
                 ssh_agent_socket,
+                shortcut_conflict,
                 settings: prefs.settings,
             });
         }
@@ -655,6 +730,7 @@ fn bootstrap_desktop(
         default_db_path,
         suggested_kdbx_files,
         ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
+        shortcut_conflict,
         settings: prefs.settings,
     })
 }
@@ -706,6 +782,11 @@ fn create_and_start_kdbx(
         Some(master_password),
     )?;
     let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    let shortcut_conflict = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.shortcut_conflict.clone());
     Ok(BootstrapResponse {
         mode: "ready".to_string(),
         daemon_url,
@@ -715,6 +796,7 @@ fn create_and_start_kdbx(
         default_db_path,
         suggested_kdbx_files,
         ssh_agent_socket,
+        shortcut_conflict,
         settings: prefs.settings,
     })
 }
@@ -744,6 +826,11 @@ fn open_and_start_kdbx(
         None,
     )?;
     let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    let shortcut_conflict = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.shortcut_conflict.clone());
     Ok(BootstrapResponse {
         mode: "ready".to_string(),
         daemon_url,
@@ -753,6 +840,7 @@ fn open_and_start_kdbx(
         default_db_path,
         suggested_kdbx_files,
         ssh_agent_socket,
+        shortcut_conflict,
         settings: prefs.settings,
     })
 }
@@ -836,10 +924,19 @@ fn save_desktop_settings(
     settings.gen_passphrase_words = settings.gen_passphrase_words.clamp(4, 10);
 
     let prev = load_prefs();
-    if prev.settings.global_summon_shortcut != settings.global_summon_shortcut {
+    let had_conflict = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.shortcut_conflict.clone())
+        .is_some();
+    if prev.settings.global_summon_shortcut != settings.global_summon_shortcut || had_conflict {
         if let Err(err) = apply_global_shortcut(&app, &settings.global_summon_shortcut) {
             let _ = apply_global_shortcut(&app, &prev.settings.global_summon_shortcut);
             return Err(err);
+        }
+        if let Ok(mut guard) = state.holder.lock() {
+            guard.shortcut_conflict = None;
         }
     }
     if prev.settings.launch_at_login != settings.launch_at_login {
@@ -1400,18 +1497,20 @@ fn build_app_menu(
     }
     let new_entry = new_builder.build(app)?;
 
-    let mut lock_builder = MenuItemBuilder::with_id("lock-vault", "锁定保险库");
+    let mut lock_builder = MenuItemBuilder::with_id("lock-vault-all", "锁定全部");
     if !settings.lock_shortcut.trim().is_empty() {
         lock_builder = lock_builder.accelerator(settings.lock_shortcut.trim());
     }
-    let lock_vault = lock_builder.build(app)?;
+    let lock_all = lock_builder.build(app)?;
+    let lock_db_only = MenuItemBuilder::with_id("lock-vault-keep-ssh", "仅锁数据库").build(app)?;
 
     let app_submenu = SubmenuBuilder::new(app, "WirePass")
         .item(&open_settings)
         .separator()
         .item(&open_quick_pick)
         .item(&new_entry)
-        .item(&lock_vault)
+        .item(&lock_all)
+        .item(&lock_db_only)
         .separator()
         .item(&PredefinedMenuItem::hide(app, Some("隐藏 WirePass"))?)
         .item(&PredefinedMenuItem::quit(app, Some("退出 WirePass"))?)
@@ -1436,9 +1535,9 @@ fn build_app_menu(
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("tray-show", "打开 WirePass").build(app)?;
     let quick_item = MenuItemBuilder::with_id("tray-quick-pick", "快速搜索复制").build(app)?;
-    let lock_item = MenuItemBuilder::with_id("tray-lock", "锁定保险库").build(app)?;
+    let lock_item = MenuItemBuilder::with_id("tray-lock-all", "锁定全部").build(app)?;
     let lock_keep_ssh_item =
-        MenuItemBuilder::with_id("tray-lock-keep-ssh", "仅锁定数据库").build(app)?;
+        MenuItemBuilder::with_id("tray-lock-keep-ssh", "仅锁数据库").build(app)?;
     let clear_ssh_item = MenuItemBuilder::with_id("tray-ssh-clear", "清理 SSH 密钥").build(app)?;
     let settings_item = MenuItemBuilder::with_id("tray-settings", "设置…").build(app)?;
     let quit_item = MenuItemBuilder::with_id("tray-quit", "退出 WirePass").build(app)?;
@@ -1461,7 +1560,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show" => focus_main_window(app),
             "tray-quick-pick" => dispatch_window_event(app, "wirepass-summon", true),
-            "tray-lock" => lock_embedded_daemon(app, "tray_lock"),
+            "tray-lock-all" => {
+                lock_embedded_daemon_with_options(app, "tray_lock_all", Some(true));
+            }
             "tray-lock-keep-ssh" => {
                 lock_embedded_daemon_with_options(app, "tray_lock_keep_ssh", Some(false));
             }
@@ -1551,7 +1652,12 @@ fn main() {
                 let _ = app.set_menu(menu);
             }
             let _ = setup_tray(handle);
-            let _ = apply_global_shortcut(handle, &prefs.settings.global_summon_shortcut);
+            if let Err(err) = apply_global_shortcut(handle, &prefs.settings.global_summon_shortcut)
+            {
+                if let Ok(mut guard) = handle.state::<ManagedDesktopState>().holder.lock() {
+                    guard.shortcut_conflict = Some(err);
+                }
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_content_protected(prefs.settings.prevent_screen_capture);
                 if prefs.settings.start_minimized {
@@ -1577,7 +1683,12 @@ fn main() {
             "open-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
             "quick-pick" => dispatch_window_event(app, "wirepass-quick-pick", true),
             "new-entry" => dispatch_window_event(app, "wirepass-new-entry", true),
-            "lock-vault" => dispatch_window_event(app, "wirepass-lock", false),
+            "lock-vault-all" => {
+                lock_embedded_daemon_with_options(app, "menu_lock_all", Some(true));
+            }
+            "lock-vault-keep-ssh" => {
+                lock_embedded_daemon_with_options(app, "menu_lock_keep_ssh", Some(false));
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
