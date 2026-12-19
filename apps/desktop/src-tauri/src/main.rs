@@ -24,6 +24,7 @@ use wire_pass_core::memory::{harden_process, ZeroingSystemAlloc};
 use wire_pass_daemon::hitl::NativeOsHitlApprover;
 use wire_pass_daemon::server::{build_router, AppState};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
+use wire_pass_sync::backup::BackupTargetConfig;
 use wire_pass_sync::updater::{
     check_for_update, download_and_verify_update, validate_download_url, UpdateCheckResult,
 };
@@ -102,6 +103,10 @@ impl Default for DesktopSettings {
     }
 }
 
+fn default_backup_interval_mins() -> u64 {
+    30
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopPrefs {
@@ -111,6 +116,10 @@ struct DesktopPrefs {
     settings: DesktopSettings,
     #[serde(default)]
     sync_target: SyncTarget,
+    #[serde(default)]
+    backup_targets: Vec<BackupTargetConfig>,
+    #[serde(default = "default_backup_interval_mins")]
+    backup_interval_mins: u64,
 }
 
 #[derive(Default)]
@@ -604,6 +613,12 @@ fn start_embedded_daemon(
     if prefs.sync_target.is_enabled() {
         let _ = core.set_sync_target(prefs.sync_target.clone());
     }
+    if !prefs.backup_targets.is_empty() || prefs.backup_interval_mins != 30 {
+        let _ = core.set_backup_config(
+            prefs.backup_targets.clone(),
+            Some(prefs.backup_interval_mins),
+        );
+    }
 
     if let Some(pw) = initial_password {
         core.unlock(Some(&pw), None, true)
@@ -649,6 +664,7 @@ fn start_embedded_daemon(
                     let locked = {
                         let mut d = sweep_arc.lock().await;
                         d.check_idle_timeout();
+                        d.check_scheduled_backup();
                         d.is_locked()
                     };
                     if locked != last_locked {
@@ -890,6 +906,84 @@ fn save_sync_target_pref(target: SyncTarget) -> Result<(), String> {
     let mut prefs = load_prefs();
     prefs.sync_target = target;
     write_prefs(&prefs)
+}
+
+#[tauri::command]
+fn save_backup_config_pref(
+    targets: Vec<BackupTargetConfig>,
+    interval_mins: u64,
+) -> Result<(), String> {
+    let mut prefs = load_prefs();
+    prefs.backup_targets = targets;
+    prefs.backup_interval_mins = interval_mins.min(1440);
+    write_prefs(&prefs)
+}
+
+#[tauri::command]
+fn pick_backup_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"选择多云备份目录\")",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=选择多云备份目录",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!chosen.is_empty()).then_some(chosen))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+fn run_embedded_daemon_backup(app: &tauri::AppHandle) {
+    let state = app.state::<ManagedDesktopState>();
+    let maybe_daemon = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.daemon.clone());
+    if let Some(daemon) = maybe_daemon {
+        if let Ok(mut d) = daemon.try_lock() {
+            let _ = d.run_multi_cloud_backups("tray_backup");
+        }
+        dispatch_window_event(app, "wirepass-state-changed", false);
+    }
 }
 
 #[tauri::command]
@@ -1777,6 +1871,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let lock_keep_ssh_item =
         MenuItemBuilder::with_id("tray-lock-keep-ssh", "仅锁数据库").build(app)?;
     let clear_ssh_item = MenuItemBuilder::with_id("tray-ssh-clear", "清理 SSH 密钥").build(app)?;
+    let backup_item = MenuItemBuilder::with_id("tray-backup", "立即多云备份").build(app)?;
     let settings_item = MenuItemBuilder::with_id("tray-settings", "设置…").build(app)?;
     let quit_item = MenuItemBuilder::with_id("tray-quit", "退出 WirePass").build(app)?;
 
@@ -1787,6 +1882,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .item(&lock_keep_ssh_item)
         .item(&clear_ssh_item)
         .separator()
+        .item(&backup_item)
         .item(&settings_item)
         .separator()
         .item(&quit_item)
@@ -1805,6 +1901,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 lock_embedded_daemon_with_options(app, "tray_lock_keep_ssh", Some(false));
             }
             "tray-ssh-clear" => clear_embedded_daemon_ssh_keys(app),
+            "tray-backup" => run_embedded_daemon_backup(app),
             "tray-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
             "tray-quit" => {
                 lock_embedded_daemon_sync(app, "tray_quit");
@@ -1936,6 +2033,8 @@ fn main() {
             generate_local_keyfile,
             get_desktop_settings,
             save_sync_target_pref,
+            save_backup_config_pref,
+            pick_backup_folder,
             mount_network_share,
             save_desktop_settings,
             get_browser_integrations,

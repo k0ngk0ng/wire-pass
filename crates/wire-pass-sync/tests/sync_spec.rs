@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use wire_pass_core::kdbx::{open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxKdfParams};
+use wire_pass_sync::backup::{
+    format_backup_filename, is_matching_backup_file, run_multi_cloud_backup, BackupTargetConfig,
+};
 use wire_pass_sync::s3::sign_s3_headers;
 use wire_pass_sync::updater::{
     check_for_update_with_base, current_platform_key, download_and_verify_update, is_newer_version,
@@ -450,4 +453,118 @@ fn updater_checks_manifest_falls_back_to_redirect_and_rejects_tampered_sha256() 
 
         srv.abort();
     });
+}
+
+#[test]
+fn multi_cloud_backup_uses_timestamp_naming_skips_unchanged_prunes_safely_and_handles_missing_volumes(
+) {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("onedrive");
+    let icloud_dir = dir.path().join("icloud");
+    let gdrive_dir = dir.path().join("gdrive");
+    let disabled_dir = dir.path().join("disabled");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&icloud_dir).unwrap();
+    std::fs::create_dir_all(&gdrive_dir).unwrap();
+
+    let src = src_dir.join("chenj.kdbx");
+    std::fs::write(&src, b"kdbx-version-1-bytes").unwrap();
+    std::fs::write(icloud_dir.join("unrelated.txt"), b"keep-me").unwrap();
+    std::fs::write(icloud_dir.join("other_20260101_000000.kdbx"), b"other-db").unwrap();
+
+    let name_sample = format_backup_filename(&src, chrono::Local::now());
+    assert!(name_sample.starts_with("chenj_"));
+    assert!(name_sample.ends_with(".kdbx"));
+    assert!(is_matching_backup_file(&name_sample, "chenj", Some("kdbx")));
+    assert!(!is_matching_backup_file(
+        "unrelated.txt",
+        "chenj",
+        Some("kdbx")
+    ));
+    assert!(!is_matching_backup_file(
+        "other_20260101_000000.kdbx",
+        "chenj",
+        Some("kdbx")
+    ));
+
+    let targets = vec![
+        BackupTargetConfig {
+            path: icloud_dir.to_string_lossy().into_owned(),
+            enabled: true,
+            label: "iCloud Drive".to_string(),
+            max_keep: 2,
+        },
+        BackupTargetConfig {
+            path: gdrive_dir.to_string_lossy().into_owned(),
+            enabled: true,
+            label: "Google Drive".to_string(),
+            max_keep: 0,
+        },
+        BackupTargetConfig {
+            path: disabled_dir.to_string_lossy().into_owned(),
+            enabled: false,
+            label: "Disabled".to_string(),
+            max_keep: 0,
+        },
+        BackupTargetConfig {
+            path: "/Volumes/__wirepass_nonexistent_test_vol__/keepass".to_string(),
+            enabled: true,
+            label: "USB".to_string(),
+            max_keep: 0,
+        },
+    ];
+
+    let r1 = run_multi_cloud_backup(&src, &targets);
+    assert_eq!(r1.copied, 2);
+    assert_eq!(r1.unchanged, 0);
+    assert_eq!(r1.failed, 1);
+    assert!(!disabled_dir.exists());
+    assert_eq!(
+        r1.results.iter().find(|r| r.label == "USB").unwrap().status,
+        "missing"
+    );
+
+    let icloud_name1 = r1
+        .results
+        .iter()
+        .find(|r| r.label == "iCloud Drive")
+        .unwrap()
+        .backup_file
+        .clone()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(icloud_dir.join(&icloud_name1)).unwrap(),
+        b"kdbx-version-1-bytes"
+    );
+
+    let r2 = run_multi_cloud_backup(&src, &targets);
+    assert_eq!(r2.copied, 0);
+    assert_eq!(r2.unchanged, 2);
+
+    std::fs::write(&src, b"kdbx-version-2-bytes").unwrap();
+    let r3 = run_multi_cloud_backup(&src, &targets);
+    assert_eq!(r3.copied, 2);
+
+    std::fs::write(&src, b"kdbx-version-3-bytes").unwrap();
+    let r4 = run_multi_cloud_backup(&src, &targets);
+    assert_eq!(r4.copied, 2);
+
+    let matching_in_icloud: Vec<String> = std::fs::read_dir(&icloud_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| is_matching_backup_file(n, "chenj", Some("kdbx")))
+        .collect();
+    assert_eq!(matching_in_icloud.len(), 2);
+    assert!(icloud_dir.join("unrelated.txt").exists());
+    assert!(icloud_dir.join("other_20260101_000000.kdbx").exists());
+
+    let matching_in_gdrive: Vec<String> = std::fs::read_dir(&gdrive_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| is_matching_backup_file(n, "chenj", Some("kdbx")))
+        .collect();
+    assert_eq!(matching_in_gdrive.len(), 3);
+    assert_eq!(std::fs::read(&src).unwrap(), b"kdbx-version-3-bytes");
 }

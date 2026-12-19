@@ -245,6 +245,38 @@ export interface RemoteSyncResult {
   synced_at: string;
 }
 
+export interface BackupTargetConfig {
+  path: string;
+  enabled: boolean;
+  label: string;
+  max_keep: number;
+}
+
+export interface BackupTargetResult {
+  path: string;
+  label: string;
+  status: 'copied' | 'unchanged' | 'missing' | 'error';
+  backup_file: string | null;
+  pruned_count: number;
+  error: string | null;
+}
+
+export interface BackupRunReport {
+  source_path: string;
+  timestamp: string;
+  copied: number;
+  unchanged: number;
+  failed: number;
+  results: BackupTargetResult[];
+}
+
+export interface BackupStatusDto {
+  targets: BackupTargetConfig[];
+  interval_mins: number;
+  last_report: BackupRunReport | null;
+  cloud_folders: CloudFolderInfo[];
+}
+
 export interface BrowserIntegrationStatus {
   id: string;
   name: string;
@@ -449,6 +481,21 @@ export class DaemonClient {
 
   runSync(): Promise<RemoteSyncResult> {
     return this.request<RemoteSyncResult>('/v1/sync/run', { method: 'POST' });
+  }
+
+  backupStatus(): Promise<BackupStatusDto> {
+    return this.request<BackupStatusDto>('/v1/backups/status');
+  }
+
+  saveBackupConfig(targets: BackupTargetConfig[], intervalMins: number): Promise<BackupStatusDto> {
+    return this.request<BackupStatusDto>('/v1/backups/config', {
+      method: 'POST',
+      body: JSON.stringify({ targets, interval_mins: intervalMins })
+    });
+  }
+
+  runBackup(): Promise<BackupRunReport> {
+    return this.request<BackupRunReport>('/v1/backups/run', { method: 'POST' });
   }
 
   clearQuickUnlock(): Promise<void> {

@@ -80,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interval.tick().await;
             let mut guard = sweep_daemon.lock().await;
             guard.check_idle_timeout();
+            guard.check_scheduled_backup();
         }
     });
 

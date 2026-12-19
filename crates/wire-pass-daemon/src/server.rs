@@ -6,8 +6,8 @@ use crate::clipboard::{clear_clipboard_if_ours, copy_concealed_with_auto_clear};
 use crate::error::DaemonError;
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
-    AgentLease, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySummaryDto,
-    GroupNodeDto, SyncStatusDto,
+    AgentLease, BackupStatusDto, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput,
+    EntrySummaryDto, GroupNodeDto, SyncStatusDto,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
@@ -26,6 +26,7 @@ use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx_model::MergeReport;
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
 use wire_pass_ipc::protocol::{BrowserRequest, BrowserResponse};
+use wire_pass_sync::backup::{BackupRunReport, BackupTargetConfig};
 use wire_pass_sync::{
     sync_database_with_remote, test_sync_connection, ConnectionProbe, RemoteSyncResult, SyncAction,
     SyncTarget,
@@ -73,6 +74,12 @@ pub struct UpdateConfigRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct LockRequest {
     pub keep_ssh_keys: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackupConfigRequest {
+    pub targets: Vec<BackupTargetConfig>,
+    pub interval_mins: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,6 +264,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/sync/config", post(handle_sync_config))
         .route("/v1/sync/test", post(handle_sync_test))
         .route("/v1/sync/run", post(handle_sync_run))
+        .route("/v1/backups/status", get(handle_backup_status))
+        .route("/v1/backups/config", post(handle_backup_config))
+        .route("/v1/backups/run", post(handle_backup_run))
         .route("/v1/browser", post(handle_browser))
         .route("/v1/cli/entries", get(handle_cli_list))
         .route("/v1/cli/run", post(handle_cli_run))
@@ -823,4 +833,34 @@ async fn handle_audit(
     check_auth(&headers, &st.bearer_token)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.audit_events()))
+}
+
+async fn handle_backup_status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<BackupStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let daemon = st.daemon.lock().await;
+    Ok(Json(daemon.backup_status()))
+}
+
+async fn handle_backup_config(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupConfigRequest>,
+) -> Result<Json<BackupStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    Ok(Json(
+        daemon.set_backup_config(req.targets, req.interval_mins),
+    ))
+}
+
+async fn handle_backup_run(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<BackupRunReport>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    Ok(Json(daemon.run_multi_cloud_backups("user")))
 }

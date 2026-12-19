@@ -123,6 +123,7 @@ pub enum Commands {
     },
     Merge,
     Sync,
+    Backup,
     Genpass {
         #[arg(long, default_value_t = 24)]
         length: usize,
@@ -561,6 +562,15 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Sync => {
             let token = read_token(cli.token_file.as_ref())?;
             let res = daemon_post(&daemon_url, &token, "/v1/sync/run", json!({})).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Backup => {
+            let token = read_token(cli.token_file.as_ref())?;
+            let res = daemon_post(&daemon_url, &token, "/v1/backups/run", json!({})).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?

@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-bio"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5521,7 +5521,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes",
  "argon2",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-daemon"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5587,7 +5587,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "axum",
  "dirs 5.0.1",
@@ -5607,7 +5607,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-ipc"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5631,7 +5631,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-sync"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",

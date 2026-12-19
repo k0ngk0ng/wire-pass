@@ -3,6 +3,8 @@ import {
   AgentLease,
   AiEntryPolicy,
   AuditEvent,
+  BackupStatusDto,
+  BackupTargetConfig,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
   DaemonClient,
@@ -148,7 +150,9 @@ const ACTION_LABELS: Record<string, string> = {
   config_update: '更新安全设置',
   ssh_agent_load: '加载 SSH 密钥',
   ssh_agent_clear: '清理 SSH 密钥',
-  ssh_sign: 'SSH 代理签名'
+  ssh_sign: 'SSH 代理签名',
+  multi_backup_config: '更新多云备份',
+  multi_backup_run: '执行多云备份'
 };
 
 const DEFAULT_BROWSERS: BrowserIntegrationStatus[] = [
@@ -295,6 +299,7 @@ export function App() {
   const [browsers, setBrowsers] = useState<BrowserIntegrationStatus[]>(DEFAULT_BROWSERS);
   const [cliStatus, setCliStatus] = useState<CliAndSkillStatus | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatusDto | null>(null);
+  const [backupStatus, setBackupStatus] = useState<BackupStatusDto | null>(null);
 
   const client = useMemo(() => new DaemonClient(daemonUrl, token), [daemonUrl, token]);
 
@@ -404,8 +409,12 @@ export function App() {
       setError(null);
       const devices = await client.biometricDevices().catch(() => []);
       setBioDevices(devices);
-      const sStat = await client.syncStatus().catch(() => null);
+      const [sStat, bStat] = await Promise.all([
+        client.syncStatus().catch(() => null),
+        client.backupStatus().catch(() => null)
+      ]);
       setSyncStatus(sStat);
+      setBackupStatus(bStat);
 
       if (!st.locked) {
         const [groups, list, leaseList, audit] = await Promise.all([
@@ -1645,9 +1654,36 @@ export function App() {
             browsers={browsers}
             cliStatus={cliStatus}
             syncStatus={syncStatus}
+            backupStatus={backupStatus}
             updateInfo={updateInfo}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
+            onSaveBackupConfig={async (targets: BackupTargetConfig[], intervalMins: number) => {
+              const updated = await client.saveBackupConfig(targets, intervalMins);
+              setBackupStatus(updated);
+              if (tauriInvoke) {
+                await tauriInvoke('save_backup_config_pref', {
+                  targets,
+                  intervalMins
+                }).catch(() => null);
+              }
+              notify('多云备份设置已保存');
+            }}
+            onRunBackup={async () => {
+              const report = await client.runBackup();
+              await refresh();
+              if (report.copied > 0) {
+                notify(`已备份至 ${report.copied} 个目录`);
+              } else if (report.failed > 0) {
+                notify(`备份异常：${report.failed} 个目录失败`);
+              } else {
+                notify('备份已是最新，无变更');
+              }
+              return report;
+            }}
+            onPickBackupFolder={async () =>
+              tauriInvoke ? tauriInvoke<string | null>('pick_backup_folder') : null
+            }
             onCheckUpdate={() => handleCheckUpdate(false)}
             onInstallUpdate={handleInstallUpdate}
             onOpenReleasePage={handleOpenReleasePage}

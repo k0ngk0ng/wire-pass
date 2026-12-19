@@ -32,6 +32,7 @@ use wire_pass_ipc::error::IpcError;
 use wire_pass_ipc::limiter::DomainRateLimiter;
 use wire_pass_ipc::protocol::{BrowserOriginCandidate, BrowserRequest, BrowserResponse};
 use wire_pass_ipc::session::EphemeralSession;
+use wire_pass_sync::backup::{run_multi_cloud_backup, BackupRunReport, BackupTargetConfig};
 use wire_pass_sync::{discover_cloud_folders, CloudFolderInfo, SyncTarget};
 use zeroize::Zeroizing;
 
@@ -190,6 +191,14 @@ pub struct SyncStatusDto {
     pub cloud_folders: Vec<CloudFolderInfo>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupStatusDto {
+    pub targets: Vec<BackupTargetConfig>,
+    pub interval_mins: u64,
+    pub last_report: Option<BackupRunReport>,
+    pub cloud_folders: Vec<CloudFolderInfo>,
+}
+
 pub struct DaemonCore {
     db_path: PathBuf,
     keyfile_path: Option<PathBuf>,
@@ -209,6 +218,10 @@ pub struct DaemonCore {
     sync_target: SyncTarget,
     last_sync_etag: Option<String>,
     last_synced_at: Option<String>,
+    backup_targets: Vec<BackupTargetConfig>,
+    backup_interval_mins: u64,
+    last_backup_at: Option<Instant>,
+    last_backup_report: Option<BackupRunReport>,
     loaded_system_ssh_blobs: Vec<Vec<u8>>,
     active_system_ssh_socket: Option<PathBuf>,
 }
@@ -256,6 +269,10 @@ impl DaemonCore {
             sync_target: SyncTarget::None,
             last_sync_etag: None,
             last_synced_at: None,
+            backup_targets: Vec::new(),
+            backup_interval_mins: 30,
+            last_backup_at: None,
+            last_backup_report: None,
             loaded_system_ssh_blobs: Vec::new(),
             active_system_ssh_socket: None,
         })
@@ -289,6 +306,83 @@ impl DaemonCore {
             last_synced_at: self.last_synced_at.clone(),
             target: self.sync_target.clone(),
             cloud_folders: discover_cloud_folders(),
+        }
+    }
+
+    pub fn set_backup_config(
+        &mut self,
+        targets: Vec<BackupTargetConfig>,
+        interval_mins: Option<u64>,
+    ) -> BackupStatusDto {
+        self.backup_targets = targets
+            .into_iter()
+            .filter(|t| !t.path.trim().is_empty())
+            .collect();
+        if let Some(mins) = interval_mins {
+            self.backup_interval_mins = mins.min(1440);
+        }
+        self.audit.record(
+            "admin",
+            "multi_backup_config",
+            &format!(
+                "{} targets, interval={}m",
+                self.backup_targets.len(),
+                self.backup_interval_mins
+            ),
+            "ok",
+        );
+        self.backup_status()
+    }
+
+    pub fn backup_status(&self) -> BackupStatusDto {
+        BackupStatusDto {
+            targets: self.backup_targets.clone(),
+            interval_mins: self.backup_interval_mins,
+            last_report: self.last_backup_report.clone(),
+            cloud_folders: discover_cloud_folders(),
+        }
+    }
+
+    pub fn run_multi_cloud_backups(&mut self, actor: &str) -> BackupRunReport {
+        let report = run_multi_cloud_backup(&self.db_path, &self.backup_targets);
+        self.last_backup_at = Some(Instant::now());
+        if report.copied > 0 || report.failed > 0 {
+            let outcome = if report.failed > 0 && report.copied == 0 {
+                "error"
+            } else {
+                "ok"
+            };
+            self.audit.record(
+                actor,
+                "multi_backup_run",
+                &format!(
+                    "copied={},unchanged={},failed={}",
+                    report.copied, report.unchanged, report.failed
+                ),
+                outcome,
+            );
+        }
+        self.last_backup_report = Some(report.clone());
+        report
+    }
+
+    pub fn check_scheduled_backup(&mut self) {
+        if self.backup_interval_mins == 0 {
+            return;
+        }
+        if !self
+            .backup_targets
+            .iter()
+            .any(|t| t.enabled && !t.path.trim().is_empty())
+        {
+            return;
+        }
+        let due = match self.last_backup_at {
+            None => true,
+            Some(last) => last.elapsed() >= Duration::from_secs(self.backup_interval_mins * 60),
+        };
+        if due {
+            let _ = self.run_multi_cloud_backups("scheduler");
         }
     }
 
@@ -708,6 +802,13 @@ impl DaemonCore {
             self.config.backup_before_save,
         )?;
         self.last_file_hash = Some(new_hash);
+        if self
+            .backup_targets
+            .iter()
+            .any(|t| t.enabled && !t.path.trim().is_empty())
+        {
+            let _ = self.run_multi_cloud_backups("auto_save");
+        }
         Ok(report)
     }
 

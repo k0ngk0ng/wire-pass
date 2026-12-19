@@ -1,5 +1,8 @@
 import { KeyboardEvent as ReactKeyboardEvent, useEffect, useState } from 'react';
 import {
+  BackupRunReport,
+  BackupStatusDto,
+  BackupTargetConfig,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
   ConnectionProbe,
@@ -79,7 +82,15 @@ export const DEFAULT_SETTINGS: DesktopSettings = {
   auto_check_updates: true
 };
 
-type SettingsTab = 'general' | 'security' | 'sync' | 'shortcuts' | 'browser' | 'cli' | 'generator';
+type SettingsTab =
+  | 'general'
+  | 'security'
+  | 'backup'
+  | 'sync'
+  | 'shortcuts'
+  | 'browser'
+  | 'cli'
+  | 'generator';
 
 const CODE_KEY_MAP: Record<string, string> = {
   Space: 'Space',
@@ -320,9 +331,13 @@ interface SettingsPageProps {
   browsers: BrowserIntegrationStatus[];
   cliStatus: CliAndSkillStatus | null;
   syncStatus: SyncStatusDto | null;
+  backupStatus: BackupStatusDto | null;
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
+  onSaveBackupConfig: (targets: BackupTargetConfig[], intervalMins: number) => Promise<void>;
+  onRunBackup: () => Promise<BackupRunReport>;
+  onPickBackupFolder: () => Promise<string | null>;
   onCheckUpdate: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
   onOpenReleasePage: (url: string) => Promise<void>;
@@ -366,6 +381,21 @@ const DOMAIN_LIMIT_OPTIONS = [
   { limit: 10, label: '10 域名 / 5秒' }
 ];
 
+const BACKUP_INTERVAL_OPTIONS = [
+  { mins: 0, label: '关闭' },
+  { mins: 15, label: '15 分钟' },
+  { mins: 30, label: '30 分钟' },
+  { mins: 60, label: '1 小时' },
+  { mins: 360, label: '6 小时' }
+];
+
+const BACKUP_KEEP_OPTIONS = [
+  { keep: 0, label: '不限' },
+  { keep: 10, label: '10 份' },
+  { keep: 30, label: '30 份' },
+  { keep: 50, label: '50 份' }
+];
+
 const PASS_LENGTH_OPTIONS = [16, 20, 24, 32];
 const WORD_COUNT_OPTIONS = [4, 5, 6, 8];
 const SEP_OPTIONS = [
@@ -390,9 +420,13 @@ export function SettingsPage({
   browsers,
   cliStatus,
   syncStatus,
+  backupStatus,
   updateInfo,
   checkingUpdate,
   installingUpdate,
+  onSaveBackupConfig,
+  onRunBackup,
+  onPickBackupFolder,
   onCheckUpdate,
   onInstallUpdate,
   onOpenReleasePage,
@@ -425,6 +459,26 @@ export function SettingsPage({
   const [shareUrl, setShareUrl] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncNote, setSyncNote] = useState('');
+  const [backupTargets, setBackupTargets] = useState<BackupTargetConfig[]>(
+    backupStatus?.targets ?? []
+  );
+  const [backupInterval, setBackupInterval] = useState<number>(backupStatus?.interval_mins ?? 30);
+  const [customBackupPath, setCustomBackupPath] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupReport, setBackupReport] = useState<BackupRunReport | null>(
+    backupStatus?.last_report ?? null
+  );
+
+  useEffect(() => {
+    if (!backupStatus) {
+      return;
+    }
+    setBackupTargets(backupStatus.targets);
+    setBackupInterval(backupStatus.interval_mins);
+    if (backupStatus.last_report) {
+      setBackupReport(backupStatus.last_report);
+    }
+  }, [backupStatus]);
 
   useEffect(() => {
     if (!syncStatus) {
@@ -529,12 +583,55 @@ export function SettingsPage({
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '常规' },
     { id: 'security', label: '安全' },
+    { id: 'backup', label: '多云备份' },
     { id: 'sync', label: '远程连接' },
     { id: 'shortcuts', label: '快捷键' },
     { id: 'browser', label: '浏览器' },
     { id: 'cli', label: '命令行' },
     { id: 'generator', label: '密码生成' }
   ];
+
+  async function commitBackup(nextTargets: BackupTargetConfig[], nextInterval: number) {
+    setBackupTargets(nextTargets);
+    setBackupInterval(nextInterval);
+    setBackupBusy(true);
+    try {
+      await onSaveBackupConfig(nextTargets, nextInterval);
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  function appendWirepassFolder(baseDir: string): string {
+    const cleaned = baseDir.replace(/[/\\]+$/, '');
+    if (cleaned.toLowerCase().endsWith('/wirepass') || cleaned.toLowerCase().endsWith('\\wirepass')) {
+      return cleaned;
+    }
+    const sep = cleaned.includes('\\') && !cleaned.includes('/') ? '\\' : '/';
+    return `${cleaned}${sep}wirepass`;
+  }
+
+  function addBackupTarget(pathStr: string, label: string) {
+    const trimmed = pathStr.trim().replace(/[/\\]+$/, '');
+    if (!trimmed) {
+      return;
+    }
+    if (backupTargets.some((t) => t.path === trimmed)) {
+      return;
+    }
+    const next: BackupTargetConfig[] = [
+      ...backupTargets,
+      {
+        path: trimmed,
+        enabled: true,
+        label: label || trimmed.split(/[/\\]/).filter(Boolean).pop() || '备份目录',
+        max_keep: 0
+      }
+    ];
+    void commitBackup(next, backupInterval);
+  }
+
+  const dbParentDir = dbPath.replace(/[/\\][^/\\]+$/, '').replace(/[/\\]+$/, '');
 
   return (
     <section className="settings-page" aria-label="应用设置">
@@ -613,7 +710,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? `可更新 v${updateInfo.latest_version}`
                         : `v${updateInfo.current_version} 最新`
-                      : 'v0.2.3'}
+                      : 'v0.2.4'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -804,6 +901,224 @@ export function SettingsPage({
               </div>
             </div>
           </div>
+        )}
+
+        {tab === 'backup' && (
+          <>
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <FolderIcon size={16} />
+                  <h2>多云备份</h2>
+                </div>
+                <div className="pill-row">
+                  <span className={`badge ${backupTargets.some((t) => t.enabled) ? 'ok' : ''}`}>
+                    {backupTargets.filter((t) => t.enabled).length} 个启用
+                  </span>
+                  <button
+                    type="button"
+                    className="btn primary compact-btn"
+                    disabled={backupBusy || !backupTargets.some((t) => t.enabled)}
+                    onClick={() => {
+                      setBackupBusy(true);
+                      void onRunBackup()
+                        .then((rep) => setBackupReport(rep))
+                        .finally(() => setBackupBusy(false));
+                    }}
+                  >
+                    <RefreshIcon size={13} />
+                    <span>{backupBusy ? '备份中…' : '立即备份'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="setting-block">
+                <span className="field-label">定时自动备份</span>
+                <div className="choice-row">
+                  {BACKUP_INTERVAL_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.mins}
+                      type="button"
+                      disabled={backupBusy}
+                      className={`seg-btn ${backupInterval === opt.mins ? 'active choice' : ''}`}
+                      onClick={() => void commitBackup(backupTargets, opt.mins)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {backupStatus && backupStatus.cloud_folders.length > 0 && (
+                <div className="setting-block">
+                  <span className="field-label">发现的网盘目录</span>
+                  <div className="choice-row">
+                    {backupStatus.cloud_folders.map((folder) => {
+                      const targetPath = appendWirepassFolder(folder.path);
+                      const isPrimary =
+                        dbParentDir.length > 0 &&
+                        targetPath.toLowerCase() === dbParentDir.toLowerCase();
+                      const added = backupTargets.some((t) => t.path === targetPath);
+                      if (isPrimary) {
+                        return null;
+                      }
+                      return (
+                        <button
+                          key={folder.path}
+                          type="button"
+                          disabled={backupBusy || added}
+                          className={`seg-btn ${added ? 'active choice' : ''}`}
+                          onClick={() => addBackupTarget(targetPath, folder.label)}
+                        >
+                          {added ? `已添加 ${folder.label}` : `+ ${folder.label}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="input-row">
+                <input
+                  className="input mono"
+                  placeholder="输入备份目录路径"
+                  value={customBackupPath}
+                  onChange={(e) => setCustomBackupPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && customBackupPath.trim()) {
+                      addBackupTarget(customBackupPath, '');
+                      setCustomBackupPath('');
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn ghost compact-btn"
+                  disabled={backupBusy || !customBackupPath.trim()}
+                  onClick={() => {
+                    addBackupTarget(customBackupPath, '');
+                    setCustomBackupPath('');
+                  }}
+                >
+                  添加
+                </button>
+                {isTauri && (
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={backupBusy}
+                    onClick={() =>
+                      void onPickBackupFolder().then((picked) => {
+                        if (picked) {
+                          addBackupTarget(picked, '');
+                        }
+                      })
+                    }
+                  >
+                    选择目录
+                  </button>
+                )}
+              </div>
+
+              <div className="card-list">
+                {backupTargets.length === 0 ? (
+                  <div className="empty-box">未添加备份目录</div>
+                ) : (
+                  backupTargets.map((item, idx) => (
+                    <div key={item.path} className="device-card">
+                      <div className="entry-text">
+                        <span className="entry-title">{item.label || '备份目录'}</span>
+                        <span className="entry-sub mono">{item.path}</span>
+                      </div>
+                      <div className="pill-row">
+                        <select
+                          aria-label={`${item.label}保留份数`}
+                          className="input"
+                          style={{ width: 'auto', padding: '4px 8px', fontSize: '12px' }}
+                          value={item.max_keep}
+                          disabled={backupBusy}
+                          onChange={(e) => {
+                            const maxKeep = Number(e.target.value) || 0;
+                            const next = backupTargets.map((t, i) =>
+                              i === idx ? { ...t, max_keep: maxKeep } : t
+                            );
+                            void commitBackup(next, backupInterval);
+                          }}
+                        >
+                          {BACKUP_KEEP_OPTIONS.map((opt) => (
+                            <option key={opt.keep} value={opt.keep}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={item.enabled}
+                          aria-label={`启用 ${item.label}`}
+                          disabled={backupBusy}
+                          className={`toggle-switch ${item.enabled ? 'on' : ''}`}
+                          onClick={() => {
+                            const next = backupTargets.map((t, i) =>
+                              i === idx ? { ...t, enabled: !t.enabled } : t
+                            );
+                            void commitBackup(next, backupInterval);
+                          }}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger-ghost compact-btn"
+                          disabled={backupBusy}
+                          onClick={() => {
+                            const next = backupTargets.filter((_, i) => i !== idx);
+                            void commitBackup(next, backupInterval);
+                          }}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {backupReport && backupReport.results.length > 0 && (
+              <div className="panel">
+                <div className="section-head">
+                  <h3>最近备份记录</h3>
+                  <span className="badge mono">{backupReport.timestamp}</span>
+                </div>
+                <div className="card-list">
+                  {backupReport.results.map((r) => (
+                    <div key={`${r.path}-${r.backup_file ?? r.status}`} className="device-card">
+                      <div className="entry-text">
+                        <span className="entry-title">{r.label}</span>
+                        <span className="entry-sub mono">
+                          {r.backup_file ?? r.error ?? r.path}
+                        </span>
+                      </div>
+                      <span
+                        className={`badge ${
+                          r.status === 'copied' || r.status === 'unchanged' ? 'ok' : 'danger'
+                        }`}
+                      >
+                        {r.status === 'copied'
+                          ? '已备份'
+                          : r.status === 'unchanged'
+                            ? '无变更'
+                            : r.status === 'missing'
+                              ? '未挂载'
+                              : '失败'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {tab === 'sync' && (

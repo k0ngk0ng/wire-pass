@@ -1271,6 +1271,116 @@ try {
       }
     });
   }
+
+  await scenario('Multi-cloud backup (timestamp naming, skip unchanged, auto-on-save & retention)', async () => {
+    const icloudDir = path.join(tmpDir, 'backup-icloud', 'wirepass');
+    const gdriveDir = path.join(tmpDir, 'backup-gdrive', 'wirepass');
+    fs.mkdirSync(icloudDir, { recursive: true });
+    fs.mkdirSync(gdriveDir, { recursive: true });
+    fs.writeFileSync(path.join(icloudDir, 'keep-me.txt'), 'unrelated');
+
+    await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'lock']);
+    await runCli(
+      [
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'unlock',
+        '--password-env',
+        'WP_MASTER',
+        '--keyfile',
+        keyfilePath
+      ],
+      { WP_MASTER: MASTER_PW }
+    );
+
+    const cfgResp = await fetch(`${daemonUrl}/v1/backups/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        targets: [
+          { label: 'iCloud Drive', path: icloudDir, enabled: true, max_keep: 2 },
+          { label: 'Google Drive', path: gdriveDir, enabled: true, max_keep: 0 }
+        ],
+        interval_mins: 30
+      })
+    });
+    assert.equal(cfgResp.status, 200);
+    const cfgStatus = await cfgResp.json();
+    assert.equal(cfgStatus.targets.length, 2);
+    assert.equal(cfgStatus.interval_mins, 30);
+
+    const firstRun = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'backup']);
+    assert.equal(firstRun.copied, 2);
+    assert.equal(firstRun.unchanged, 0);
+    assert.equal(firstRun.failed, 0);
+
+    const backupRe = /^WirePass_\d{8}_\d{6}(?:_\d{2})?\.kdbx$/;
+    const icloudFiles1 = fs.readdirSync(icloudDir).filter((f) => backupRe.test(f));
+    const gdriveFiles1 = fs.readdirSync(gdriveDir).filter((f) => backupRe.test(f));
+    assert.equal(icloudFiles1.length, 1);
+    assert.equal(gdriveFiles1.length, 1);
+    const srcBytes1 = fs.readFileSync(dbPath);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(icloudDir, icloudFiles1[0])), srcBytes1), 0);
+
+    const secondRun = await runCli(['--daemon', daemonUrl, '--token-file', tokenFile, 'backup']);
+    assert.equal(secondRun.copied, 0);
+    assert.equal(secondRun.unchanged, 2);
+    assert.equal(fs.readdirSync(icloudDir).filter((f) => backupRe.test(f)).length, 1);
+
+    const add1 = await fetch(`${daemonUrl}/v1/entries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        group_name: '日常网站',
+        title: 'Backup Trigger One',
+        username: 'b1',
+        password: 'backup-trigger-1'
+      })
+    });
+    assert.equal(add1.status, 200);
+    assert.equal(fs.readdirSync(icloudDir).filter((f) => backupRe.test(f)).length, 2);
+    assert.equal(fs.readdirSync(gdriveDir).filter((f) => backupRe.test(f)).length, 2);
+
+    const add2 = await fetch(`${daemonUrl}/v1/entries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        group_name: '日常网站',
+        title: 'Backup Trigger Two',
+        username: 'b2',
+        password: 'backup-trigger-2'
+      })
+    });
+    assert.equal(add2.status, 200);
+    assert.equal(fs.readdirSync(icloudDir).filter((f) => backupRe.test(f)).length, 2);
+    assert.equal(fs.readdirSync(gdriveDir).filter((f) => backupRe.test(f)).length, 3);
+    assert.ok(fs.existsSync(path.join(icloudDir, 'keep-me.txt')));
+
+    const stResp = await fetch(`${daemonUrl}/v1/backups/status`, {
+      headers: { Authorization: `Bearer ${bearerToken}` }
+    });
+    assert.equal(stResp.status, 200);
+    const stJson = await stResp.json();
+    assert.ok(stJson.last_report && stJson.last_report.copied === 2);
+
+    return {
+      timestampNamingVerified: true,
+      unchangedSkipped: true,
+      autoBackupOnSaveVerified: true,
+      retentionPrunedSafely: true
+    };
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -1296,7 +1406,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.3 E2E Verification Report',
+  '# WirePass v0.2.4 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,
