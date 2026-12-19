@@ -3,10 +3,38 @@ import {
   buildOriginQuery,
   buildTotpRequest,
   createEphemeralKeyMaterial,
-  extractSafeOrigin
+  ExtensionLocale,
+  extractSafeOrigin,
+  resolveLocale
 } from './core';
 
 const NATIVE_HOST_NAME = 'com.k0ngk0ng.wire_pass';
+
+interface BackgroundMessages {
+  nativeHostError: string;
+  unsupportedOrigin: string;
+  unsupportedAction: string;
+}
+
+const BG_MESSAGES: Record<ExtensionLocale, BackgroundMessages> = {
+  en: {
+    nativeHostError: 'Native host error',
+    unsupportedOrigin: 'No active web origin',
+    unsupportedAction: 'Unsupported action'
+  },
+  zh: {
+    nativeHostError: '桌面端本地通信错误',
+    unsupportedOrigin: '当前标签页无可用网页来源',
+    unsupportedAction: '不支持的操作'
+  }
+};
+
+function getBgMessages(): BackgroundMessages {
+  const locale = resolveLocale(
+    navigator.languages?.length ? navigator.languages : [navigator.language]
+  );
+  return BG_MESSAGES[locale];
+}
 
 interface DaemonMessage {
   op: string;
@@ -25,7 +53,7 @@ function sendNative(payload: DaemonMessage): Promise<Record<string, unknown>> {
         resolve({
           status: 'error',
           code: 'native_host_unavailable',
-          message: chrome.runtime.lastError.message ?? 'Native host error'
+          message: chrome.runtime.lastError.message ?? getBgMessages().nativeHostError
         });
         return;
       }
@@ -77,7 +105,11 @@ async function handlePopupRequest(req: PopupRequest): Promise<Record<string, unk
   const tab = await getActiveTab();
   const origin = tab?.url ? extractSafeOrigin(tab.url) : null;
   if (!tab?.id || !origin) {
-    return { status: 'error', code: 'unsupported_origin', message: 'No active web origin' };
+    return {
+      status: 'error',
+      code: 'unsupported_origin',
+      message: getBgMessages().unsupportedOrigin
+    };
   }
   if (req.type === 'query_active') {
     return sendNative(buildOriginQuery(origin) as unknown as DaemonMessage);
@@ -101,7 +133,11 @@ async function handlePopupRequest(req: PopupRequest): Promise<Record<string, unk
     }
     return fillResp;
   }
-  return { status: 'error', code: 'bad_request', message: 'Unsupported action' };
+  return {
+    status: 'error',
+    code: 'bad_request',
+    message: getBgMessages().unsupportedAction
+  };
 }
 
 chrome.runtime.onMessage.addListener((message: PopupRequest, _sender, sendResponse) => {

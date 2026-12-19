@@ -72,7 +72,7 @@ final class VaultStore: ObservableObject {
         var stale = false
         let url = try? URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale)
         let name = url?.deletingPathExtension().lastPathComponent ?? "WirePass"
-        let sourceLabel = url.map { inferFileSourceLabel($0) } ?? "文件"
+        let sourceLabel = url.map { inferFileSourceLabel($0) } ?? "file"
         let keyBookmark = UserDefaults.standard.data(forKey: legacyKeyBookmarkKey)
         var keyStale = false
         let keyName = keyBookmark.flatMap { (try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &keyStale))?.lastPathComponent }
@@ -99,7 +99,7 @@ final class VaultStore: ObservableObject {
     private func inferFileSourceLabel(_ url: URL) -> String {
         let path = url.standardizedFileURL.path
         if path.hasPrefix(documentsDir.standardizedFileURL.path) {
-            return "本机"
+            return "local"
         }
         let lower = path.lowercased()
         if lower.contains("com~apple~clouddocs") || lower.contains("icloud") {
@@ -120,7 +120,7 @@ final class VaultStore: ObservableObject {
         if lower.contains("synology") {
             return "Synology Drive"
         }
-        return "文件"
+        return "file"
     }
 
     private func makeBookmark(_ url: URL) -> Data? {
@@ -171,7 +171,7 @@ final class VaultStore: ObservableObject {
     }
 
     var biometricLabel: String {
-        biometricIconName == "touchid" ? "触控 ID 解锁" : "面容 ID 解锁"
+        biometricIconName == "touchid" ? L("触控 ID 解锁", "Unlock with Touch ID") : L("面容 ID 解锁", "Unlock with Face ID")
     }
 
     func addFileDatabase(_ url: URL) -> SavedDatabase {
@@ -311,7 +311,7 @@ final class VaultStore: ObservableObject {
             }
         } else {
             guard let target = resolveBookmark(db.bookmarkData) else {
-                throw NSError(domain: "WirePass", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法访问数据库文件"])
+                throw NSError(domain: "WirePass", code: 1, userInfo: [NSLocalizedDescriptionKey: L("无法访问数据库文件", "Unable to access database file")])
             }
             try copyCoordinated(from: target, to: stagedDbUrl)
         }
@@ -331,7 +331,7 @@ final class VaultStore: ObservableObject {
             return
         }
         guard let target = resolveBookmark(db.bookmarkData) else {
-            throw NSError(domain: "WirePass", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法写入数据库文件"])
+            throw NSError(domain: "WirePass", code: 2, userInfo: [NSLocalizedDescriptionKey: L("无法写入数据库文件", "Unable to write database file")])
         }
         let accessed = target.startAccessingSecurityScopedResource()
         defer {
@@ -393,7 +393,7 @@ final class VaultStore: ObservableObject {
                 id: UUID().uuidString,
                 name: finalName,
                 sourceKind: "file",
-                sourceLabel: "本机",
+                sourceLabel: "local",
                 bookmarkData: makeBookmark(target),
                 keyfileBookmarkData: nil,
                 keyfileName: nil,
@@ -408,7 +408,7 @@ final class VaultStore: ObservableObject {
             isReadOnly = false
             revision += 1
             openBrowserRoot(for: created)
-            showToast("已创建")
+            showToast(L("已创建", "Created"))
             return created
         } catch {
             wipeStaged()
@@ -434,7 +434,7 @@ final class VaultStore: ObservableObject {
                     }.value
                 } else {
                     guard let config = keyStore.loadSyncConfig(databaseId: database.id) else {
-                        throw NSError(domain: "WirePass", code: 3, userInfo: [NSLocalizedDescriptionKey: "缺少远程连接配置"])
+                        throw NSError(domain: "WirePass", code: 3, userInfo: [NSLocalizedDescriptionKey: L("缺少远程连接配置", "Missing remote sync configuration")])
                     }
                     let targetJson = config.toTargetJson()
                     snap = try await Task.detached(priority: .userInitiated) {
@@ -471,13 +471,14 @@ final class VaultStore: ObservableObject {
         let store = keyStore
         let dbId = database.id
         let bridge = ffi
+        let reason = L("解锁 \(database.name)", "Unlock \(database.name)")
         do {
             let keyB64 = try await Task.detached(priority: .userInitiated) {
-                try store.loadQuickUnlockKey(databaseId: dbId, reason: "解锁 \(database.name)")
+                try store.loadQuickUnlockKey(databaseId: dbId, reason: reason)
             }.value
             let (dbPath, _) = try stageDatabase(database)
             guard FileManager.default.fileExists(atPath: dbPath) else {
-                throw NSError(domain: "WirePass", code: 4, userInfo: [NSLocalizedDescriptionKey: "首次打开请使用主密码"])
+                throw NSError(domain: "WirePass", code: 4, userInfo: [NSLocalizedDescriptionKey: L("首次打开请使用主密码", "Enter master password to open for the first time")])
             }
             _ = try await Task.detached(priority: .userInitiated) {
                 try bridge.openWithKey(dbPath: dbPath, compositeKeyB64: keyB64)
@@ -516,7 +517,7 @@ final class VaultStore: ObservableObject {
 
     func createGroup(parentId: String?, name: String) async throws {
         guard !isReadOnly else {
-            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: "数据库为只读模式"])
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: L("数据库为只读模式", "Database is in read-only mode")])
         }
         let bridge = ffi
         _ = try await Task.detached(priority: .userInitiated) {
@@ -524,7 +525,7 @@ final class VaultStore: ObservableObject {
         }.value
         try persistStaged()
         revision += 1
-        showToast("已新建文件夹")
+        showToast(L("已新建文件夹", "Folder created"))
         if activeDatabase?.isRemote == true {
             Task { _ = await self.runSync(silent: true) }
         }
@@ -539,7 +540,7 @@ final class VaultStore: ObservableObject {
 
     func saveEntry(_ input: MobileEntryInput) async throws -> KdbxEntrySecret {
         guard !isReadOnly else {
-            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: "数据库为只读模式"])
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: L("数据库为只读模式", "Database is in read-only mode")])
         }
         let bridge = ffi
         let saved = try await Task.detached(priority: .userInitiated) {
@@ -547,7 +548,7 @@ final class VaultStore: ObservableObject {
         }.value
         try persistStaged()
         revision += 1
-        showToast("已保存")
+        showToast(L("已保存", "Saved"))
         if activeDatabase?.isRemote == true {
             Task { _ = await self.runSync(silent: true) }
         }
@@ -556,7 +557,7 @@ final class VaultStore: ObservableObject {
 
     func deleteEntry(uuid: String) async {
         guard !isReadOnly else {
-            showToast("数据库为只读模式")
+            showToast(L("数据库为只读模式", "Database is in read-only mode"))
             return
         }
         let bridge = ffi
@@ -566,7 +567,7 @@ final class VaultStore: ObservableObject {
             }.value
             try persistStaged()
             revision += 1
-            showToast("已移入回收站")
+            showToast(L("已移入回收站", "Moved to Recycle Bin"))
             if activeDatabase?.isRemote == true {
                 Task { _ = await self.runSync(silent: true) }
             }
@@ -583,9 +584,11 @@ final class VaultStore: ObservableObject {
                 try bridge.testSync(targetJson: json)
             }.value
             if !res.reachable {
-                return "无法访问目标"
+                return L("无法访问目标", "Unable to reach remote target")
             }
-            return res.remote_exists ? "连接正常，远端文件已存在" : "连接正常，远端文件尚未创建"
+            return res.remote_exists
+                ? L("连接正常，远端文件已存在", "Connected. Remote file exists")
+                : L("连接正常，远端文件尚未创建", "Connected. Remote file does not exist yet")
         } catch {
             return error.localizedDescription
         }
@@ -593,11 +596,11 @@ final class VaultStore: ObservableObject {
 
     func runSync(silent: Bool = false) async -> String {
         guard !isReadOnly else {
-            return "数据库为只读模式"
+            return L("数据库为只读模式", "Database is in read-only mode")
         }
         guard let db = activeDatabase, db.isRemote,
               let config = keyStore.loadSyncConfig(databaseId: db.id) else {
-            return "未配置远程连接"
+            return L("未配置远程连接", "Remote sync is not configured")
         }
         let json = config.toTargetJson()
         let etag = db.lastEtag
@@ -615,13 +618,14 @@ final class VaultStore: ObservableObject {
             }
             try persistStaged()
             revision += 1
+            let doneMessage = L("同步完成", "Sync complete")
             if !silent {
-                showToast("同步完成")
+                showToast(doneMessage)
             }
-            return "同步完成"
+            return doneMessage
         } catch {
             if !silent {
-                showToast("同步失败")
+                showToast(L("同步失败", "Sync failed"))
             }
             return error.localizedDescription
         }
@@ -650,7 +654,7 @@ final class VaultStore: ObservableObject {
         }
     }
 
-    func copySensitive(_ value: String, label: String = "已复制") {
+    func copySensitive(_ value: String, label: String = L("已复制", "Copied")) {
         let expires = Date().addingTimeInterval(clipboardTotalSecs)
         let item: [String: Any] = [UTType.utf8PlainText.identifier: value]
         UIPasteboard.general.setItems(
@@ -667,10 +671,10 @@ final class VaultStore: ObservableObject {
     func clearClipboardNow() {
         UIPasteboard.general.items = []
         clipboardExpiresAt = nil
-        showToast("已清空剪贴板")
+        showToast(L("已清空剪贴板", "Clipboard cleared"))
     }
 
-    func copyPlain(_ value: String, label: String = "已复制") {
+    func copyPlain(_ value: String, label: String = L("已复制", "Copied")) {
         UIPasteboard.general.string = value
         showToast(label)
     }
@@ -721,7 +725,7 @@ struct WirePassMobileApp: App {
                             let remain = max(0, expiresAt.timeIntervalSince(context.date))
                             if remain > 0 {
                                 HStack(spacing: 10) {
-                                    Text("剪贴板 \(Int(ceil(remain)))s")
+                                    Text(L("剪贴板 \(Int(ceil(remain)))s", "Clipboard \(Int(ceil(remain)))s"))
                                         .font(.caption.monospacedDigit().weight(.medium))
                                         .foregroundStyle(.primary)
                                     ProgressView(value: remain, total: store.clipboardTotalSecs)
@@ -735,7 +739,7 @@ struct WirePassMobileApp: App {
                                             .foregroundStyle(.secondary)
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("立即清空剪贴板")
+                                    .accessibilityLabel(L("立即清空剪贴板", "Clear clipboard now"))
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
@@ -774,12 +778,12 @@ struct DatabasesView: View {
         Group {
             if store.databases.isEmpty {
                 ContentUnavailableView {
-                    Label("没有数据库", systemImage: "lock.shield.fill")
+                    Label(L("没有数据库", "No Databases"), systemImage: "lock.shield.fill")
                 } actions: {
                     Menu {
                         addMenuItems
                     } label: {
-                        Label("添加数据库", systemImage: "plus")
+                        Label(L("添加数据库", "Add Database"), systemImage: "plus")
                             .padding(.horizontal, 8)
                     }
                     .buttonStyle(.borderedProminent)
@@ -805,14 +809,14 @@ struct DatabasesView: View {
                                             .font(.body.weight(.semibold))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
-                                        Text(db.sourceLabel)
+                                        Text(db.displaySourceLabel)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     if store.activeDatabase?.id == db.id {
                                         if store.isReadOnly {
-                                            Text("只读")
+                                            Text(L("只读", "Read-Only"))
                                                 .font(.caption2.weight(.semibold))
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
@@ -834,7 +838,7 @@ struct DatabasesView: View {
                                 .padding(.vertical, 4)
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button("移除", role: .destructive) {
+                                Button(L("移除", "Remove"), role: .destructive) {
                                     store.removeDatabase(db)
                                 }
                             }
@@ -853,7 +857,7 @@ struct DatabasesView: View {
                     } label: {
                         Image(systemName: "lock.fill")
                     }
-                    .accessibilityLabel("锁定")
+                    .accessibilityLabel(L("锁定", "Lock"))
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -862,7 +866,7 @@ struct DatabasesView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
-                .accessibilityLabel("添加数据库")
+                .accessibilityLabel(L("添加数据库", "Add Database"))
             }
         }
         .fileImporter(isPresented: $pickingDb, allowedContentTypes: [.item], allowsMultipleSelection: false) { res in
@@ -880,9 +884,9 @@ struct DatabasesView: View {
         }
         .sheet(isPresented: $showingAddRemote) {
             SyncSettingsView(
-                title: "连接远程",
+                title: L("连接远程", "Connect Remote"),
                 showNameField: true,
-                saveLabel: "添加",
+                saveLabel: L("添加", "Add"),
                 onTest: { await store.testSync($0) },
                 onSave: { name, config in
                     let added = store.addRemoteDatabase(name: name, config: config)
@@ -904,17 +908,17 @@ struct DatabasesView: View {
         Button {
             pickingDb = true
         } label: {
-            Label("打开文件", systemImage: "folder")
+            Label(L("打开文件", "Open File"), systemImage: "folder")
         }
         Button {
             showingCreate = true
         } label: {
-            Label("新建数据库", systemImage: "doc.badge.plus")
+            Label(L("新建数据库", "New Database"), systemImage: "doc.badge.plus")
         }
         Button {
             showingAddRemote = true
         } label: {
-            Label("连接远程", systemImage: "cloud")
+            Label(L("连接远程", "Connect Remote"), systemImage: "cloud")
         }
     }
 }
@@ -932,11 +936,11 @@ struct CreateDatabaseSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("名称", text: $name)
+                    TextField(L("名称", "Name"), text: $name)
                 }
                 Section {
-                    SecureField("主密码", text: $password)
-                    SecureField("确认主密码", text: $confirm)
+                    SecureField(L("主密码", "Master Password"), text: $password)
+                    SecureField(L("确认主密码", "Confirm Master Password"), text: $confirm)
                 }
                 if let err = errorMessage {
                     Section {
@@ -946,20 +950,20 @@ struct CreateDatabaseSheet: View {
                     }
                 }
             }
-            .navigationTitle("新建数据库")
+            .navigationTitle(L("新建数据库", "New Database"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(L("取消", "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("创建") {
+                    Button(L("创建", "Create")) {
                         guard password.count >= 8 else {
-                            errorMessage = "主密码至少 8 位"
+                            errorMessage = L("主密码至少 8 位", "Master password must be at least 8 characters")
                             return
                         }
                         guard password == confirm else {
-                            errorMessage = "两次输入不一致"
+                            errorMessage = L("两次输入不一致", "Passwords do not match")
                             return
                         }
                         busy = true
@@ -1013,7 +1017,7 @@ struct UnlockDatabaseSheet: View {
                                 Text(db.name)
                                     .font(.headline)
                                     .lineLimit(1)
-                                Text(db.sourceLabel)
+                                Text(db.displaySourceLabel)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1022,7 +1026,7 @@ struct UnlockDatabaseSheet: View {
                     }
 
                     Section {
-                        SecureField("主密码", text: $masterPassword)
+                        SecureField(L("主密码", "Master Password"), text: $masterPassword)
                             .focused($passwordFocused)
                             .submitLabel(.go)
                             .onSubmit { submitPassword(db) }
@@ -1036,7 +1040,7 @@ struct UnlockDatabaseSheet: View {
                                     ProgressView()
                                         .padding(.trailing, 6)
                                 }
-                                Text(busy ? "正在解锁…" : "解锁")
+                                Text(busy ? L("正在解锁…", "Unlocking…") : L("解锁", "Unlock"))
                                     .fontWeight(.semibold)
                                 Spacer()
                             }
@@ -1057,7 +1061,7 @@ struct UnlockDatabaseSheet: View {
                     }
 
                     Section {
-                        Toggle("只读打开", isOn: $readOnly)
+                        Toggle(L("只读打开", "Open Read-Only"), isOn: $readOnly)
                             .onChange(of: readOnly) { _, next in
                                 store.setPreferReadOnly(next, for: db.id)
                             }
@@ -1067,7 +1071,7 @@ struct UnlockDatabaseSheet: View {
                                     .font(.subheadline)
                                     .lineLimit(1)
                                 Spacer()
-                                Button("移除", role: .destructive) {
+                                Button(L("移除", "Remove"), role: .destructive) {
                                     _ = store.setKeyfile(nil, for: db.id)
                                 }
                                 .font(.subheadline)
@@ -1076,7 +1080,7 @@ struct UnlockDatabaseSheet: View {
                             Button {
                                 pickingKey = true
                             } label: {
-                                Label("密钥文件", systemImage: "key")
+                                Label(L("密钥文件", "Key File"), systemImage: "key")
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -1091,11 +1095,11 @@ struct UnlockDatabaseSheet: View {
                     }
                 }
             }
-            .navigationTitle("解锁")
+            .navigationTitle(L("解锁", "Unlock"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(L("取消", "Cancel")) { dismiss() }
                 }
             }
             .fileImporter(isPresented: $pickingKey, allowedContentTypes: [.item], allowsMultipleSelection: false) { res in
@@ -1146,7 +1150,7 @@ struct UnlockDatabaseSheet: View {
             busy = false
             passwordFocused = true
         } catch {
-            errorMessage = "请使用主密码解锁"
+            errorMessage = L("请使用主密码解锁", "Please unlock with master password")
             busy = false
             passwordFocused = true
         }
@@ -1190,7 +1194,7 @@ struct GroupBrowserView: View {
                 }
             } else if let result = browseResult {
                 if result.folders.isEmpty && result.entries.isEmpty {
-                    ContentUnavailableView("空文件夹", systemImage: "folder")
+                    ContentUnavailableView(L("空文件夹", "Empty Folder"), systemImage: "folder")
                 } else {
                     if !result.folders.isEmpty {
                         Section {
@@ -1237,13 +1241,13 @@ struct GroupBrowserView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索")
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: L("搜索", "Search"))
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if store.isReadOnly {
-                    Text("只读")
+                    Text(L("只读", "Read-Only"))
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -1254,18 +1258,18 @@ struct GroupBrowserView: View {
                         Button {
                             showingNewEntry = true
                         } label: {
-                            Label("新建条目", systemImage: "key.fill")
+                            Label(L("新建条目", "New Entry"), systemImage: "key.fill")
                         }
                         Button {
                             newFolderName = ""
                             showingNewFolder = true
                         } label: {
-                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                            Label(L("新建文件夹", "New Folder"), systemImage: "folder.badge.plus")
                         }
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .accessibilityLabel("新建")
+                    .accessibilityLabel(L("新建", "New"))
                 }
 
                 Menu {
@@ -1273,24 +1277,24 @@ struct GroupBrowserView: View {
                         Button {
                             Task { _ = await store.runSync() }
                         } label: {
-                            Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                            Label(L("立即同步", "Sync Now"), systemImage: "arrow.triangle.2.circlepath")
                         }
                         Button {
                             showingSyncSettings = true
                         } label: {
-                            Label("同步设置", systemImage: "gearshape")
+                            Label(L("同步设置", "Sync Settings"), systemImage: "gearshape")
                         }
                         Divider()
                     }
                     Button(role: .destructive) {
                         store.lock()
                     } label: {
-                        Label("锁定", systemImage: "lock.fill")
+                        Label(L("锁定", "Lock"), systemImage: "lock.fill")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
-                .accessibilityLabel("更多")
+                .accessibilityLabel(L("更多", "More"))
             }
         }
         .task(id: "\(groupId ?? "root")-\(store.revision)") {
@@ -1315,23 +1319,23 @@ struct GroupBrowserView: View {
         .sheet(isPresented: $showingSyncSettings) {
             if let db = store.activeDatabase {
                 SyncSettingsView(
-                    title: "同步设置",
+                    title: L("同步设置", "Sync Settings"),
                     initialConfig: store.loadSyncConfig(for: db.id),
                     showNameField: false,
-                    saveLabel: "保存并同步",
+                    saveLabel: L("保存并同步", "Save & Sync"),
                     onTest: { await store.testSync($0) },
                     onSave: { _, config in
                         store.updateRemoteConfig(for: db.id, config: config)
                         let result = await store.runSync()
-                        return result == "同步完成" ? nil : result
+                        return result == L("同步完成", "Sync complete") ? nil : result
                     }
                 )
             }
         }
-        .alert("新建文件夹", isPresented: $showingNewFolder) {
-            TextField("名称", text: $newFolderName)
-            Button("取消", role: .cancel) {}
-            Button("创建") {
+        .alert(L("新建文件夹", "New Folder"), isPresented: $showingNewFolder) {
+            TextField(L("名称", "Name"), text: $newFolderName)
+            Button(L("取消", "Cancel"), role: .cancel) {}
+            Button(L("创建", "Create")) {
                 let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !name.isEmpty else { return }
                 Task {
@@ -1451,10 +1455,10 @@ struct EntryDetailView: View {
                 Section {
                     if !d.username.isEmpty {
                         HStack {
-                            Text("账号").foregroundStyle(.secondary)
+                            Text(L("账号", "Username")).foregroundStyle(.secondary)
                             Spacer()
                             Text(d.username).font(.body.monospaced())
-                            Button { store.copyPlain(d.username, label: "已复制账号") } label: {
+                            Button { store.copyPlain(d.username, label: L("已复制账号", "Username copied")) } label: {
                                 Image(systemName: "doc.on.doc")
                             }
                             .buttonStyle(.borderless)
@@ -1462,7 +1466,7 @@ struct EntryDetailView: View {
                     }
 
                     HStack {
-                        Text("密码").foregroundStyle(.secondary)
+                        Text(L("密码", "Password")).foregroundStyle(.secondary)
                         Spacer()
                         if !d.password.isEmpty {
                             Text(revealPassword ? d.password : String(repeating: "•", count: d.password.count))
@@ -1472,7 +1476,7 @@ struct EntryDetailView: View {
                                 Image(systemName: revealPassword ? "eye.slash" : "eye")
                             }
                             .buttonStyle(.borderless)
-                            Button { store.copySensitive(d.password, label: "已复制密码") } label: {
+                            Button { store.copySensitive(d.password, label: L("已复制密码", "Password copied")) } label: {
                                 Image(systemName: "doc.on.doc")
                             }
                             .buttonStyle(.borderless)
@@ -1481,7 +1485,7 @@ struct EntryDetailView: View {
 
                     if let code = totpCode {
                         HStack {
-                            Text("验证码").foregroundStyle(.secondary)
+                            Text(L("验证码", "TOTP")).foregroundStyle(.secondary)
                             Spacer()
                             Text(formatTotp(code))
                                 .font(.headline.monospaced())
@@ -1489,7 +1493,7 @@ struct EntryDetailView: View {
                             Text("\(totpRemaining)s")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
-                            Button { store.copySensitive(code, label: "已复制验证码") } label: {
+                            Button { store.copySensitive(code, label: L("已复制验证码", "TOTP copied")) } label: {
                                 Image(systemName: "doc.on.doc")
                             }
                             .buttonStyle(.borderless)
@@ -1498,12 +1502,12 @@ struct EntryDetailView: View {
 
                     if !d.url.isEmpty {
                         HStack {
-                            Text("网址").foregroundStyle(.secondary)
+                            Text(L("网址", "URL")).foregroundStyle(.secondary)
                             Spacer()
                             Text(d.url)
                                 .font(.footnote.monospaced())
                                 .lineLimit(1)
-                            Button { store.copyPlain(d.url, label: "已复制网址") } label: {
+                            Button { store.copyPlain(d.url, label: L("已复制网址", "URL copied")) } label: {
                                 Image(systemName: "doc.on.doc")
                             }
                             .buttonStyle(.borderless)
@@ -1512,12 +1516,12 @@ struct EntryDetailView: View {
 
                     if let ref = d.reference {
                         HStack {
-                            Text("CLI 引用").foregroundStyle(.secondary)
+                            Text(L("CLI 引用", "CLI Reference")).foregroundStyle(.secondary)
                             Spacer()
                             Text(ref)
                                 .font(.footnote.monospaced())
                                 .lineLimit(1)
-                            Button { store.copyPlain(ref, label: "已复制引用") } label: {
+                            Button { store.copyPlain(ref, label: L("已复制引用", "Reference copied")) } label: {
                                 Image(systemName: "doc.on.doc")
                             }
                             .buttonStyle(.borderless)
@@ -1526,9 +1530,9 @@ struct EntryDetailView: View {
 
                     if d.ssh_private_key_present == true {
                         HStack {
-                            Text("SSH 密钥").foregroundStyle(.secondary)
+                            Text(L("SSH 密钥", "SSH Key")).foregroundStyle(.secondary)
                             Spacer()
-                            Text("已配置")
+                            Text(L("已配置", "Configured"))
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -1539,14 +1543,14 @@ struct EntryDetailView: View {
                 }
 
                 if !d.notes.isEmpty {
-                    Section("备注") {
+                    Section(L("备注", "Notes")) {
                         Text(d.notes)
                     }
                 }
 
                 if !store.isReadOnly {
                     Section {
-                        Button("删除条目", role: .destructive) {
+                        Button(L("删除条目", "Delete Entry"), role: .destructive) {
                             Task {
                                 await store.deleteEntry(uuid: d.id)
                                 dismiss()
@@ -1565,7 +1569,7 @@ struct EntryDetailView: View {
         .toolbar {
             if detail != nil && !store.isReadOnly {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("编辑") { showingEdit = true }
+                    Button(L("编辑", "Edit")) { showingEdit = true }
                 }
             }
         }
@@ -1629,30 +1633,30 @@ struct EntryEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("标题", text: $title)
-                TextField("账号", text: $username)
+                TextField(L("标题", "Title"), text: $title)
+                TextField(L("账号", "Username"), text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 HStack {
-                    TextField("密码", text: $password)
+                    TextField(L("密码", "Password"), text: $password)
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Button("生成") {
+                    Button(L("生成", "Generate")) {
                         if let gen = try? store.ffi.generatePassword(length: 24, symbols: true) {
                             password = gen
                         }
                     }
                 }
-                TextField("网址", text: $url)
+                TextField(L("网址", "URL"), text: $url)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                TextField("动态验证码密钥", text: $totpSecret)
+                TextField(L("动态验证码密钥", "TOTP Secret"), text: $totpSecret)
                     .font(.body.monospaced())
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Section("备注") {
+                Section(L("备注", "Notes")) {
                     TextEditor(text: $notes)
                         .frame(minHeight: 80)
                 }
@@ -1660,14 +1664,14 @@ struct EntryEditorView: View {
                     Text(err).foregroundStyle(.red).font(.footnote)
                 }
             }
-            .navigationTitle(existing == nil ? "新建条目" : "编辑条目")
+            .navigationTitle(existing == nil ? L("新建条目", "New Entry") : L("编辑条目", "Edit Entry"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(L("取消", "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button(L("保存", "Save")) {
                         let input = MobileEntryInput(
                             id: existing?.id,
                             group_id: existing == nil ? groupId : nil,

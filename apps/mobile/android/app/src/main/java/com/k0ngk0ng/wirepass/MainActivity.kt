@@ -50,6 +50,15 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 
+internal fun isChineseLocale(locale: java.util.Locale = java.util.Locale.getDefault()): Boolean {
+    val lang = locale.language.lowercase(java.util.Locale.ROOT)
+    return lang == "zh"
+}
+
+internal fun tr(zh: String, en: String): String {
+    return if (isChineseLocale()) zh else en
+}
+
 data class SavedDb(
     val id: String,
     var name: String,
@@ -80,7 +89,7 @@ data class SavedDb(
             id = obj.optString("id").ifEmpty { UUID.randomUUID().toString() },
             name = obj.optString("name").ifEmpty { "WirePass" },
             sourceKind = obj.optString("sourceKind").ifEmpty { "file" },
-            sourceLabel = obj.optString("sourceLabel").ifEmpty { "文件" },
+            sourceLabel = obj.optString("sourceLabel").ifEmpty { tr("文件", "File") },
             dbUri = obj.optString("dbUri", "").takeIf { it.isNotEmpty() && !obj.isNull("dbUri") },
             keyUri = obj.optString("keyUri", "").takeIf { it.isNotEmpty() && !obj.isNull("keyUri") },
             keyName = obj.optString("keyName", "").takeIf { it.isNotEmpty() && !obj.isNull("keyName") },
@@ -313,9 +322,15 @@ class MainActivity : AppCompatActivity() {
             auth.contains("dropbox") -> "Dropbox"
             auth.contains("nextcloud") -> "Nextcloud"
             auth.contains("synology") -> "Synology Drive"
-            auth.contains("externalstorage") -> "本机"
-            else -> "文件"
+            auth.contains("externalstorage") -> tr("本机", "Local")
+            else -> tr("文件", "File")
         }
+    }
+
+    private fun displaySourceLabel(raw: String): String = when (raw) {
+        "\u672c\u673a", "Local" -> tr("本机", "Local")
+        "\u6587\u4ef6", "File" -> tr("文件", "File")
+        else -> raw
     }
 
     private fun providerLabel(kind: String): String = when (kind) {
@@ -423,18 +438,18 @@ class MainActivity : AppCompatActivity() {
                 activeDbFile.delete()
             }
         } else {
-            val uriStr = db.dbUri ?: throw IllegalStateException("无法读取数据库文件")
+            val uriStr = db.dbUri ?: throw IllegalStateException(tr("无法读取数据库文件", "Cannot read database file"))
             val uri = Uri.parse(uriStr)
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(activeDbFile).use { output -> input.copyTo(output) }
-            } ?: throw IllegalStateException("无法读取数据库文件")
+            } ?: throw IllegalStateException(tr("无法读取数据库文件", "Cannot read database file"))
         }
 
         val stagedKey = db.keyUri?.let { kuStr ->
             val ku = Uri.parse(kuStr)
             contentResolver.openInputStream(ku)?.use { input ->
                 FileOutputStream(stagedKeyFile).use { output -> input.copyTo(output) }
-            } ?: throw IllegalStateException("无法读取密钥文件")
+            } ?: throw IllegalStateException(tr("无法读取密钥文件", "Cannot read key file"))
             stagedKeyFile
         }
         return Pair(activeDbFile, stagedKey)
@@ -540,10 +555,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAddDatabaseMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
-        menu.menu.add(0, 1, 0, "打开文件")
-        menu.menu.add(0, 2, 1, "新建数据库")
+        menu.menu.add(0, 1, 0, tr("打开文件", "Open File"))
+        menu.menu.add(0, 2, 1, tr("新建数据库", "New Database"))
         if (BuildConfig.SYNC_ENABLED) {
-            menu.menu.add(0, 3, 2, "连接远程")
+            menu.menu.add(0, 3, 2, tr("连接远程", "Connect Remote"))
         }
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -570,7 +585,7 @@ class MainActivity : AppCompatActivity() {
         }
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (activeDbId != null) {
-            header.addView(makeButton("锁定") { lockVault(silent = false) })
+            header.addView(makeButton(tr("锁定", "Lock")) { lockVault(silent = false) })
         }
         val addBtn = makeButton("+", primary = true) {}
         addBtn.setOnClickListener { showAddDatabaseMenu(addBtn) }
@@ -584,13 +599,13 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(32), dp(32), dp(32), dp(32))
             }
             emptyBox.addView(TextView(this).apply {
-                text = "没有数据库"
+                text = tr("没有数据库", "No Databases")
                 textSize = 18f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(textColor)
                 gravity = Gravity.CENTER
             }, lpMatchWrap())
-            val cta = makeButton("添加数据库", primary = true) {}
+            val cta = makeButton(tr("添加数据库", "Add Database"), primary = true) {}
             cta.setOnClickListener { showAddDatabaseMenu(cta) }
             emptyBox.addView(cta, lpWrap(0).apply { topMargin = dp(18) })
             rootContainer.addView(
@@ -616,13 +631,13 @@ class MainActivity : AppCompatActivity() {
                 setOnLongClickListener {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle(db.name)
-                        .setItems(arrayOf("从列表移除")) { _, _ -> removeDatabase(db) }
+                        .setItems(arrayOf(tr("从列表移除", "Remove from List"))) { _, _ -> removeDatabase(db) }
                         .show()
                     true
                 }
             }
             val icon = TextView(this).apply {
-                text = if (db.isRemote) "云" else "库"
+                text = if (db.isRemote) tr("云", "CL") else tr("库", "DB")
                 textSize = 13f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(if (db.isRemote) cyanColor else accentColor)
@@ -639,7 +654,7 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(textColor)
             })
             col.addView(TextView(this).apply {
-                text = db.sourceLabel
+                text = displaySourceLabel(db.sourceLabel)
                 textSize = 12f
                 setTextColor(mutedColor)
             })
@@ -647,7 +662,7 @@ class MainActivity : AppCompatActivity() {
 
             if (isOpen && isReadOnly) {
                 row.addView(TextView(this).apply {
-                    text = "只读"
+                    text = tr("只读", "Read-Only")
                     textSize = 11f
                     setTextColor(warnColor)
                     background = roundedBg(surface2Color, warnColor, 8)
@@ -655,7 +670,7 @@ class MainActivity : AppCompatActivity() {
                 }, lpWrap(6))
             }
             row.addView(TextView(this).apply {
-                text = if (isOpen) "已解锁" else "›"
+                text = if (isOpen) tr("已解锁", "Unlocked") else "›"
                 textSize = if (isOpen) 12f else 18f
                 setTextColor(if (isOpen) okColor else mutedColor)
             }, lpWrap(8))
@@ -680,7 +695,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(18), dp(16), dp(8))
         }
-        header.addView(makeButton("‹ 返回") {
+        header.addView(makeButton(tr("‹ 返回", "‹ Back")) {
             screenMode = ScreenMode.DATABASES
             autoPromptedDbId = null
             render()
@@ -706,23 +721,23 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textColor)
         }, lpMatchWrap())
         card.addView(TextView(this).apply {
-            text = db.sourceLabel
+            text = displaySourceLabel(db.sourceLabel)
             textSize = 12f
             setTextColor(mutedColor)
         }, lpMatchWrap(2))
 
         val canBio = canBiometricUnlock(db)
         if (canBio) {
-            card.addView(makeButton("生物识别解锁", primary = true) {
+            card.addView(makeButton(tr("生物识别解锁", "Unlock with Biometrics"), primary = true) {
                 triggerBiometricUnlock(db)
             }, lpMatchWrap(18))
         }
 
-        val passInput = makeInput("主密码", password = true)
+        val passInput = makeInput(tr("主密码", "Master Password"), password = true)
         card.addView(passInput, lpMatchWrap(16))
 
         val roCheck = CheckBox(this).apply {
-            text = "只读打开"
+            text = tr("只读打开", "Open Read-Only")
             setTextColor(mutedColor)
             isChecked = unlockReadOnly
             setOnCheckedChangeListener { _, checked ->
@@ -733,10 +748,10 @@ class MainActivity : AppCompatActivity() {
         }
         card.addView(roCheck, lpMatchWrap(10))
 
-        card.addView(makeButton("解锁", primary = !canBio) {
+        card.addView(makeButton(tr("解锁", "Unlock"), primary = !canBio) {
             val pw = passInput.text.toString()
             if (pw.isEmpty() && db.keyUri == null) {
-                toast("请输入主密码")
+                toast(tr("请输入主密码", "Enter master password"))
                 return@makeButton
             }
             passInput.text.clear()
@@ -744,13 +759,13 @@ class MainActivity : AppCompatActivity() {
         }, lpMatchWrap(12))
 
         val keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val keyBtn = makeButton(if (db.keyName != null) "密钥：${db.keyName}" else "密钥文件") {
+        val keyBtn = makeButton(if (db.keyName != null) tr("密钥：${db.keyName}", "Key: ${db.keyName}") else tr("密钥文件", "Key File")) {
             pendingKeyForDbId = db.id
             pickKeyLauncher.launch(arrayOf("*/*"))
         }
         keyRow.addView(keyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (db.keyUri != null) {
-            keyRow.addView(makeButton("清除") {
+            keyRow.addView(makeButton(tr("清除", "Clear")) {
                 db.keyUri = null
                 db.keyName = null
                 persistDatabases()
@@ -808,7 +823,7 @@ class MainActivity : AppCompatActivity() {
 
         if (isReadOnly) {
             header.addView(TextView(this).apply {
-                text = "只读"
+                text = tr("只读", "Read-Only")
                 textSize = 11f
                 setTextColor(warnColor)
                 background = roundedBg(surface2Color, warnColor, 8)
@@ -816,17 +831,17 @@ class MainActivity : AppCompatActivity() {
             }, lpWrap(4))
         }
         if (pendingCompositeKey != null && !hasQuickUnlock(db.id) && canUseBiometrics()) {
-            header.addView(makeButton("指纹") { triggerBiometricEnroll(db) }, lpWrap(6))
+            header.addView(makeButton(tr("指纹", "Bio")) { triggerBiometricEnroll(db) }, lpWrap(6))
         }
         if (BuildConfig.SYNC_ENABLED && db.isRemote && !isReadOnly) {
-            header.addView(makeButton("同步") { showRemoteDialog(db) }, lpWrap(6))
+            header.addView(makeButton(tr("同步", "Sync")) { showRemoteDialog(db) }, lpWrap(6))
         }
         if (!isReadOnly) {
             val plusBtn = makeButton("+", primary = true) {}
             plusBtn.setOnClickListener {
                 val menu = PopupMenu(this, plusBtn)
-                menu.menu.add(0, 1, 0, "新建条目")
-                menu.menu.add(0, 2, 1, "新建文件夹")
+                menu.menu.add(0, 1, 0, tr("新建条目", "New Entry"))
+                menu.menu.add(0, 2, 1, tr("新建文件夹", "New Folder"))
                 menu.setOnMenuItemClickListener { item ->
                     when (item.itemId) {
                         1 -> showEntryEditor(null)
@@ -838,10 +853,10 @@ class MainActivity : AppCompatActivity() {
             }
             header.addView(plusBtn, lpWrap(6))
         }
-        header.addView(makeButton("锁定") { lockVault(silent = false) }, lpWrap(6))
+        header.addView(makeButton(tr("锁定", "Lock")) { lockVault(silent = false) }, lpWrap(6))
         rootContainer.addView(header, lpMatchWrap())
 
-        val searchBox = makeInput("搜索", password = false, initial = searchQuery).apply {
+        val searchBox = makeInput(tr("搜索", "Search"), password = false, initial = searchQuery).apply {
             setSelection(text.length)
         }
         val listHolder = LinearLayout(this).apply {
@@ -889,7 +904,7 @@ class MainActivity : AppCompatActivity() {
         val searching = searchQuery.isNotEmpty()
         if (searching) {
             if (searchResults.isEmpty()) {
-                holder.addView(emptyTextView("没有匹配结果"), lpMatchWrap())
+                holder.addView(emptyTextView(tr("没有匹配结果", "No matching results")), lpMatchWrap())
                 return
             }
             for (item in searchResults) {
@@ -898,7 +913,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (currentFolders.isEmpty() && currentEntries.isEmpty()) {
-            holder.addView(emptyTextView("空文件夹"), lpMatchWrap())
+            holder.addView(emptyTextView(tr("空文件夹", "Empty folder")), lpMatchWrap())
             return
         }
         for (folder in currentFolders) {
@@ -929,7 +944,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val icon = TextView(this).apply {
-            text = if (folder.isRecycleBin) "删" else "夹"
+            text = if (folder.isRecycleBin) tr("删", "T") else tr("夹", "F")
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(if (folder.isRecycleBin) mutedColor else accentColor)
@@ -1046,7 +1061,7 @@ class MainActivity : AppCompatActivity() {
                     currentEntries = parseEntryArray(obj.optJSONArray("entries"))
                     populateBrowserList()
                 }.onFailure { err ->
-                    toast(err.message ?: "读取失败")
+                    toast(err.message ?: tr("读取失败", "Failed to load"))
                 }
             }
         }
@@ -1068,17 +1083,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun showNewFolderDialog() {
         if (isReadOnly) return
-        val input = makeInput("名称")
+        val input = makeInput(tr("名称", "Name"))
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(14), dp(20), dp(8))
             addView(input, lpMatchWrap())
         }
         AlertDialog.Builder(this)
-            .setTitle("新建文件夹")
+            .setTitle(tr("新建文件夹", "New Folder"))
             .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("创建") { _, _ ->
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setPositiveButton(tr("创建", "Create")) { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isEmpty()) return@setPositiveButton
                 val parentId = currentGroupId ?: folderStack.lastOrNull()?.first
@@ -1087,10 +1102,10 @@ class MainActivity : AppCompatActivity() {
                     if (res.isSuccess) flushDb()
                     mainHandler.post {
                         res.onSuccess {
-                            toast("已新建文件夹")
+                            toast(tr("已新建文件夹", "Folder created"))
                             loadCurrentFolder()
                         }.onFailure { err ->
-                            toast(err.message ?: "创建失败")
+                            toast(err.message ?: tr("创建失败", "Failed to create"))
                         }
                     }
                 }
@@ -1106,25 +1121,25 @@ class MainActivity : AppCompatActivity() {
         val defaultName = displayNameOf(targetUri)
             .replace(Regex("\\.kdbx$", RegexOption.IGNORE_CASE), "")
             .ifBlank { "WirePass" }
-        val nameInput = makeInput("名称", initial = defaultName)
-        val pwInput = makeInput("主密码", password = true)
-        val confirmInput = makeInput("确认主密码", password = true)
+        val nameInput = makeInput(tr("名称", "Name"), initial = defaultName)
+        val pwInput = makeInput(tr("主密码", "Master Password"), password = true)
+        val confirmInput = makeInput(tr("确认主密码", "Confirm Master Password"), password = true)
         layout.addView(nameInput, lpMatchWrap())
         layout.addView(pwInput, lpMatchWrap(10))
         layout.addView(confirmInput, lpMatchWrap(10))
 
         AlertDialog.Builder(this)
-            .setTitle("新建数据库")
+            .setTitle(tr("新建数据库", "New Database"))
             .setView(layout)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("创建") { _, _ ->
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setPositiveButton(tr("创建", "Create")) { _, _ ->
                 val pw = pwInput.text.toString()
                 if (pw.length < 8) {
-                    toast("主密码至少 8 位")
+                    toast(tr("主密码至少 8 位", "Master password must be at least 8 characters"))
                     return@setPositiveButton
                 }
                 if (pw != confirmInput.text.toString()) {
-                    toast("两次输入不一致")
+                    toast(tr("两次输入不一致", "Passwords do not match"))
                     return@setPositiveButton
                 }
                 val name = nameInput.text.toString().trim().ifEmpty { "WirePass" }
@@ -1145,9 +1160,9 @@ class MainActivity : AppCompatActivity() {
                             added.name = name
                             persistDatabases()
                             finishUnlock(added, data as JSONObject, readOnly = false)
-                            toast("已创建")
+                            toast(tr("已创建", "Created"))
                         }.onFailure { err ->
-                            toast(err.message ?: "创建失败")
+                            toast(err.message ?: tr("创建失败", "Failed to create"))
                         }
                     }
                 }
@@ -1156,7 +1171,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun unlockWithPassword(db: SavedDb, password: String, readOnly: Boolean) {
-        toast("正在解锁…")
+        toast(tr("正在解锁…", "Unlocking…"))
         worker.execute {
             try {
                 if (activeDbId != null) {
@@ -1171,7 +1186,7 @@ class MainActivity : AppCompatActivity() {
                         WirePassFfi.sessionOpen(dbFile.absolutePath, pw, kfFile?.absolutePath)
                     } else {
                         val cfg = prefs.getString("sync_cfg_${db.id}", null)
-                            ?: throw IllegalStateException("缺少远程连接配置")
+                            ?: throw IllegalStateException(tr("缺少远程连接配置", "Missing remote connection settings"))
                         val r = WirePassFfi.sessionOpenRemote(dbFile.absolutePath, cfg, pw, kfFile?.absolutePath)
                         if (WirePassFfi.unwrap(r).isSuccess && (!readOnly || !hasCache)) {
                             FileInputStream(activeDbFile).use { inp ->
@@ -1192,17 +1207,17 @@ class MainActivity : AppCompatActivity() {
                         finishUnlock(db, data as JSONObject, readOnly)
                     }.onFailure { err ->
                         wipeStagedFiles()
-                        toast(err.message ?: "解锁失败")
+                        toast(err.message ?: tr("解锁失败", "Unlock failed"))
                     }
                 }
             } catch (err: Exception) {
-                mainHandler.post { toast(err.message ?: "读取失败") }
+                mainHandler.post { toast(err.message ?: tr("读取失败", "Failed to load")) }
             }
         }
     }
 
     private fun unlockWithCompositeKey(db: SavedDb, compositeKeyB64: String, readOnly: Boolean) {
-        toast("正在解锁…")
+        toast(tr("正在解锁…", "Unlocking…"))
         worker.execute {
             try {
                 if (activeDbId != null) {
@@ -1210,7 +1225,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val (dbFile, _) = stageInputFiles(db)
                 if (!dbFile.exists()) {
-                    throw IllegalStateException("首次打开请使用主密码")
+                    throw IllegalStateException(tr("首次打开请使用主密码", "Use master password for first open"))
                 }
                 val raw = WirePassFfi.sessionOpenWithKey(dbFile.absolutePath, compositeKeyB64)
                 val parsed = WirePassFfi.unwrap(raw)
@@ -1222,11 +1237,11 @@ class MainActivity : AppCompatActivity() {
                         finishUnlock(db, data as JSONObject, readOnly)
                     }.onFailure { err ->
                         wipeStagedFiles()
-                        toast(err.message ?: "快速解锁失败")
+                        toast(err.message ?: tr("快速解锁失败", "Quick unlock failed"))
                     }
                 }
             } catch (err: Exception) {
-                mainHandler.post { toast(err.message ?: "读取失败") }
+                mainHandler.post { toast(err.message ?: tr("读取失败", "Failed to load")) }
             }
         }
     }
@@ -1264,7 +1279,7 @@ class MainActivity : AppCompatActivity() {
         screenMode = ScreenMode.DATABASES
         if (!silent) {
             render()
-            toast("已锁定")
+            toast(tr("已锁定", "Locked"))
         }
     }
 
@@ -1273,7 +1288,7 @@ class MainActivity : AppCompatActivity() {
             val parsed = WirePassFfi.unwrap(WirePassFfi.sessionGetEntry(uuid))
             mainHandler.post {
                 parsed.onSuccess { data -> showEntryDetailDialog(data as JSONObject) }
-                    .onFailure { err -> toast(err.message ?: "读取失败") }
+                    .onFailure { err -> toast(err.message ?: tr("读取失败", "Failed to load")) }
             }
         }
     }
@@ -1293,35 +1308,35 @@ class MainActivity : AppCompatActivity() {
 
         if (username.isNotEmpty()) {
             layout.addView(TextView(this).apply {
-                text = "账号：$username"
+                text = tr("账号：$username", "Username: $username")
                 setTextColor(textColor)
                 setPadding(0, dp(4), 0, dp(4))
             })
         }
         val masked = maskPassword(password)
         val passView = TextView(this).apply {
-            text = "密码：$masked"
+            text = tr("密码：$masked", "Password: $masked")
             setTextColor(textColor)
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(6), 0, dp(6))
             if (password.isNotEmpty()) {
                 setOnClickListener {
                     revealed = !revealed
-                    text = if (revealed) "密码：$password" else "密码：$masked"
+                    text = if (revealed) tr("密码：$password", "Password: $password") else tr("密码：$masked", "Password: $masked")
                 }
             }
         }
         layout.addView(passView)
 
         if (totp.isNotEmpty()) {
-            val totpBtn = makeButton("验证码：$totp · ${remaining}s") {
+            val totpBtn = makeButton(tr("验证码：$totp · ${remaining}s", "TOTP: $totp · ${remaining}s")) {
                 copySensitive("WirePass", totp)
             }
             layout.addView(totpBtn, lpMatchWrap(6))
         }
         if (url.isNotEmpty()) {
             layout.addView(TextView(this).apply {
-                text = "网址：$url"
+                text = tr("网址：$url", "URL: $url")
                 setTextColor(mutedColor)
                 setPadding(0, dp(6), 0, dp(2))
             })
@@ -1338,7 +1353,7 @@ class MainActivity : AppCompatActivity() {
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             if (password.isNotEmpty()) {
                 actions.addView(
-                    makeButton("复制密码", primary = true) { copySensitive("WirePass", password) },
+                    makeButton(tr("复制密码", "Copy Password"), primary = true) { copySensitive("WirePass", password) },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (username.isNotEmpty()) marginEnd = dp(6)
                     }
@@ -1346,7 +1361,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (username.isNotEmpty()) {
                 actions.addView(
-                    makeButton("复制账号") { copyPlain("WirePass", username) },
+                    makeButton(tr("复制账号", "Copy Username")) { copyPlain("WirePass", username) },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 )
             }
@@ -1357,10 +1372,10 @@ class MainActivity : AppCompatActivity() {
         val builder = AlertDialog.Builder(this)
             .setTitle(detail.optString("title"))
             .setView(layout)
-            .setNegativeButton("关闭", null)
+            .setNegativeButton(tr("关闭", "Close"), null)
         if (!isReadOnly) {
-            builder.setPositiveButton("编辑") { _, _ -> showEntryEditor(detail) }
-            builder.setNeutralButton("删除") { _, _ -> deleteEntry(uuid) }
+            builder.setPositiveButton(tr("编辑", "Edit")) { _, _ -> showEntryEditor(detail) }
+            builder.setNeutralButton(tr("删除", "Delete")) { _, _ -> deleteEntry(uuid) }
         }
         builder.show()
     }
@@ -1372,11 +1387,11 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(14), dp(20), dp(8))
         }
-        val titleInput = makeInput("标题", initial = existing?.optString("title").orEmpty())
-        val userInput = makeInput("账号", initial = existing?.optString("username").orEmpty())
+        val titleInput = makeInput(tr("标题", "Title"), initial = existing?.optString("title").orEmpty())
+        val userInput = makeInput(tr("账号", "Username"), initial = existing?.optString("username").orEmpty())
         val passRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val passInput = makeInput("密码", password = false, initial = existing?.optString("password").orEmpty())
-        val genBtn = makeButton("生成") {
+        val passInput = makeInput(tr("密码", "Password"), password = false, initial = existing?.optString("password").orEmpty())
+        val genBtn = makeButton(tr("生成", "Generate")) {
             worker.execute {
                 val res = WirePassFfi.unwrap(WirePassFfi.generatePassword(24, true, false, 0))
                 mainHandler.post {
@@ -1389,9 +1404,9 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
         )
         passRow.addView(genBtn)
-        val urlInput = makeInput("网址", initial = existing?.optString("url").orEmpty())
-        val totpInput = makeInput("动态验证码密钥", initial = existing?.optString("totp_secret").orEmpty())
-        val notesInput = makeInput("备注", initial = existing?.optString("notes").orEmpty())
+        val urlInput = makeInput(tr("网址", "URL"), initial = existing?.optString("url").orEmpty())
+        val totpInput = makeInput(tr("动态验证码密钥", "TOTP Secret"), initial = existing?.optString("totp_secret").orEmpty())
+        val notesInput = makeInput(tr("备注", "Notes"), initial = existing?.optString("notes").orEmpty())
 
         layout.addView(titleInput, lpMatchWrap())
         layout.addView(userInput, lpMatchWrap(8))
@@ -1403,10 +1418,10 @@ class MainActivity : AppCompatActivity() {
 
         val targetGroupId = currentGroupId ?: folderStack.lastOrNull()?.first
         AlertDialog.Builder(this)
-            .setTitle(if (existing == null) "新建条目" else "编辑条目")
+            .setTitle(if (existing == null) tr("新建条目", "New Entry") else tr("编辑条目", "Edit Entry"))
             .setView(scroll)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setPositiveButton(tr("保存", "Save")) { _, _ ->
                 val payload = JSONObject().apply {
                     existing?.optString("id")?.takeIf { it.isNotEmpty() }?.let { put("id", it) }
                     if (existing == null && targetGroupId != null) {
@@ -1424,11 +1439,11 @@ class MainActivity : AppCompatActivity() {
                     if (res.isSuccess) flushDb()
                     mainHandler.post {
                         res.onSuccess {
-                            toast("已保存")
+                            toast(tr("已保存", "Saved"))
                             loadCurrentFolder()
                             if (searchQuery.isNotEmpty()) runSearch(searchQuery)
                         }.onFailure { err ->
-                            toast(err.message ?: "保存失败")
+                            toast(err.message ?: tr("保存失败", "Failed to save"))
                         }
                     }
                 }
@@ -1443,11 +1458,11 @@ class MainActivity : AppCompatActivity() {
             if (res.isSuccess) flushDb()
             mainHandler.post {
                 res.onSuccess {
-                    toast("已移入回收站")
+                    toast(tr("已移入回收站", "Moved to Recycle Bin"))
                     loadCurrentFolder()
                     if (searchQuery.isNotEmpty()) runSearch(searchQuery)
                 }.onFailure { err ->
-                    toast(err.message ?: "删除失败")
+                    toast(err.message ?: tr("删除失败", "Failed to delete"))
                 }
             }
         }
@@ -1464,7 +1479,7 @@ class MainActivity : AppCompatActivity() {
         val savedJson = editingDb?.let { prefs.getString("sync_cfg_${it.id}", null) }
         val saved = savedJson?.let { runCatching { JSONObject(it) }.getOrNull() }
 
-        val nameInput = makeInput("名称", initial = editingDb?.name.orEmpty())
+        val nameInput = makeInput(tr("名称", "Name"), initial = editingDb?.name.orEmpty())
         if (editingDb == null) {
             layout.addView(nameInput, lpMatchWrap())
         }
@@ -1475,11 +1490,11 @@ class MainActivity : AppCompatActivity() {
         }
         layout.addView(spinner, lpMatchWrap(if (editingDb == null) 10 else 0))
 
-        val field1 = makeInput("地址 / 路径")
-        val field2 = makeInput("用户名 / Bucket / Client ID")
-        val field3 = makeInput("密码 / Access Key / Access Token", password = true)
+        val field1 = makeInput(tr("地址 / 路径", "URL / Path"))
+        val field2 = makeInput(tr("用户名 / Bucket / Client ID", "Username / Bucket / Client ID"))
+        val field3 = makeInput(tr("密码 / Access Key / Access Token", "Password / Access Key / Access Token"), password = true)
         val field4 = makeInput("Secret Key / Refresh Token", password = true)
-        val field5 = makeInput("Region:对象路径")
+        val field5 = makeInput(tr("Region:对象路径", "Region:Object Key"))
         layout.addView(field1, lpMatchWrap(10))
         layout.addView(field2, lpMatchWrap(8))
         layout.addView(field3, lpMatchWrap(8))
@@ -1490,13 +1505,13 @@ class MainActivity : AppCompatActivity() {
             val src = if (saved?.optString("kind") == kind) saved else null
             when (kind) {
                 "webdav" -> {
-                    field1.hint = "WebDAV 地址"
+                    field1.hint = tr("WebDAV 地址", "WebDAV URL")
                     field1.setText(src?.optString("url").orEmpty())
-                    field2.hint = "用户名"
+                    field2.hint = tr("用户名", "Username")
                     field2.setText(src?.optString("username").orEmpty())
-                    field3.hint = "密码"
+                    field3.hint = tr("密码", "Password")
                     field3.setText(src?.optString("password").orEmpty())
-                    field4.hint = "Bearer 令牌"
+                    field4.hint = tr("Bearer 令牌", "Bearer Token")
                     field4.setText(src?.optString("bearer_token").orEmpty())
                     field5.visibility = View.GONE
                 }
@@ -1510,13 +1525,13 @@ class MainActivity : AppCompatActivity() {
                     field4.hint = "Secret Access Key"
                     field4.setText(src?.optString("secret_access_key").orEmpty())
                     field5.visibility = View.VISIBLE
-                    field5.hint = "Region:对象路径"
+                    field5.hint = tr("Region:对象路径", "Region:Object Key")
                     field5.setText(
                         if (src != null) "${src.optString("region", "auto")}:${src.optString("key", "WirePass.kdbx")}" else "auto:WirePass.kdbx"
                     )
                 }
                 else -> {
-                    field1.hint = if (kind == "google_drive") "文件名" else "远程路径"
+                    field1.hint = if (kind == "google_drive") tr("文件名", "File Name") else tr("远程路径", "Remote Path")
                     field1.setText(
                         src?.optString(if (kind == "google_drive") "file_name" else "remote_path")
                             ?: if (kind == "dropbox") "/WirePass.kdbx" else "WirePass.kdbx"
@@ -1578,20 +1593,20 @@ class MainActivity : AppCompatActivity() {
 
         scroll.addView(layout)
         AlertDialog.Builder(this)
-            .setTitle(if (editingDb == null) "连接远程" else "同步设置")
+            .setTitle(if (editingDb == null) tr("连接远程", "Connect Remote") else tr("同步设置", "Sync Settings"))
             .setView(scroll)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("测试") { _, _ ->
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setNeutralButton(tr("测试", "Test")) { _, _ ->
                 val (_, cfg) = buildTarget()
                 worker.execute {
                     val res = WirePassFfi.unwrap(WirePassFfi.syncTest(cfg))
                     mainHandler.post {
-                        res.onSuccess { toast("连接正常") }
-                            .onFailure { err -> toast(err.message ?: "连接失败") }
+                        res.onSuccess { toast(tr("连接正常", "Connection OK")) }
+                            .onFailure { err -> toast(err.message ?: tr("连接失败", "Connection failed")) }
                     }
                 }
             }
-            .setPositiveButton(if (editingDb == null) "添加" else "保存并同步") { _, _ ->
+            .setPositiveButton(if (editingDb == null) tr("添加", "Add") else tr("保存并同步", "Save & Sync")) { _, _ ->
                 val (kind, cfg) = buildTarget()
                 if (editingDb == null) {
                     val displayName = nameInput.text.toString().trim().ifEmpty { providerLabel(kind) }
@@ -1616,7 +1631,7 @@ class MainActivity : AppCompatActivity() {
                     editingDb.sourceLabel = providerLabel(kind)
                     persistDatabases()
                     if (activeDbId == editingDb.id && !isReadOnly) {
-                        toast("正在同步…")
+                        toast(tr("正在同步…", "Syncing…"))
                         worker.execute {
                             val res = WirePassFfi.unwrap(WirePassFfi.sessionSync(cfg, editingDb.lastEtag))
                             if (res.isSuccess) {
@@ -1629,10 +1644,10 @@ class MainActivity : AppCompatActivity() {
                             }
                             mainHandler.post {
                                 res.onSuccess {
-                                    toast("同步完成")
+                                    toast(tr("同步完成", "Sync complete"))
                                     loadCurrentFolder()
                                 }.onFailure { err ->
-                                    toast(err.message ?: "同步失败")
+                                    toast(err.message ?: tr("同步失败", "Sync failed"))
                                 }
                             }
                         }
@@ -1666,7 +1681,7 @@ class MainActivity : AppCompatActivity() {
     private fun triggerBiometricEnroll(db: SavedDb) {
         val secret = pendingCompositeKey ?: return
         val cipher = runCatching { keyWrapper.wrapCipher(db.id) }.getOrElse {
-            toast("无法初始化硬件密钥")
+            toast(tr("无法初始化硬件密钥", "Unable to initialize hardware key"))
             return
         }
         val prompt = BiometricPrompt(
@@ -1682,14 +1697,14 @@ class MainActivity : AppCompatActivity() {
                         .putString("qu_iv_${db.id}", Base64.encodeToString(iv, Base64.NO_WRAP))
                         .apply()
                     pendingCompositeKey = null
-                    toast("已启用生物识别解锁")
+                    toast(tr("已启用生物识别解锁", "Biometric unlock enabled"))
                     render()
                 }
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("启用生物识别解锁")
-            .setNegativeButtonText("取消")
+            .setTitle(tr("启用生物识别解锁", "Enable Biometric Unlock"))
+            .setNegativeButtonText(tr("取消", "Cancel"))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
         prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
@@ -1702,7 +1717,7 @@ class MainActivity : AppCompatActivity() {
         val ct = Base64.decode(ctB64, Base64.NO_WRAP)
         val cipher = runCatching { keyWrapper.unwrapCipher(db.id, iv) }.getOrElse {
             clearQuickUnlock(db.id)
-            toast("生物识别凭据已失效，请使用主密码")
+            toast(tr("生物识别凭据已失效，请使用主密码", "Biometric credential expired. Use master password."))
             render()
             return
         }
@@ -1720,8 +1735,8 @@ class MainActivity : AppCompatActivity() {
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("解锁 ${db.name}")
-            .setNegativeButtonText("使用主密码")
+            .setTitle(tr("解锁 ${db.name}", "Unlock ${db.name}"))
+            .setNegativeButtonText(tr("使用主密码", "Use Master Password"))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
         prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
@@ -1735,7 +1750,7 @@ class MainActivity : AppCompatActivity() {
     private fun copyPlain(label: String, text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        toast("已复制")
+        toast(tr("已复制", "Copied"))
     }
 
     private fun copySensitive(label: String, text: String) {
@@ -1753,7 +1768,7 @@ class MainActivity : AppCompatActivity() {
         val task = Runnable { clearClipboardIfOurs() }
         clearClipRunnable = task
         mainHandler.postDelayed(task, 20_000L)
-        toast("已复制，20 秒后清空")
+        toast(tr("已复制，20 秒后清空", "Copied; clears in 20s"))
     }
 
     private fun clearClipboardIfOurs() {

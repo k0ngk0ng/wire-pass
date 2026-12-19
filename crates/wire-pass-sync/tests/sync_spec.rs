@@ -507,7 +507,13 @@ fn multi_cloud_backup_uses_timestamp_naming_skips_unchanged_prunes_safely_and_ha
             max_keep: 0,
         },
         BackupTargetConfig {
-            path: "/Volumes/__wirepass_nonexistent_test_vol__/keepass".to_string(),
+            path: if cfg!(target_os = "windows") {
+                "Q:\\__wirepass_nonexistent_test_vol__\\wirepass".to_string()
+            } else if cfg!(target_os = "linux") {
+                "/mnt/__wirepass_nonexistent_test_vol__/wirepass".to_string()
+            } else {
+                "/Volumes/__wirepass_nonexistent_test_vol__/wirepass".to_string()
+            },
             enabled: true,
             label: "USB".to_string(),
             max_keep: 0,

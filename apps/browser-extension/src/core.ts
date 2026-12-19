@@ -1,3 +1,5 @@
+export type ExtensionLocale = 'en' | 'zh';
+
 export interface OriginQueryPayload {
   op: 'query_origin';
   origin: string;
@@ -32,6 +34,14 @@ export interface MatchedLoginFields<T extends LoginInputDescriptor> {
 export interface EphemeralKeyMaterial {
   publicKeyB64: string;
   nonceHex: string;
+}
+
+export function resolveLocale(languages: readonly string[]): ExtensionLocale {
+  const primary = languages[0]?.trim().toLowerCase() ?? '';
+  if (primary === 'zh' || primary.startsWith('zh-') || primary.startsWith('zh_')) {
+    return 'zh';
+  }
+  return 'en';
 }
 
 export function extractSafeOrigin(rawUrl: string): string | null {

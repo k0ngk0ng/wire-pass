@@ -94,7 +94,7 @@ class WirePassAutofillService : AutofillService() {
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-        callback.onFailure("请在 WirePass 中保存条目")
+        callback.onFailure(tr("请在 WirePass 中保存条目", "Save entries in WirePass"))
     }
 
     private fun traverseNode(node: AssistStructure.ViewNode, visit: (AssistStructure.ViewNode) -> Unit) {

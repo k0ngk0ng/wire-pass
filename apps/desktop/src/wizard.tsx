@@ -4,6 +4,7 @@ import {
   CliAndSkillStatus,
   DetectedBiometricDevice
 } from './api';
+import { useI18n } from './i18n';
 import {
   BotIcon,
   CheckIcon,
@@ -41,7 +42,10 @@ export interface WizardProps {
   onFinish: () => void;
 }
 
-function measureStrength(pw: string): { score: number; label: string } {
+function measureStrength(
+  pw: string,
+  t: (zh: string, en: string) => string
+): { score: number; label: string } {
   if (!pw) {
     return { score: 0, label: '' };
   }
@@ -50,8 +54,14 @@ function measureStrength(pw: string): { score: number; label: string } {
   if (pw.length >= 14) score += 1;
   if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
   if (/\d/.test(pw) && /[^A-Za-z0-9]/.test(pw)) score += 1;
-  const labels = ['', '较弱', '中等', '强', '极强'];
-  return { score, label: labels[score] ?? '强' };
+  const labels = [
+    '',
+    t('较弱', 'Weak'),
+    t('中等', 'Fair'),
+    t('强', 'Strong'),
+    t('极强', 'Very Strong')
+  ];
+  return { score, label: labels[score] ?? t('强', 'Strong') };
 }
 
 function fileBasename(p: string): string {
@@ -78,6 +88,7 @@ export function SetupWizard({
   onInstallSkill,
   onFinish
 }: WizardProps) {
+  const { t } = useI18n();
   const [step, setStep] = useState<1 | 2>(1);
   const [mode, setMode] = useState<'open' | 'create'>(
     suggestedKdbxFiles.length > 0 ? 'open' : 'create'
@@ -97,12 +108,12 @@ export function SetupWizard({
     }
   }, [dbPath, initialDbPath]);
 
-  const strength = measureStrength(masterPass);
+  const strength = measureStrength(masterPass, t);
 
   async function handleStep1Submit() {
     setStepErr(null);
     if (!dbPath.trim()) {
-      setStepErr('请选择或输入数据库文件路径');
+      setStepErr(t('请选择或输入数据库文件路径', 'Choose or enter a database file path'));
       return;
     }
     setBusy(true);
@@ -111,11 +122,11 @@ export function SetupWizard({
         await onOpenKdbx(dbPath.trim(), keyfilePath.trim());
       } else {
         if (masterPass.length < 8) {
-          setStepErr('主密码至少需要 8 位字符');
+          setStepErr(t('主密码至少需要 8 位字符', 'Master password must be at least 8 characters'));
           return;
         }
         if (masterPass !== confirmPass) {
-          setStepErr('两次输入的主密码不一致');
+          setStepErr(t('两次输入的主密码不一致', 'Master passwords do not match'));
           return;
         }
         await onCreateKdbx(dbPath.trim(), keyfilePath.trim(), masterPass, dbName.trim());
@@ -124,14 +135,16 @@ export function SetupWizard({
       }
       setStep(2);
     } catch (err) {
-      setStepErr(typeof err === 'string' ? err : err instanceof Error ? err.message : '操作失败');
+      setStepErr(
+        typeof err === 'string' ? err : err instanceof Error ? err.message : t('操作失败', 'Operation failed')
+      );
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="wizard-screen" role="dialog" aria-label="WirePass 数据库引导">
+    <div className="wizard-screen" role="dialog" aria-label={t('WirePass 数据库引导', 'WirePass Setup')}>
       <div className="wizard-card">
         <header className="wizard-header">
           <div className="wizard-brand">
@@ -144,19 +157,19 @@ export function SetupWizard({
           </div>
           {canDismiss && (
             <button type="button" className="btn ghost" onClick={onFinish}>
-              返回主界面
+              {t('返回主界面', 'Back')}
             </button>
           )}
         </header>
 
-        <nav className="stepper two" aria-label="引导步骤">
+        <nav className="stepper two" aria-label={t('引导步骤', 'Setup Steps')}>
           <button
             type="button"
             className={`step-pill ${step === 1 ? 'active' : 'done'}`}
             onClick={() => setStep(1)}
           >
             <span className="step-num">{step > 1 ? <CheckIcon size={12} /> : '1'}</span>
-            <span>数据库</span>
+            <span>{t('数据库', 'Database')}</span>
           </button>
           <button
             type="button"
@@ -169,7 +182,7 @@ export function SetupWizard({
             }}
           >
             <span className="step-num">2</span>
-            <span>快捷集成</span>
+            <span>{t('快捷集成', 'Quick Integrations')}</span>
           </button>
         </nav>
 
@@ -181,7 +194,7 @@ export function SetupWizard({
 
         {step === 1 && (
           <div className="wizard-body">
-            <div className="seg-pair" role="tablist" aria-label="数据库操作">
+            <div className="seg-pair" role="tablist" aria-label={t('数据库操作', 'Database Action')}>
               <button
                 type="button"
                 role="tab"
@@ -192,7 +205,7 @@ export function SetupWizard({
                   setStepErr(null);
                 }}
               >
-                打开已有
+                {t('打开已有', 'Open Existing')}
               </button>
               <button
                 type="button"
@@ -204,12 +217,12 @@ export function SetupWizard({
                   setStepErr(null);
                 }}
               >
-                新建数据库
+                {t('新建数据库', 'Create New')}
               </button>
             </div>
 
             {mode === 'open' && suggestedKdbxFiles.length > 0 && (
-              <div className="chip-row" aria-label="已发现的数据库">
+              <div className="chip-row" aria-label={t('已发现的数据库', 'Detected Databases')}>
                 {suggestedKdbxFiles.map((file) => (
                   <button
                     key={file}
@@ -227,7 +240,7 @@ export function SetupWizard({
 
             <div className="field-group">
               <label className="field-label" htmlFor="wiz-db">
-                数据库路径
+                {t('数据库路径', 'Database Path')}
               </label>
               <div className="input-row">
                 <input
@@ -248,7 +261,7 @@ export function SetupWizard({
                     }
                   >
                     <FolderIcon size={14} />
-                    <span>浏览</span>
+                    <span>{t('浏览', 'Browse')}</span>
                   </button>
                 )}
               </div>
@@ -256,13 +269,13 @@ export function SetupWizard({
 
             <div className="field-group">
               <label className="field-label" htmlFor="wiz-kf">
-                密钥文件
+                {t('密钥文件', 'Key File')}
               </label>
               <div className="input-row">
                 <input
                   id="wiz-kf"
                   className="input mono"
-                  placeholder="留空则不使用"
+                  placeholder={t('留空则不使用', 'Optional')}
                   value={keyfilePath}
                   onChange={(e) => setKeyfilePath(e.target.value)}
                 />
@@ -277,7 +290,7 @@ export function SetupWizard({
                         })
                       }
                     >
-                      选择
+                      {t('选择', 'Choose')}
                     </button>
                     {mode === 'create' && (
                       <button
@@ -289,7 +302,7 @@ export function SetupWizard({
                           })
                         }
                       >
-                        生成
+                        {t('生成', 'Generate')}
                       </button>
                     )}
                   </>
@@ -301,7 +314,7 @@ export function SetupWizard({
               <>
                 <div className="field-group">
                   <label className="field-label" htmlFor="wiz-name">
-                    数据库名称
+                    {t('数据库名称', 'Database Name')}
                   </label>
                   <input
                     id="wiz-name"
@@ -313,21 +326,21 @@ export function SetupWizard({
 
                 <div className="field-group">
                   <label className="field-label" htmlFor="wiz-pw">
-                    主密码
+                    {t('主密码', 'Master Password')}
                   </label>
                   <div className="input-row">
                     <input
                       id="wiz-pw"
                       className="input"
                       type={showPass ? 'text' : 'password'}
-                      placeholder="至少 8 位字符"
+                      placeholder={t('至少 8 位字符', 'At least 8 characters')}
                       value={masterPass}
                       onChange={(e) => setMasterPass(e.target.value)}
                     />
                     <button
                       type="button"
                       className="btn ghost icon-only"
-                      aria-label={showPass ? '隐藏密码' : '显示密码'}
+                      aria-label={showPass ? t('隐藏密码', 'Hide password') : t('显示密码', 'Show password')}
                       onClick={() => setShowPass((v) => !v)}
                     >
                       {showPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
@@ -350,13 +363,13 @@ export function SetupWizard({
 
                 <div className="field-group">
                   <label className="field-label" htmlFor="wiz-pw2">
-                    确认主密码
+                    {t('确认主密码', 'Confirm Master Password')}
                   </label>
                   <input
                     id="wiz-pw2"
                     className="input"
                     type={showPass ? 'text' : 'password'}
-                    placeholder="再次输入主密码"
+                    placeholder={t('再次输入主密码', 'Re-enter master password')}
                     value={confirmPass}
                     onChange={(e) => setConfirmPass(e.target.value)}
                     onKeyDown={(e) => {
@@ -377,7 +390,11 @@ export function SetupWizard({
                 disabled={busy}
                 onClick={() => void handleStep1Submit()}
               >
-                {busy ? '正在处理…' : mode === 'open' ? '继续' : '创建并继续'}
+                {busy
+                  ? t('正在处理…', 'Working…')
+                  : mode === 'open'
+                    ? t('继续', 'Continue')
+                    : t('创建并继续', 'Create & Continue')}
               </button>
             </div>
           </div>
@@ -388,7 +405,7 @@ export function SetupWizard({
             <div className="mini-card">
               <div className="title-with-icon">
                 <GlobeIcon size={16} />
-                <h3>浏览器自动填充</h3>
+                <h3>{t('浏览器自动填充', 'Browser Autofill')}</h3>
               </div>
               <div className="chip-row">
                 {browsers.slice(0, 4).map((b) => (
@@ -409,7 +426,7 @@ export function SetupWizard({
               <div className="mini-card">
                 <div className="title-with-icon">
                   <BotIcon size={16} />
-                  <h3>命令行与 AI 技能</h3>
+                  <h3>{t('命令行与 AI 技能', 'CLI & AI Skill')}</h3>
                 </div>
                 <div className="pill-row">
                   <button
@@ -417,14 +434,14 @@ export function SetupWizard({
                     className={`btn ${cliStatus?.cli_installed ? 'ghost' : 'primary'} compact-btn`}
                     onClick={() => void onInstallCli()}
                   >
-                    {cliStatus?.cli_installed ? 'CLI 已安装' : '安装 CLI'}
+                    {cliStatus?.cli_installed ? t('CLI 已安装', 'CLI Installed') : t('安装 CLI', 'Install CLI')}
                   </button>
                   <button
                     type="button"
                     className={`btn ${cliStatus?.skill_installed ? 'ghost' : 'primary'} compact-btn`}
                     onClick={() => void onInstallSkill()}
                   >
-                    {cliStatus?.skill_installed ? '技能已安装' : '安装技能'}
+                    {cliStatus?.skill_installed ? t('技能已安装', 'Skill Installed') : t('安装技能', 'Install Skill')}
                   </button>
                 </div>
               </div>
@@ -432,11 +449,11 @@ export function SetupWizard({
               <div className="mini-card">
                 <div className="title-with-icon">
                   <FingerprintIcon size={16} />
-                  <h3>指纹解锁</h3>
+                  <h3>{t('指纹解锁', 'Biometric Unlock')}</h3>
                 </div>
                 <div className="pill-row">
                   {bioDevices.length === 0 ? (
-                    <span className="badge">未检测到指纹设备</span>
+                    <span className="badge">{t('未检测到指纹设备', 'No biometric device detected')}</span>
                   ) : (
                     bioDevices.map((d) => (
                       <span key={d.id} className="badge ok">
@@ -450,10 +467,10 @@ export function SetupWizard({
 
             <div className="wizard-actions">
               <button type="button" className="btn ghost" onClick={() => setStep(1)}>
-                上一步
+                {t('上一步', 'Back')}
               </button>
               <button type="button" className="btn primary" onClick={onFinish}>
-                进入 WirePass
+                {t('进入 WirePass', 'Open WirePass')}
               </button>
             </div>
           </div>

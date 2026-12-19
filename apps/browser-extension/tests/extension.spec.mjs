@@ -6,7 +6,8 @@ import {
   buildTotpRequest,
   createEphemeralKeyMaterial,
   extractSafeOrigin,
-  findLoginInputs
+  findLoginInputs,
+  resolveLocale
 } from '../dist/lib/core.js';
 
 test('extractSafeOrigin accepts only http/https origins and strips path/query', () => {
@@ -56,4 +57,17 @@ test('findLoginInputs identifies visible username, password, and totp inputs wit
   assert.equal(matched.username?.name, 'login');
   assert.equal(matched.password?.name, 'password');
   assert.equal(matched.totp?.name, 'otp');
+});
+
+test('resolveLocale follows system Chinese and defaults unsupported languages to English', () => {
+  assert.equal(resolveLocale(['zh-CN']), 'zh');
+  assert.equal(resolveLocale(['zh-Hans-CN', 'en-US']), 'zh');
+  assert.equal(resolveLocale(['zh-TW']), 'zh');
+  assert.equal(resolveLocale(['zh_HK']), 'zh');
+  assert.equal(resolveLocale(['en-US']), 'en');
+  assert.equal(resolveLocale(['ja-JP']), 'en');
+  assert.equal(resolveLocale(['ja-JP', 'zh-CN']), 'en');
+  assert.equal(resolveLocale(['fr-FR']), 'en');
+  assert.equal(resolveLocale(['']), 'en');
+  assert.equal(resolveLocale([]), 'en');
 });

@@ -307,3 +307,27 @@ fn kdbx4_roundtrip_preserves_custom_icons_autotype_extra_xml_and_public_custom_d
         reopened.meta.extra_xml.len()
     );
 }
+
+#[test]
+fn locale_resolution_follows_system_and_defaults_unsupported_to_english() {
+    use wire_pass_core::locale::{normalize_language_pref, resolve_locale, AppLocale};
+
+    assert_eq!(normalize_language_pref("system"), "system");
+    assert_eq!(normalize_language_pref("ZH"), "zh");
+    assert_eq!(normalize_language_pref("en"), "en");
+    assert_eq!(normalize_language_pref("fr"), "system");
+
+    assert_eq!(resolve_locale("system", Some("zh-CN")), AppLocale::Zh);
+    assert_eq!(resolve_locale("system", Some("zh_CN.UTF-8")), AppLocale::Zh);
+    assert_eq!(resolve_locale("system", Some("zh-Hans-CN")), AppLocale::Zh);
+    assert_eq!(resolve_locale("system", Some("zh-Hant-TW")), AppLocale::Zh);
+    assert_eq!(resolve_locale("system", Some("en-US")), AppLocale::En);
+    assert_eq!(resolve_locale("system", Some("ja-JP")), AppLocale::En);
+    assert_eq!(resolve_locale("system", Some("fr_FR.UTF-8")), AppLocale::En);
+    assert_eq!(resolve_locale("system", Some("C.UTF-8")), AppLocale::En);
+    assert_eq!(resolve_locale("system", None), AppLocale::En);
+
+    assert_eq!(resolve_locale("en", Some("zh-CN")), AppLocale::En);
+    assert_eq!(resolve_locale("zh", Some("en-US")), AppLocale::Zh);
+    assert_eq!(resolve_locale("zh", Some("ja-JP")), AppLocale::Zh);
+}

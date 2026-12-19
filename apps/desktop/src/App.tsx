@@ -42,6 +42,8 @@ import {
   TrashIcon,
   XIcon
 } from './icons';
+import { I18nProvider, useI18n } from './i18n';
+import { type AppLocale, type LanguagePref, normalizeLanguagePref } from './locale';
 import {
   DEFAULT_SETTINGS,
   DesktopSettings,
@@ -76,6 +78,7 @@ interface BootstrapResponse {
   suggested_kdbx_files: string[];
   ssh_agent_socket: string;
   shortcut_conflict?: string | null;
+  system_locale?: string | null;
   settings: DesktopSettings;
 }
 
@@ -129,31 +132,70 @@ const EMPTY_FORM: EntryFormState = {
   sshPrivateKey: ''
 };
 
-const ACTION_LABELS: Record<string, string> = {
-  unlock: '主密码解锁',
-  unlock_quick: '生物识别快速解锁',
-  lock: '锁定数据库',
-  group_create: '新建分组',
-  entry_create: '新建条目',
-  entry_update: '编辑条目',
-  entry_read: '查看条目',
-  entry_delete: '删除条目',
-  database_merge: '合并同步',
-  browser_fill: '浏览器填充',
-  browser_totp: '浏览器验证码',
-  cli_run: 'CLI 命令注入',
-  cli_proxy: 'CLI 代理请求',
-  cli_totp: 'CLI 验证码',
-  lease_revoke: '吊销 AI 租约',
-  quick_enroll: '启用快速解锁',
-  quick_clear: '清除快速解锁',
-  config_update: '更新安全设置',
-  ssh_agent_load: '加载 SSH 密钥',
-  ssh_agent_clear: '清理 SSH 密钥',
-  ssh_sign: 'SSH 代理签名',
-  multi_backup_config: '更新多云备份',
-  multi_backup_run: '执行多云备份'
+const ACTION_LABELS: Record<string, [string, string]> = {
+  unlock: ['主密码解锁', 'Master Password Unlock'],
+  unlock_quick: ['生物识别快速解锁', 'Biometric Quick Unlock'],
+  lock: ['锁定数据库', 'Lock Vault'],
+  group_create: ['新建分组', 'Create Group'],
+  entry_create: ['新建条目', 'Create Entry'],
+  entry_update: ['编辑条目', 'Update Entry'],
+  entry_read: ['查看条目', 'Read Entry'],
+  entry_delete: ['删除条目', 'Delete Entry'],
+  database_merge: ['合并同步', 'Merge & Sync'],
+  browser_fill: ['浏览器填充', 'Browser Autofill'],
+  browser_totp: ['浏览器验证码', 'Browser TOTP'],
+  cli_run: ['CLI 命令注入', 'CLI Command Injection'],
+  cli_proxy: ['CLI 代理请求', 'CLI Proxy Request'],
+  cli_totp: ['CLI 验证码', 'CLI TOTP'],
+  lease_revoke: ['吊销 AI 租约', 'Revoke AI Lease'],
+  quick_enroll: ['启用快速解锁', 'Enable Quick Unlock'],
+  quick_clear: ['清除快速解锁', 'Clear Quick Unlock'],
+  config_update: ['更新安全设置', 'Update Security Settings'],
+  ssh_agent_load: ['加载 SSH 密钥', 'Load SSH Keys'],
+  ssh_agent_clear: ['清理 SSH 密钥', 'Clear SSH Keys'],
+  ssh_sign: ['SSH 代理签名', 'SSH Agent Sign'],
+  multi_backup_config: ['更新多云备份', 'Update Multi-Cloud Backup'],
+  multi_backup_run: ['执行多云备份', 'Run Multi-Cloud Backup']
 };
+
+const OUTCOME_LABELS: Record<string, [string, string]> = {
+  allow: ['允许', 'Allowed'],
+  ok: ['成功', 'OK'],
+  deny: ['拒绝', 'Denied'],
+  denied: ['拒绝', 'Denied'],
+  error: ['错误', 'Error'],
+  fail: ['失败', 'Failed'],
+  failed: ['失败', 'Failed']
+};
+
+function getActionLabel(action: string, t: (zh: string, en: string) => string): string {
+  const pair = ACTION_LABELS[action];
+  return pair ? t(pair[0], pair[1]) : action;
+}
+
+function getOutcomeLabel(outcome: string, t: (zh: string, en: string) => string): string {
+  const pair = OUTCOME_LABELS[outcome];
+  return pair ? t(pair[0], pair[1]) : outcome;
+}
+
+function formatDateTime(raw: string, locale: AppLocale): string {
+  if (!raw) {
+    return '—';
+  }
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) {
+    return raw;
+  }
+  return new Intl.DateTimeFormat(locale === 'zh' ? 'zh-CN' : 'en-US', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  }).format(date);
+}
 
 const DEFAULT_BROWSERS: BrowserIntegrationStatus[] = [
   { id: 'chrome', name: 'Google Chrome', enabled: false, manifest_path: '' },
@@ -273,6 +315,29 @@ function formFromDetail(d: EntryDetailDto): EntryFormState {
 }
 
 export function App() {
+  const [langPref, setLangPref] = useState<LanguagePref>('system');
+  const [systemLocale, setSystemLocale] = useState<string | undefined>(undefined);
+  const handleSyncLocale = useCallback((pref: string | undefined | null, sys?: string) => {
+    setLangPref(normalizeLanguagePref(pref));
+    if (sys !== undefined) {
+      setSystemLocale(sys || undefined);
+    }
+  }, []);
+  return (
+    <I18nProvider initialPref={langPref} systemLocale={systemLocale}>
+      <AppContent onSyncLocale={handleSyncLocale} />
+    </I18nProvider>
+  );
+}
+
+function AppContent({
+  onSyncLocale
+}: {
+  onSyncLocale: (pref: string | undefined | null, sys?: string) => void;
+}) {
+  const { t, locale, setPref } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const initial = useMemo(() => readInitialParams(), []);
   const tauriInvoke = useMemo(
     () => (window as unknown as TauriInvokeWindow).__TAURI_INTERNALS__?.invoke,
@@ -447,7 +512,11 @@ export function App() {
         setAuditEvents(audit);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '无法连接本地 WirePass 守护进程');
+      setError(
+        err instanceof Error
+          ? err.message
+          : tRef.current('无法连接本地 WirePass 守护进程', 'Unable to connect to local WirePass daemon')
+      );
     }
   }, [client, token, unlockKeyfile]);
 
@@ -464,11 +533,15 @@ export function App() {
         const res = await tauriInvoke<UpdateCheckResult>('check_app_update');
         setUpdateInfo(res);
         if (!silent) {
-          notify(res.update_available ? `发现新版本 v${res.latest_version}` : '当前已是最新版本');
+          notify(
+            res.update_available
+              ? tRef.current(`发现新版本 v${res.latest_version}`, `Update available: v${res.latest_version}`)
+              : tRef.current('当前已是最新版本', 'You are up to date')
+          );
         }
       } catch (err) {
         if (!silent) {
-          setError(typeof err === 'string' ? err : '检查更新失败');
+          setError(typeof err === 'string' ? err : tRef.current('检查更新失败', 'Failed to check for updates'));
         }
       } finally {
         if (!silent) {
@@ -493,7 +566,7 @@ export function App() {
       });
       notify(msg);
     } catch (err) {
-      setError(typeof err === 'string' ? err : '更新失败');
+      setError(typeof err === 'string' ? err : tRef.current('更新失败', 'Update failed'));
     } finally {
       setInstallingUpdate(false);
     }
@@ -508,7 +581,7 @@ export function App() {
       try {
         await tauriInvoke('open_external_url', { url });
       } catch (err) {
-        setError(typeof err === 'string' ? err : '无法打开发布页');
+        setError(typeof err === 'string' ? err : tRef.current('无法打开发布页', 'Failed to open release page'));
       }
     },
     [tauriInvoke]
@@ -532,6 +605,7 @@ export function App() {
         setUnlockKeyfile(res.keyfile_path ?? '');
         setSshAgentSocket(res.ssh_agent_socket);
         setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+        onSyncLocale(res.settings.language, res.system_locale ?? undefined);
         if (res.shortcut_conflict) {
           setShortcutConflict(res.shortcut_conflict);
           setError(res.shortcut_conflict);
@@ -558,7 +632,11 @@ export function App() {
       })
       .catch((err) => {
         if (active) {
-          setError(typeof err === 'string' ? err : '初始化桌面服务失败');
+          setError(
+            typeof err === 'string'
+              ? err
+              : tRef.current('初始化桌面服务失败', 'Failed to initialize desktop service')
+          );
         }
       })
       .finally(() => {
@@ -569,7 +647,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [tauriInvoke, initial.forceWizard, refreshIntegrations, handleCheckUpdate]);
+  }, [tauriInvoke, initial.forceWizard, refreshIntegrations, handleCheckUpdate, onSyncLocale]);
 
   useEffect(() => {
     if (token) {
@@ -601,7 +679,7 @@ export function App() {
       })
       .catch((err) => {
         if (active) {
-          setError(err instanceof Error ? err.message : '读取条目失败');
+          setError(err instanceof Error ? err.message : tRef.current('读取条目失败', 'Failed to load entry'));
         }
       });
     return () => {
@@ -815,9 +893,13 @@ export function App() {
         setClipboardTimer(null);
         setQuickPickOpen(false);
         await refresh();
-        notify(nextStatus.ssh_loaded_keys > 0 ? '已锁定数据库，SSH 密钥保持加载' : '已锁定数据库');
+        notify(
+          nextStatus.ssh_loaded_keys > 0
+            ? tRef.current('已锁定数据库，SSH 密钥保持加载', 'Vault locked, SSH keys remain loaded')
+            : tRef.current('已锁定数据库', 'Vault locked')
+        );
       } catch (err) {
-        setError(err instanceof Error ? err.message : '锁定失败');
+        setError(err instanceof Error ? err.message : tRef.current('锁定失败', 'Failed to lock vault'));
       }
     },
     [client, refresh, notify]
@@ -828,9 +910,11 @@ export function App() {
       const nextStatus = await client.clearSshKeys();
       setStatus(nextStatus);
       await refresh();
-      notify('已清理 SSH 密钥');
+      notify(tRef.current('已清理 SSH 密钥', 'SSH keys cleared'));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '清理 SSH 密钥失败');
+      setError(
+        err instanceof Error ? err.message : tRef.current('清理 SSH 密钥失败', 'Failed to clear SSH keys')
+      );
     }
   }, [client, refresh, notify]);
 
@@ -931,10 +1015,11 @@ export function App() {
     };
   }, [status, openCreateForm, handleLock, refresh]);
 
-  async function handleCopy(text: string, label = '已复制', concealed = false) {
+  async function handleCopy(text: string, label?: string, concealed = false) {
     if (concealed && !text) {
       return;
     }
+    const resolvedLabel = label ?? t('已复制', 'Copied');
     try {
       if (concealed && token) {
         const secs = Math.max(5, settings.clipboard_clear_secs);
@@ -942,17 +1027,17 @@ export function App() {
         const now = Date.now();
         setNowMs(now);
         setClipboardTimer({ expiresAt: now + secs * 1000, totalMs: secs * 1000 });
-        notify(label);
+        notify(resolvedLabel);
       } else {
         await navigator.clipboard.writeText(text);
-        notify(label);
+        notify(resolvedLabel);
       }
     } catch {
       try {
         await navigator.clipboard.writeText(text);
-        notify(label);
+        notify(resolvedLabel);
       } catch {
-        setError('复制失败，请检查系统剪贴板权限');
+        setError(t('复制失败，请检查系统剪贴板权限', 'Copy failed. Check system clipboard permissions.'));
       }
     }
   }
@@ -963,12 +1048,12 @@ export function App() {
       await client.clearClipboard().catch(() => null);
     }
     await navigator.clipboard.writeText('').catch(() => null);
-    notify('已清空剪贴板');
+    notify(t('已清空剪贴板', 'Clipboard cleared'));
   }
 
   async function handleUnlock() {
     if (!masterPass && !unlockKeyfile.trim()) {
-      setError('请输入主密码或选择密钥文件');
+      setError(t('请输入主密码或选择密钥文件', 'Enter a master password or choose a keyfile'));
       return;
     }
     setUnlocking(true);
@@ -977,9 +1062,17 @@ export function App() {
       await client.unlock(masterPass || null, unlockKeyfile.trim() || null, true, unlockReadOnly);
       setMasterPass('');
       await refresh();
-      notify(unlockReadOnly ? '已只读打开数据库' : '数据库已解锁');
+      notify(
+        unlockReadOnly
+          ? t('已只读打开数据库', 'Vault opened in read-only mode')
+          : t('数据库已解锁', 'Vault unlocked')
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : '解锁失败，请核对主密码或密钥文件');
+      setError(
+        err instanceof Error
+          ? err.message
+          : t('解锁失败，请核对主密码或密钥文件', 'Unlock failed. Verify your master password or keyfile.')
+      );
     } finally {
       setUnlocking(false);
     }
@@ -991,9 +1084,17 @@ export function App() {
     try {
       await client.quickUnlock(slotId, undefined, unlockReadOnly);
       await refresh();
-      notify(unlockReadOnly ? '已只读打开数据库' : '生物识别解锁成功');
+      notify(
+        unlockReadOnly
+          ? t('已只读打开数据库', 'Vault opened in read-only mode')
+          : t('生物识别解锁成功', 'Unlocked with biometrics')
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : '快速解锁失败，请使用主密码');
+      setError(
+        err instanceof Error
+          ? err.message
+          : t('快速解锁失败，请使用主密码', 'Quick unlock failed. Use your master password.')
+      );
     } finally {
       setUnlocking(false);
     }
@@ -1004,7 +1105,7 @@ export function App() {
       return;
     }
     if (!form.title.trim()) {
-      setError('请填写条目标题');
+      setError(t('请填写条目标题', 'Entry title is required'));
       return;
     }
     const tags = form.tagsText
@@ -1045,9 +1146,9 @@ export function App() {
       await refresh();
       setSelectedUuid(saved.uuid);
       setDetail(saved);
-      notify(editorMode === 'edit' ? '已更新' : '已新建');
+      notify(editorMode === 'edit' ? t('已更新', 'Updated') : t('已新建', 'Created'));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存条目失败');
+      setError(err instanceof Error ? err.message : t('保存条目失败', 'Failed to save entry'));
     }
   }
 
@@ -1061,9 +1162,9 @@ export function App() {
       setDetail(null);
       setEditorMode('view');
       await refresh();
-      notify(permanent ? '已永久删除条目' : '已移入回收站');
+      notify(permanent ? t('已永久删除条目', 'Entry permanently deleted') : t('已移入回收站', 'Moved to Trash'));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '删除失败');
+      setError(err instanceof Error ? err.message : t('删除失败', 'Failed to delete entry'));
     }
   }
 
@@ -1087,9 +1188,9 @@ export function App() {
       }
       await refresh();
       setNav(`group:${created.uuid}`);
-      notify(`已新建分组「${name}」`);
+      notify(t(`已新建分组「${name}」`, `Created group "${name}"`));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '新建分组失败');
+      setError(err instanceof Error ? err.message : t('新建分组失败', 'Failed to create group'));
     }
   }
 
@@ -1098,18 +1199,21 @@ export function App() {
       const report = await client.runSync();
       await refresh();
       if (report.action === 'up_to_date') {
-        notify('已是最新');
+        notify(t('已是最新', 'Already up to date'));
       } else if (report.action === 'uploaded') {
-        notify('已上传至远端');
+        notify(t('已上传至远端', 'Uploaded to remote'));
       } else if (report.action === 'downloaded') {
-        notify('已从远端更新');
+        notify(t('已从远端更新', 'Updated from remote'));
       } else {
         notify(
-          `同步完成：新增 ${report.entries_added}，更新 ${report.entries_updated}，删除 ${report.entries_deleted}`
+          t(
+            `同步完成：新增 ${report.entries_added}，更新 ${report.entries_updated}，删除 ${report.entries_deleted}`,
+            `Sync complete: ${report.entries_added} added, ${report.entries_updated} updated, ${report.entries_deleted} deleted`
+          )
         );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '合并同步失败');
+      setError(err instanceof Error ? err.message : t('合并同步失败', 'Sync failed'));
     }
   }
 
@@ -1124,7 +1228,7 @@ export function App() {
       setForm((prev) => ({ ...prev, password: res.value }));
       setShowFormPassword(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '生成密码失败');
+      setError(err instanceof Error ? err.message : t('生成密码失败', 'Failed to generate password'));
     }
   }
 
@@ -1132,12 +1236,16 @@ export function App() {
     try {
       const full = await client.getEntry(entry.uuid);
       if (full.password) {
-        await handleCopy(full.password, `已复制「${entry.title}」密码`, true);
+        await handleCopy(
+          full.password,
+          t(`已复制「${entry.title}」密码`, `Copied password for "${entry.title}"`),
+          true
+        );
       }
       setQuickPickOpen(false);
       setSelectedUuid(entry.uuid);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取条目失败');
+      setError(err instanceof Error ? err.message : t('读取条目失败', 'Failed to load entry'));
     }
   }
 
@@ -1152,6 +1260,8 @@ export function App() {
       } else {
         setSettings(next);
       }
+      setPref(normalizeLanguagePref(next.language));
+      onSyncLocale(next.language);
       setShortcutConflict(null);
       if (token) {
         const updated = await client
@@ -1167,11 +1277,16 @@ export function App() {
           setStatus(updated);
         }
       }
-      notify('设置已保存并立即生效');
+      notify(t('设置已保存并立即生效', 'Settings saved and applied'));
     } catch (err) {
-      const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '保存设置失败';
+      const msg =
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : t('保存设置失败', 'Failed to save settings');
       setError(msg);
-      if (msg.includes('快捷键')) {
+      if (msg.includes('快捷键') || msg.toLowerCase().includes('shortcut')) {
         setShortcutConflict(msg);
       }
     }
@@ -1180,7 +1295,11 @@ export function App() {
   async function handleToggleBrowser(browserId: string, enabled: boolean, extId?: string) {
     if (!tauriInvoke) {
       setBrowsers((prev) => prev.map((b) => (b.id === browserId ? { ...b, enabled } : b)));
-      notify(enabled ? `已启用 ${browserId} 集成` : `已停用 ${browserId} 集成`);
+      notify(
+        enabled
+          ? t(`已启用 ${browserId} 集成`, `Enabled ${browserId} integration`)
+          : t(`已停用 ${browserId} 集成`, `Disabled ${browserId} integration`)
+      );
       return;
     }
     try {
@@ -1190,23 +1309,32 @@ export function App() {
         extensionId: extId ?? null
       });
       setBrowsers(updated);
-      notify(enabled ? `已启用 ${browserId}` : `已停用 ${browserId}`);
+      notify(
+        enabled
+          ? t(`已启用 ${browserId}`, `Enabled ${browserId}`)
+          : t(`已停用 ${browserId}`, `Disabled ${browserId}`)
+      );
     } catch (err) {
-      setError(typeof err === 'string' ? err : '配置浏览器集成失败');
+      setError(typeof err === 'string' ? err : t('配置浏览器集成失败', 'Failed to configure browser integration'));
     }
   }
 
   async function handleInstallCli() {
     if (!tauriInvoke) {
-      notify('桌面安装包内支持一键安装 wirepass CLI');
+      notify(
+        t(
+          '桌面安装包内支持一键安装 wirepass CLI',
+          'One-click wirepass CLI install is available in the desktop app'
+        )
+      );
       return;
     }
     try {
       const updated = await tauriInvoke<CliAndSkillStatus>('install_cli_to_path');
       setCliStatus(updated);
-      notify(`已安装 CLI 到 ${updated.cli_path}`);
+      notify(t(`已安装 CLI 到 ${updated.cli_path}`, `Installed CLI to ${updated.cli_path}`));
     } catch (err) {
-      setError(typeof err === 'string' ? err : '安装 CLI 失败');
+      setError(typeof err === 'string' ? err : t('安装 CLI 失败', 'Failed to install CLI'));
     }
   }
 
@@ -1217,23 +1345,33 @@ export function App() {
     try {
       const updated = await tauriInvoke<CliAndSkillStatus>('uninstall_cli');
       setCliStatus(updated);
-      notify('已卸载 wirepass CLI 符号链接');
+      notify(t('已卸载 wirepass CLI 符号链接', 'Uninstalled wirepass CLI symlink'));
     } catch (err) {
-      setError(typeof err === 'string' ? err : '卸载 CLI 失败');
+      setError(typeof err === 'string' ? err : t('卸载 CLI 失败', 'Failed to uninstall CLI'));
     }
   }
 
   async function handleInstallSkill() {
     if (!tauriInvoke) {
-      notify('桌面安装包内支持一键安装 AI Skill');
+      notify(
+        t(
+          '桌面安装包内支持一键安装 AI Skill',
+          'One-click AI Skill install is available in the desktop app'
+        )
+      );
       return;
     }
     try {
       const updated = await tauriInvoke<CliAndSkillStatus>('install_ai_skill');
       setCliStatus(updated);
-      notify(`已安装技能至 ${updated.skill_paths.length} 个目录`);
+      notify(
+        t(
+          `已安装技能至 ${updated.skill_paths.length} 个目录`,
+          `Installed skill to ${updated.skill_paths.length} directories`
+        )
+      );
     } catch (err) {
-      setError(typeof err === 'string' ? err : '安装 AI Skill 失败');
+      setError(typeof err === 'string' ? err : t('安装 AI Skill 失败', 'Failed to install AI Skill'));
     }
   }
 
@@ -1254,6 +1392,8 @@ export function App() {
     setKeyfilePath(res.keyfile_path);
     setUnlockKeyfile(res.keyfile_path ?? '');
     setSshAgentSocket(res.ssh_agent_socket);
+    setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+    onSyncLocale(res.settings.language, res.system_locale ?? undefined);
     setCanDismissWizard(true);
     void refreshIntegrations();
   }
@@ -1282,6 +1422,8 @@ export function App() {
     setKeyfilePath(res.keyfile_path);
     setUnlockKeyfile(res.keyfile_path ?? '');
     setSshAgentSocket(res.ssh_agent_socket);
+    setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+    onSyncLocale(res.settings.language, res.system_locale ?? undefined);
     setCanDismissWizard(true);
     void refreshIntegrations();
   }
@@ -1293,7 +1435,7 @@ export function App() {
           <div className="unlock-icon">
             <ShieldIcon size={24} />
           </div>
-          <h2>正在启动 WirePass…</h2>
+          <h2>{t('正在启动 WirePass…', 'Starting WirePass…')}</h2>
         </div>
       </div>
     );
@@ -1361,7 +1503,7 @@ export function App() {
             <button
               type="button"
               className="tree-toggle"
-              aria-label={expanded ? `折叠 ${node.name}` : `展开 ${node.name}`}
+              aria-label={expanded ? t(`折叠 ${node.name}`, `Collapse ${node.name}`) : t(`展开 ${node.name}`, `Expand ${node.name}`)}
               onClick={() => toggleGroupExpanded(node.uuid)}
             >
               {expanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
@@ -1391,7 +1533,7 @@ export function App() {
   return (
     <div className="app-frame">
     <div className="app-shell">
-      <aside className="sidebar" aria-label="主导航">
+      <aside className="sidebar" aria-label={t('主导航', 'Main navigation')}>
         <div className="sidebar-brand">
           <span className="brand-badge">
             <ShieldIcon size={18} />
@@ -1400,7 +1542,13 @@ export function App() {
             <span className="brand-name">WirePass</span>
             <span className={`state-line ${status && !status.locked ? 'ok' : ''}`}>
               <span className="state-dot" />
-              {status ? (status.locked ? '已锁定' : status.read_only ? '已解锁 · 只读' : '已解锁') : '未连接'}
+              {status
+                ? status.locked
+                  ? t('已锁定', 'Locked')
+                  : status.read_only
+                    ? t('已解锁 · 只读', 'Unlocked · Read-only')
+                    : t('已解锁', 'Unlocked')
+                : t('未连接', 'Disconnected')}
             </span>
           </div>
         </div>
@@ -1416,7 +1564,7 @@ export function App() {
               }}
             >
               <LayersIcon size={15} />
-              <span className="nav-label">全部条目</span>
+              <span className="nav-label">{t('所有条目', 'All Items')}</span>
               <span className="nav-count">{counts.active}</span>
             </button>
             <button
@@ -1428,7 +1576,7 @@ export function App() {
               }}
             >
               <BotIcon size={15} className="tint-agent" />
-              <span className="nav-label">AI 可调用</span>
+              <span className="nav-label">{t('AI 授权', 'AI Access')}</span>
               <span className="nav-count">{counts.ai}</span>
             </button>
             <button
@@ -1440,7 +1588,7 @@ export function App() {
               }}
             >
               <TrashIcon size={15} />
-              <span className="nav-label">回收站</span>
+              <span className="nav-label">{t('回收站', 'Trash')}</span>
               <span className="nav-count">{counts.trash}</span>
             </button>
           </div>
@@ -1456,13 +1604,13 @@ export function App() {
                     style={{ textDecoration: 'none', fontWeight: 600, fontSize: '11px' }}
                     onClick={() => openFolder(groupRoot.uuid)}
                   >
-                    分组
+                    {t('分组', 'Groups')}
                   </button>
                   {!isReadOnly && (
                     <button
                       type="button"
                       className="group-add-btn"
-                      aria-label="新建分组"
+                      aria-label={t('新建分组', 'New group')}
                       onClick={() => setAddingGroup((v) => !v)}
                     >
                       <PlusIcon size={13} />
@@ -1473,7 +1621,7 @@ export function App() {
                   <div className="inline-group-add">
                     <input
                       className="input"
-                      placeholder="分组名称"
+                      placeholder={t('分组名称', 'Group name')}
                       value={newGroupName}
                       onChange={(e) => setNewGroupName(e.target.value)}
                       onKeyDown={(e) => {
@@ -1506,7 +1654,7 @@ export function App() {
               onClick={() => setNav('biometrics')}
             >
               <FingerprintIcon size={15} />
-              <span className="nav-label">指纹与租约</span>
+              <span className="nav-label">{t('指纹设备', 'Biometrics')}</span>
               <span className="nav-count">{bioDevices.length}</span>
             </button>
             <button
@@ -1515,7 +1663,7 @@ export function App() {
               onClick={() => setNav('audit')}
             >
               <ListIcon size={15} />
-              <span className="nav-label">安全日志</span>
+              <span className="nav-label">{t('审计日志', 'Audit Log')}</span>
               <span className="nav-count">{auditEvents.length}</span>
             </button>
             <button
@@ -1524,7 +1672,7 @@ export function App() {
               onClick={() => setNav('settings')}
             >
               <SettingsIcon size={15} />
-              <span className="nav-label">设置</span>
+              <span className="nav-label">{t('设置', 'Settings')}</span>
             </button>
           </div>
         </nav>
@@ -1533,7 +1681,7 @@ export function App() {
           {status && !status.locked ? (
             <div className="lock-split" ref={lockMenuRef}>
               {lockMenuOpen && (
-                <div className="lock-menu" role="menu" aria-label="锁定选项">
+                <div className="lock-menu" role="menu" aria-label={t('锁定选项', 'Lock options')}>
                   <button
                     type="button"
                     role="menuitem"
@@ -1543,8 +1691,8 @@ export function App() {
                       void handleLock(false);
                     }}
                   >
-                    <span>锁定全部</span>
-                    <span className="lock-menu-tag">清空 SSH</span>
+                    <span>{t('锁定全部', 'Lock All')}</span>
+                    <span className="lock-menu-tag">{t('清空 SSH', 'Clear SSH')}</span>
                   </button>
                   <button
                     type="button"
@@ -1555,8 +1703,8 @@ export function App() {
                       void handleLock(true);
                     }}
                   >
-                    <span>仅锁数据库</span>
-                    <span className="lock-menu-tag">保留 SSH</span>
+                    <span>{t('仅锁数据库', 'Lock Vault Only')}</span>
+                    <span className="lock-menu-tag">{t('保留 SSH', 'Keep SSH')}</span>
                   </button>
                   {status.ssh_loaded_keys > 0 && (
                     <>
@@ -1570,7 +1718,7 @@ export function App() {
                           void handleClearSshKeys();
                         }}
                       >
-                        <span>仅清理 SSH</span>
+                        <span>{t('仅清理 SSH', 'Clear SSH Keys')}</span>
                         <span className="lock-menu-tag mono">{status.ssh_loaded_keys}</span>
                       </button>
                     </>
@@ -1586,12 +1734,16 @@ export function App() {
                 }}
               >
                 <LockIcon size={13} />
-                <span>{settings.ssh_agent_clear_on_lock ? '锁定全部' : '仅锁库'}</span>
+                <span>
+                  {settings.ssh_agent_clear_on_lock
+                    ? t('锁定全部', 'Lock All')
+                    : t('仅锁数据库', 'Lock Vault Only')}
+                </span>
               </button>
               <button
                 type="button"
                 className="foot-btn danger split-caret"
-                aria-label="选择锁定范围"
+                aria-label={t('选择锁定范围', 'Choose lock scope')}
                 aria-haspopup="menu"
                 aria-expanded={lockMenuOpen}
                 onClick={() => setLockMenuOpen((v) => !v)}
@@ -1609,13 +1761,13 @@ export function App() {
               }}
             >
               <CompassIcon size={13} />
-              <span>切换库</span>
+              <span>{t('切换库', 'Switch Vault')}</span>
             </button>
           )}
           <button
             type="button"
             className="foot-btn icon-only"
-            aria-label="应用设置"
+            aria-label={t('应用设置', 'Application settings')}
             onClick={() => setNav('settings')}
           >
             <SettingsIcon size={14} />
@@ -1630,7 +1782,7 @@ export function App() {
             <button
               type="button"
               className="banner-close"
-              aria-label="关闭错误提示"
+              aria-label={t('关闭错误提示', 'Dismiss error')}
               onClick={() => setError(null)}
             >
               ×
@@ -1667,17 +1819,22 @@ export function App() {
                   intervalMins
                 }).catch(() => null);
               }
-              notify('多云备份设置已保存');
+              notify(t('多云备份设置已保存', 'Multi-cloud backup settings saved'));
             }}
             onRunBackup={async () => {
               const report = await client.runBackup();
               await refresh();
               if (report.copied > 0) {
-                notify(`已备份至 ${report.copied} 个目录`);
+                notify(t(`已备份至 ${report.copied} 个目录`, `Backed up to ${report.copied} folders`));
               } else if (report.failed > 0) {
-                notify(`备份异常：${report.failed} 个目录失败`);
+                notify(
+                  t(
+                    `备份异常：${report.failed} 个目录失败`,
+                    `Backup issue: ${report.failed} folders failed`
+                  )
+                );
               } else {
-                notify('备份已是最新，无变更');
+                notify(t('备份已是最新，无变更', 'Backups are already up to date'));
               }
               return report;
             }}
@@ -1691,12 +1848,12 @@ export function App() {
             onResetCircuit={async () => {
               await client.updateConfig({ reset_circuit: true });
               await refresh();
-              notify('已解除浏览器熔断状态');
+              notify(t('已解除浏览器熔断状态', 'Browser circuit breaker reset'));
             }}
             onClearQuickUnlock={async () => {
               await client.clearQuickUnlock();
               await refresh();
-              notify('已清除快速解锁缓存');
+              notify(t('已清除快速解锁缓存', 'Quick unlock cache cleared'));
             }}
             onClearSshKeys={handleClearSshKeys}
             onSaveSync={async (target: SyncTarget) => {
@@ -1705,7 +1862,7 @@ export function App() {
               if (tauriInvoke) {
                 await tauriInvoke('save_sync_target_pref', { target }).catch(() => null);
               }
-              notify('同步配置已保存');
+              notify(t('同步配置已保存', 'Sync settings saved'));
             }}
             onTestSync={(target: SyncTarget) => client.testSyncConnection(target)}
             onRunSync={async () => {
@@ -1738,7 +1895,7 @@ export function App() {
             onSaveConnection={(url, tok) => {
               setDaemonUrl(url);
               setToken(tok);
-              notify('已更新本地服务连接');
+              notify(t('已更新本地服务连接', 'Local service connection updated'));
             }}
             onOpenWizard={() => {
               setCanDismissWizard(true);
@@ -1749,12 +1906,12 @@ export function App() {
         )}
 
         {nav === 'biometrics' && (
-          <section className="page-grid" aria-label="指纹设备与 AI 租约">
+          <section className="page-grid" aria-label={t('指纹设备与 AI 租约', 'Biometric devices and AI leases')}>
             <div className="panel">
               <div className="section-head">
                 <div className="title-with-icon">
                   <FingerprintIcon size={16} />
-                  <h2>生物识别设备</h2>
+                  <h2>{t('生物识别设备', 'Biometric Devices')}</h2>
                 </div>
                 <button
                   type="button"
@@ -1762,12 +1919,14 @@ export function App() {
                   onClick={() => void refresh()}
                 >
                   <RefreshIcon size={13} />
-                  <span>刷新</span>
+                  <span>{t('刷新', 'Refresh')}</span>
                 </button>
               </div>
               <div className="card-list">
                 {bioDevices.length === 0 ? (
-                  <div className="empty-box">未检测到内置或外部指纹设备</div>
+                  <div className="empty-box">
+                    {t('未检测到内置或外部指纹设备', 'No built-in or external biometric devices detected')}
+                  </div>
                 ) : (
                   bioDevices.map((d) => (
                     <div key={d.id} className="device-card">
@@ -1788,7 +1947,7 @@ export function App() {
               {status && status.quick_unlock_slots.length > 0 && (
                 <>
                   <div className="section-head">
-                    <h3>快速解锁会话</h3>
+                    <h3>{t('快速解锁会话', 'Quick Unlock Sessions')}</h3>
                     <button
                       type="button"
                       className="btn danger-ghost compact-btn"
@@ -1796,10 +1955,10 @@ export function App() {
                         void client
                           .clearQuickUnlock()
                           .then(() => refresh())
-                          .then(() => notify('已清除快速解锁缓存'))
+                          .then(() => notify(t('已清除快速解锁缓存', 'Quick unlock cache cleared')))
                       }
                     >
-                      清除全部
+                      {t('清除全部', 'Clear All')}
                     </button>
                   </div>
                   <div className="card-list">
@@ -1810,7 +1969,9 @@ export function App() {
                           <span className="entry-sub mono">{slot.provider}</span>
                         </div>
                         <span className="badge ok">
-                          {slot.hardware_bound ? '硬件绑定' : '系统生物识别'}
+                          {slot.hardware_bound
+                            ? t('硬件绑定', 'Hardware-bound')
+                            : t('系统生物识别', 'System Biometrics')}
                         </span>
                       </div>
                     ))}
@@ -1823,20 +1984,23 @@ export function App() {
               <div className="section-head">
                 <div className="title-with-icon">
                   <BotIcon size={16} />
-                  <h2>活跃 AI CLI 租约</h2>
+                  <h2>{t('活跃 AI CLI 租约', 'Active AI CLI Leases')}</h2>
                 </div>
                 <span className="badge">{leases.length}</span>
               </div>
               <div className="card-list">
                 {leases.length === 0 ? (
-                  <div className="empty-box">当前无活跃 CLI 租约</div>
+                  <div className="empty-box">{t('当前无活跃 CLI 租约', 'No active CLI leases')}</div>
                 ) : (
                   leases.map((lease) => (
                     <div key={lease.lease_id} className="device-card">
                       <div className="entry-text">
                         <span className="entry-title">{lease.caller}</span>
                         <span className="entry-sub mono">
-                          剩余 {lease.remaining_uses} 次 · 截止 {lease.expires_at}
+                          {t(
+                            `剩余 ${lease.remaining_uses} 次 · 截止 ${formatDateTime(lease.expires_at, locale)}`,
+                            `${lease.remaining_uses} uses left · Expires ${formatDateTime(lease.expires_at, locale)}`
+                          )}
                         </span>
                       </div>
                       <button
@@ -1846,10 +2010,10 @@ export function App() {
                           void client
                             .revokeLease(lease.lease_id)
                             .then(() => refresh())
-                            .then(() => notify('已吊销租约'))
+                            .then(() => notify(t('已吊销租约', 'Lease revoked')))
                         }
                       >
-                        吊销
+                        {t('吊销', 'Revoke')}
                       </button>
                     </div>
                   ))
@@ -1860,12 +2024,12 @@ export function App() {
         )}
 
         {nav === 'audit' && (
-          <section className="page-single" aria-label="防篡改安全日志">
+          <section className="page-single" aria-label={t('审计日志', 'Audit log')}>
             <div className="panel">
               <div className="section-head">
                 <div className="title-with-icon">
                   <ListIcon size={16} />
-                  <h2>安全日志</h2>
+                  <h2>{t('审计日志', 'Audit Log')}</h2>
                 </div>
                 <button
                   type="button"
@@ -1873,27 +2037,27 @@ export function App() {
                   onClick={() => void refresh()}
                 >
                   <RefreshIcon size={13} />
-                  <span>刷新</span>
+                  <span>{t('刷新', 'Refresh')}</span>
                 </button>
               </div>
               <div className="card-list">
                 {auditEvents.length === 0 ? (
-                  <div className="empty-box">暂无安全日志</div>
+                  <div className="empty-box">{t('暂无审计日志', 'No audit events yet')}</div>
                 ) : (
                   [...auditEvents].reverse().map((ev) => (
                     <div key={ev.seq} className="device-card">
                       <div className="entry-text">
                         <span className="entry-title">
-                          #{ev.seq} · {ACTION_LABELS[ev.action] ?? ev.action}
+                          #{ev.seq} · {getActionLabel(ev.action, t)}
                         </span>
                         <span className="entry-sub mono">
-                          {ev.timestamp} · {ev.actor} · {ev.target}
+                          {formatDateTime(ev.timestamp, locale)} · {ev.actor} · {ev.target}
                         </span>
                       </div>
                       <span
                         className={`badge ${ev.outcome === 'allow' || ev.outcome === 'ok' ? 'ok' : 'danger'}`}
                       >
-                        {ev.outcome}
+                        {getOutcomeLabel(ev.outcome, t)}
                       </span>
                     </div>
                   ))
@@ -1904,7 +2068,7 @@ export function App() {
         )}
 
         {isVaultView && (!status || status.locked) && (
-          <section className="center-stage" aria-label="解锁数据库">
+          <section className="center-stage" aria-label={t('解锁数据库', 'Unlock vault')}>
             <div className="unlock-box">
               <div className="unlock-icon">
                 <LockIcon size={24} />
@@ -1922,7 +2086,9 @@ export function App() {
                       onClick={() => void handleQuickUnlock(slot.slot_id)}
                     >
                       <FingerprintIcon size={16} />
-                      <span>生物识别快速解锁 · {slot.label}</span>
+                      <span>
+                        {t(`生物识别快速解锁 · ${slot.label}`, `Biometric Quick Unlock · ${slot.label}`)}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -1931,14 +2097,14 @@ export function App() {
               <div className="form-grid full">
                 <div className="field-group">
                   <label className="field-label" htmlFor="unlock-pass">
-                    主密码
+                    {t('主密码', 'Master Password')}
                   </label>
                   <div className="input-row">
                     <input
                       id="unlock-pass"
                       className="input"
                       type={showMasterPass ? 'text' : 'password'}
-                      placeholder="输入主密码"
+                      placeholder={t('输入主密码', 'Enter master password')}
                       value={masterPass}
                       onChange={(e) => setMasterPass(e.target.value)}
                       onKeyDown={(e) => {
@@ -1950,7 +2116,11 @@ export function App() {
                     <button
                       type="button"
                       className="btn ghost icon-only"
-                      aria-label={showMasterPass ? '隐藏主密码' : '显示主密码'}
+                      aria-label={
+                        showMasterPass
+                          ? t('隐藏主密码', 'Hide master password')
+                          : t('显示主密码', 'Show master password')
+                      }
                       onClick={() => setShowMasterPass((v) => !v)}
                     >
                       {showMasterPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
@@ -1961,13 +2131,13 @@ export function App() {
                 {(unlockKeyfile || isTauri) && (
                   <div className="field-group">
                     <label className="field-label" htmlFor="unlock-kf">
-                      密钥文件
+                      {t('密钥文件', 'Keyfile')}
                     </label>
                     <div className="input-row">
                       <input
                         id="unlock-kf"
                         className="input mono"
-                        placeholder="留空则不使用"
+                        placeholder={t('留空则不使用', 'Leave empty if not used')}
                         value={unlockKeyfile}
                         onChange={(e) => setUnlockKeyfile(e.target.value)}
                       />
@@ -1981,7 +2151,7 @@ export function App() {
                             })
                           }
                         >
-                          选择
+                          {t('选择', 'Browse')}
                         </button>
                       )}
                     </div>
@@ -1994,7 +2164,7 @@ export function App() {
                     checked={unlockReadOnly}
                     onChange={(e) => setUnlockReadOnly(e.target.checked)}
                   />
-                  <span>只读打开</span>
+                  <span>{t('只读打开', 'Open read-only')}</span>
                 </label>
 
                 <button
@@ -2004,7 +2174,7 @@ export function App() {
                   onClick={() => void handleUnlock()}
                 >
                   <KeyIcon size={15} />
-                  <span>{unlocking ? '正在解锁…' : '解锁'}</span>
+                  <span>{unlocking ? t('正在解锁…', 'Unlocking…') : t('解锁', 'Unlock')}</span>
                 </button>
               </div>
 
@@ -2016,7 +2186,7 @@ export function App() {
                   setShowWizard(true);
                 }}
               >
-                切换或新建数据库
+                {t('切换或新建数据库', 'Switch or create vault')}
               </button>
             </div>
           </section>
@@ -2024,14 +2194,14 @@ export function App() {
 
         {isVaultView && status && !status.locked && (
           <div className="vault-columns">
-            <section className="list-column" aria-label="密码条目列表">
+            <section className="list-column" aria-label={t('密码条目列表', 'Entry list')}>
               <div className="list-toolbar">
                 <div className="search-wrap">
                   <SearchIcon size={14} className="search-ico" />
                   <input
                     className="search-input"
-                    aria-label="搜索密码条目"
-                    placeholder="搜索"
+                    aria-label={t('搜索密码条目', 'Search entries')}
+                    placeholder={t('搜索', 'Search')}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
@@ -2050,8 +2220,8 @@ export function App() {
                   <button
                     type="button"
                     className="btn ghost icon-only"
-                    aria-label="立即同步"
-                    title="立即同步"
+                    aria-label={t('立即同步', 'Sync now')}
+                    title={t('立即同步', 'Sync now')}
                     onClick={() => void handleMergeExternal()}
                   >
                     <RefreshIcon size={14} />
@@ -2061,8 +2231,8 @@ export function App() {
                   <button
                     type="button"
                     className="btn primary icon-only"
-                    aria-label="新建条目"
-                    title="新建条目"
+                    aria-label={t('新建条目', 'New entry')}
+                    title={t('新建条目', 'New entry')}
                     onClick={openCreateForm}
                   >
                     <PlusIcon size={15} />
@@ -2075,7 +2245,7 @@ export function App() {
                   <button
                     type="button"
                     className="group-add-btn"
-                    aria-label="返回上一级"
+                    aria-label={t('返回上一级', 'Back to parent group')}
                     onClick={() => openFolder(parentGroupUuid)}
                   >
                     <ArrowLeftIcon size={14} />
@@ -2088,7 +2258,11 @@ export function App() {
                 {currentChildFolders.length === 0 && visibleEntries.length === 0 ? (
                   <div className="empty-list">
                     <KeyIcon size={24} className="muted-ico" />
-                    <span>{isSearching ? '没有匹配结果' : '当前文件夹为空'}</span>
+                    <span>
+                      {isSearching
+                        ? t('没有匹配结果', 'No matching entries')
+                        : t('当前文件夹为空', 'This folder is empty')}
+                    </span>
                     {nav !== 'trash' && !isReadOnly && !isSearching && (
                       <button
                         type="button"
@@ -2096,7 +2270,7 @@ export function App() {
                         onClick={openCreateForm}
                       >
                         <PlusIcon size={13} />
-                        <span>新建条目</span>
+                        <span>{t('新建条目', 'New Entry')}</span>
                       </button>
                     )}
                   </div>
@@ -2160,18 +2334,18 @@ export function App() {
               </div>
             </section>
 
-            <section className="detail-column" aria-label="条目详情与编辑">
+            <section className="detail-column" aria-label={t('条目详情与编辑', 'Entry details and editor')}>
               {editorMode !== 'view' ? (
                 <div className="detail-scroll">
                   <div className="detail-header">
-                    <h2>{editorMode === 'edit' ? '编辑条目' : '新建条目'}</h2>
+                    <h2>{editorMode === 'edit' ? t('编辑条目', 'Edit Entry') : t('新建条目', 'New Entry')}</h2>
                     <div className="pill-row">
                       <button
                         type="button"
                         className="btn ghost"
                         onClick={() => setEditorMode('view')}
                       >
-                        取消
+                        {t('取消', 'Cancel')}
                       </button>
                       <button
                         type="button"
@@ -2179,7 +2353,7 @@ export function App() {
                         onClick={() => void handleSaveEntry()}
                       >
                         <CheckIcon size={14} />
-                        <span>保存</span>
+                        <span>{t('保存', 'Save')}</span>
                       </button>
                     </div>
                   </div>
@@ -2188,19 +2362,19 @@ export function App() {
                     <div className="two-col">
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-title">
-                          标题
+                          {t('标题', 'Title')}
                         </label>
                         <input
                           id="ed-title"
                           className="input"
-                          placeholder="例如 GitHub / OpenAI"
+                          placeholder={t('例如 GitHub / OpenAI', 'e.g. GitHub / OpenAI')}
                           value={form.title}
                           onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
                         />
                       </div>
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-group">
-                          分组
+                          {t('分组', 'Group')}
                         </label>
                         <select
                           id="ed-group"
@@ -2213,7 +2387,7 @@ export function App() {
                           )}
                           {flatGroups.map((g) => (
                             <option key={g.uuid} value={g.uuid}>
-                              {'　'.repeat(g.depth)}
+                              {'\u00a0\u00a0'.repeat(g.depth)}
                               {g.name}
                             </option>
                           ))}
@@ -2223,7 +2397,7 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-user">
-                        账号
+                        {t('账号', 'Username')}
                       </label>
                       <input
                         id="ed-user"
@@ -2235,7 +2409,7 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-pass">
-                        密码
+                        {t('密码', 'Password')}
                       </label>
                       <div className="input-row">
                         <input
@@ -2248,7 +2422,11 @@ export function App() {
                         <button
                           type="button"
                           className="btn ghost icon-only"
-                          aria-label={showFormPassword ? '隐藏密码' : '显示密码'}
+                          aria-label={
+                            showFormPassword
+                              ? t('隐藏密码', 'Hide password')
+                              : t('显示密码', 'Show password')
+                          }
                           onClick={() => setShowFormPassword((v) => !v)}
                         >
                           {showFormPassword ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
@@ -2258,14 +2436,14 @@ export function App() {
                           className="btn ghost compact-btn"
                           onClick={() => void handleGenerateIntoForm('password')}
                         >
-                          随机密码
+                          {t('随机密码', 'Random')}
                         </button>
                         <button
                           type="button"
                           className="btn ghost compact-btn"
                           onClick={() => void handleGenerateIntoForm('passphrase')}
                         >
-                          词组
+                          {t('词组', 'Passphrase')}
                         </button>
                       </div>
                     </div>
@@ -2273,7 +2451,7 @@ export function App() {
                     <div className="two-col">
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-url">
-                          网址
+                          {t('网址', 'URL')}
                         </label>
                         <input
                           id="ed-url"
@@ -2285,12 +2463,12 @@ export function App() {
                       </div>
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-totp">
-                          动态验证码
+                          {t('动态验证码', 'Authenticator TOTP')}
                         </label>
                         <input
                           id="ed-totp"
                           className="input mono"
-                          placeholder="密钥"
+                          placeholder={t('密钥', 'Secret key')}
                           value={form.totpSecret}
                           onChange={(e) => setForm((f) => ({ ...f, totpSecret: e.target.value }))}
                         />
@@ -2299,12 +2477,12 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-tags">
-                        标签
+                        {t('标签', 'Tags')}
                       </label>
                       <input
                         id="ed-tags"
                         className="input"
-                        placeholder="逗号分隔"
+                        placeholder={t('逗号分隔', 'Comma-separated')}
                         value={form.tagsText}
                         onChange={(e) => setForm((f) => ({ ...f, tagsText: e.target.value }))}
                       />
@@ -2312,7 +2490,7 @@ export function App() {
 
                     <div className="field-group">
                       <label className="field-label" htmlFor="ed-notes">
-                        备注
+                        {t('备注', 'Notes')}
                       </label>
                       <textarea
                         id="ed-notes"
@@ -2325,16 +2503,16 @@ export function App() {
                     <div className="panel">
                       <div className="title-with-icon">
                         <BotIcon size={15} />
-                        <h3>AI 授权</h3>
+                        <h3>{t('AI 授权', 'AI Access')}</h3>
                       </div>
                       <div className="setting-list">
                         <div className="setting-row">
-                          <span className="setting-title">允许 run 注入</span>
+                          <span className="setting-title">{t('允许 run 注入', 'Allow run injection')}</span>
                           <button
                             type="button"
                             role="switch"
                             aria-checked={form.allowRun}
-                            aria-label="允许 wirepass run"
+                            aria-label={t('允许 wirepass run', 'Allow wirepass run')}
                             className={`toggle-switch ${form.allowRun ? 'on' : ''}`}
                             onClick={() => setForm((f) => ({ ...f, allowRun: !f.allowRun }))}
                           >
@@ -2342,12 +2520,12 @@ export function App() {
                           </button>
                         </div>
                         <div className="setting-row">
-                          <span className="setting-title">允许 proxy 注入</span>
+                          <span className="setting-title">{t('允许 proxy 注入', 'Allow proxy injection')}</span>
                           <button
                             type="button"
                             role="switch"
                             aria-checked={form.allowProxy}
-                            aria-label="允许 wirepass proxy"
+                            aria-label={t('允许 wirepass proxy', 'Allow wirepass proxy')}
                             className={`toggle-switch ${form.allowProxy ? 'on' : ''}`}
                             onClick={() => setForm((f) => ({ ...f, allowProxy: !f.allowProxy }))}
                           >
@@ -2355,12 +2533,14 @@ export function App() {
                           </button>
                         </div>
                         <div className="setting-row">
-                          <span className="setting-title">调用前验证生物识别</span>
+                          <span className="setting-title">
+                            {t('调用前验证生物识别', 'Require biometrics before access')}
+                          </span>
                           <button
                             type="button"
                             role="switch"
                             aria-checked={form.requireBiometric}
-                            aria-label="需要生物识别确认"
+                            aria-label={t('需要生物识别确认', 'Require biometric verification')}
                             className={`toggle-switch ${form.requireBiometric ? 'on' : ''}`}
                             onClick={() =>
                               setForm((f) => ({ ...f, requireBiometric: !f.requireBiometric }))
@@ -2374,7 +2554,7 @@ export function App() {
                         <div className="two-col">
                           <div className="field-group">
                             <label className="field-label" htmlFor="ed-hosts">
-                              允许域名
+                              {t('允许域名', 'Allowed Hosts')}
                             </label>
                             <input
                               id="ed-hosts"
@@ -2388,7 +2568,7 @@ export function App() {
                           </div>
                           <div className="field-group">
                             <label className="field-label" htmlFor="ed-header">
-                              注入请求头
+                              {t('注入请求头', 'Inject Header')}
                             </label>
                             <input
                               id="ed-header"
@@ -2407,7 +2587,7 @@ export function App() {
                     <div className="field-group">
                       <div className="section-head">
                         <label className="field-label" htmlFor="ed-ssh">
-                          SSH 私钥
+                          {t('SSH 私钥', 'SSH Private Key')}
                         </label>
                         {isTauri && (
                           <button
@@ -2418,15 +2598,19 @@ export function App() {
                                 .then((pem) => {
                                   if (pem) {
                                     setForm((f) => ({ ...f, sshPrivateKey: pem }));
-                                    notify('已导入 SSH 私钥');
+                                    notify(t('已导入 SSH 私钥', 'SSH private key imported'));
                                   }
                                 })
                                 .catch((err) => {
-                                  setError(typeof err === 'string' ? err : '读取私钥文件失败');
+                                  setError(
+                                    typeof err === 'string'
+                                      ? err
+                                      : t('读取私钥文件失败', 'Failed to read private key file')
+                                  );
                                 })
                             }
                           >
-                            导入文件
+                            {t('导入文件', 'Import File')}
                           </button>
                         )}
                       </div>
@@ -2435,7 +2619,7 @@ export function App() {
                         className="input area mono"
                         placeholder={
                           editorMode === 'edit' && detail?.ssh_private_key_present
-                            ? '留空保留现有 SSH 私钥'
+                            ? t('留空保留现有 SSH 私钥', 'Leave empty to keep existing SSH private key')
                             : '-----BEGIN OPENSSH PRIVATE KEY-----'
                         }
                         value={form.sshPrivateKey}
@@ -2447,7 +2631,11 @@ export function App() {
               ) : !detail ? (
                 <div className="empty-detail">
                   <ShieldIcon size={32} className="muted-ico" />
-                  <span>{isReadOnly ? '选择左侧条目' : '选择左侧条目，或新建一条'}</span>
+                  <span>
+                    {isReadOnly
+                      ? t('选择左侧条目', 'Select an entry on the left')
+                      : t('选择左侧条目，或新建一条', 'Select an entry or create a new one')}
+                  </span>
                 </div>
               ) : (
                 <div className="detail-scroll">
@@ -2466,9 +2654,9 @@ export function App() {
                         <h2>{detail.title}</h2>
                         <div className="pill-row">
                           <span className="badge">{detail.group_path}</span>
-                          {detail.tags.map((t) => (
-                            <span key={t} className="badge">
-                              {t}
+                          {detail.tags.map((tag) => (
+                            <span key={tag} className="badge">
+                              {tag}
                             </span>
                           ))}
                         </div>
@@ -2479,10 +2667,12 @@ export function App() {
                         <button
                           type="button"
                           className="btn primary"
-                          onClick={() => void handleCopy(detail.password, '已复制密码', true)}
+                          onClick={() =>
+                            void handleCopy(detail.password, t('已复制密码', 'Password copied'), true)
+                          }
                         >
                           <CopyIcon size={14} />
-                          <span>复制密码</span>
+                          <span>{t('复制密码', 'Copy Password')}</span>
                         </button>
                       )}
                       {!isReadOnly && (
@@ -2496,12 +2686,16 @@ export function App() {
                               setEditorMode('edit');
                             }}
                           >
-                            编辑
+                            {t('编辑', 'Edit')}
                           </button>
                           <button
                             type="button"
                             className="btn danger-ghost icon-only"
-                            aria-label={nav === 'trash' ? '永久删除条目' : '移入回收站'}
+                            aria-label={
+                              nav === 'trash'
+                                ? t('永久删除条目', 'Delete permanently')
+                                : t('移入回收站', 'Move to Trash')
+                            }
                             onClick={() => void handleDeleteEntry(detail.uuid, nav === 'trash')}
                           >
                             <TrashIcon size={14} />
@@ -2513,13 +2707,15 @@ export function App() {
 
                   <div className="field-card">
                     <div className="field-row">
-                      <span className="kv-k">账号</span>
+                      <span className="kv-k">{t('账号', 'Username')}</span>
                       <span className="field-val mono">{detail.username || '—'}</span>
                       {detail.username && (
                         <button
                           type="button"
                           className="btn ghost compact-btn"
-                          onClick={() => void handleCopy(detail.username, '已复制账号')}
+                          onClick={() =>
+                            void handleCopy(detail.username, t('已复制账号', 'Username copied'))
+                          }
                         >
                           <CopyIcon size={13} />
                         </button>
@@ -2527,7 +2723,7 @@ export function App() {
                     </div>
 
                     <div className="field-row">
-                      <span className="kv-k">密码</span>
+                      <span className="kv-k">{t('密码', 'Password')}</span>
                       <span className="field-val mono">
                         {detail.password ? (
                           <span className="secret-pill">
@@ -2540,7 +2736,11 @@ export function App() {
                           <button
                             type="button"
                             className="btn ghost compact-btn"
-                            aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                            aria-label={
+                              showPassword
+                                ? t('隐藏密码', 'Hide password')
+                                : t('显示密码', 'Show password')
+                            }
                             onClick={() => setShowPassword((v) => !v)}
                           >
                             {showPassword ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
@@ -2548,8 +2748,10 @@ export function App() {
                           <button
                             type="button"
                             className="btn ghost compact-btn"
-                            aria-label="复制密码"
-                            onClick={() => void handleCopy(detail.password, '已复制密码', true)}
+                            aria-label={t('复制密码', 'Copy password')}
+                            onClick={() =>
+                              void handleCopy(detail.password, t('已复制密码', 'Password copied'), true)
+                            }
                           >
                             <CopyIcon size={13} />
                           </button>
@@ -2561,7 +2763,7 @@ export function App() {
 
                     {liveTotp && (
                       <div className="field-row">
-                        <span className="kv-k">验证码</span>
+                        <span className="kv-k">{t('验证码', 'TOTP')}</span>
                         <div className="totp-box">
                           <span className="totp-code mono">{formatTotpCode(liveTotp.code)}</span>
                           <span className="badge ok mono">{liveTotp.remaining}s</span>
@@ -2569,8 +2771,10 @@ export function App() {
                         <button
                           type="button"
                           className="btn ghost compact-btn"
-                          aria-label="复制动态验证码"
-                          onClick={() => void handleCopy(liveTotp.code, '已复制 2FA 验证码', true)}
+                          aria-label={t('复制动态验证码', 'Copy TOTP code')}
+                          onClick={() =>
+                            void handleCopy(liveTotp.code, t('已复制 2FA 验证码', '2FA code copied'), true)
+                          }
                         >
                           <CopyIcon size={13} />
                         </button>
@@ -2579,12 +2783,12 @@ export function App() {
 
                     {detail.url && (
                       <div className="field-row">
-                        <span className="kv-k">网址</span>
+                        <span className="kv-k">{t('网址', 'URL')}</span>
                         <span className="field-val mono">{detail.url}</span>
                         <button
                           type="button"
                           className="btn ghost compact-btn"
-                          onClick={() => void handleCopy(detail.url, '已复制网址')}
+                          onClick={() => void handleCopy(detail.url, t('已复制网址', 'URL copied'))}
                         >
                           <CopyIcon size={13} />
                         </button>
@@ -2592,12 +2796,14 @@ export function App() {
                     )}
 
                     <div className="field-row">
-                      <span className="kv-k">CLI 引用</span>
+                      <span className="kv-k">{t('CLI 引用', 'CLI Reference')}</span>
                       <span className="field-val mono">{detail.reference}</span>
                       <button
                         type="button"
                         className="btn ghost compact-btn"
-                        onClick={() => void handleCopy(detail.reference, '已复制 CLI 引用')}
+                        onClick={() =>
+                          void handleCopy(detail.reference, t('已复制 CLI 引用', 'CLI reference copied'))
+                        }
                       >
                         <CopyIcon size={13} />
                       </button>
@@ -2605,9 +2811,9 @@ export function App() {
 
                     {detail.ssh_private_key_present && (
                       <div className="field-row">
-                        <span className="kv-k">SSH 密钥</span>
+                        <span className="kv-k">{t('SSH 密钥', 'SSH Key')}</span>
                         <span className="field-val">
-                          <span className="badge warn">已配置代理签名</span>
+                          <span className="badge warn">{t('已配置代理签名', 'Agent signing enabled')}</span>
                         </span>
                         <span />
                       </div>
@@ -2615,7 +2821,7 @@ export function App() {
 
                     {detail.notes && (
                       <div className="field-row">
-                        <span className="kv-k">备注</span>
+                        <span className="kv-k">{t('备注', 'Notes')}</span>
                         <span className="field-val">{detail.notes}</span>
                         <span />
                       </div>
@@ -2626,17 +2832,21 @@ export function App() {
                     <div className="panel">
                       <div className="title-with-icon">
                         <BotIcon size={15} />
-                        <h3>AI CLI 授权策略</h3>
+                        <h3>{t('AI CLI 授权策略', 'AI CLI Access Policy')}</h3>
                       </div>
                       <div className="pill-row">
                         {detail.ai_policy.allow_run && (
-                          <span className="badge comp-agent">允许 wirepass run</span>
+                          <span className="badge comp-agent">
+                            {t('允许 wirepass run', 'Allow wirepass run')}
+                          </span>
                         )}
                         {detail.ai_policy.allow_proxy && (
-                          <span className="badge comp-agent">允许 wirepass proxy</span>
+                          <span className="badge comp-agent">
+                            {t('允许 wirepass proxy', 'Allow wirepass proxy')}
+                          </span>
                         )}
                         {detail.ai_policy.require_biometric && (
-                          <span className="badge warn">需生物识别确认</span>
+                          <span className="badge warn">{t('需生物识别确认', 'Biometrics required')}</span>
                         )}
                         {detail.ai_policy.allowed_hosts.map((h) => (
                           <span key={h} className="badge mono">
@@ -2656,7 +2866,7 @@ export function App() {
                           <button
                             type="button"
                             className="btn ghost compact-btn"
-                            onClick={() => void handleCopy(v, `已复制 ${k}`, true)}
+                            onClick={() => void handleCopy(v, t(`已复制 ${k}`, `Copied ${k}`), true)}
                           >
                             <CopyIcon size={13} />
                           </button>
@@ -2668,13 +2878,15 @@ export function App() {
                   {detail.history.length > 0 && (
                     <div className="panel">
                       <div className="section-head">
-                        <h3>历史版本 · {detail.history.length}</h3>
+                        <h3>
+                          {t(`历史版本 · ${detail.history.length}`, `History · ${detail.history.length}`)}
+                        </h3>
                         <button
                           type="button"
                           className="btn ghost compact-btn"
                           onClick={() => setShowHistory((v) => !v)}
                         >
-                          {showHistory ? '收起' : '查看'}
+                          {showHistory ? t('收起', 'Hide') : t('查看', 'Show')}
                         </button>
                       </div>
                       {showHistory && (
@@ -2684,16 +2896,22 @@ export function App() {
                               <div className="entry-text">
                                 <span className="entry-title">{h.title}</span>
                                 <span className="entry-sub mono">
-                                  {h.updated_at} · {h.username || '—'}
+                                  {formatDateTime(h.updated_at, locale)} · {h.username || '—'}
                                 </span>
                               </div>
                               <button
                                 type="button"
                                 className="btn ghost compact-btn"
-                                onClick={() => void handleCopy(h.password, '已复制历史密码', true)}
+                                onClick={() =>
+                                  void handleCopy(
+                                    h.password,
+                                    t('已复制历史密码', 'Previous password copied'),
+                                    true
+                                  )
+                                }
                               >
                                 <CopyIcon size={13} />
-                                <span>复制旧密码</span>
+                                <span>{t('复制旧密码', 'Copy Old Password')}</span>
                               </button>
                             </div>
                           ))}
@@ -2704,7 +2922,12 @@ export function App() {
 
                   <div className="meta-footer mono">
                     <span>UUID: {detail.uuid}</span>
-                    <span>更新: {detail.updated_at}</span>
+                    <span>
+                      {t(
+                        `更新: ${formatDateTime(detail.updated_at, locale)}`,
+                        `Updated: ${formatDateTime(detail.updated_at, locale)}`
+                      )}
+                    </span>
                   </div>
                 </div>
               )}
@@ -2717,7 +2940,7 @@ export function App() {
         <div
           className="modal-backdrop"
           role="dialog"
-          aria-label="快速搜索复制"
+          aria-label={t('快速搜索复制', 'Quick pick')}
           onClick={() => setQuickPickOpen(false)}
         >
           <div className="modal-card quick-pick" onClick={(e) => e.stopPropagation()}>
@@ -2726,7 +2949,7 @@ export function App() {
               <input
                 className="search-input"
                 autoFocus
-                placeholder="搜索并按 Enter 复制密码…"
+                placeholder={t('搜索并按 Enter 复制密码…', 'Search and press Enter to copy password…')}
                 value={quickPickQuery}
                 onChange={(e) => setQuickPickQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -2738,7 +2961,7 @@ export function App() {
             </div>
             <div className="card-list">
               {quickPickResults.length === 0 ? (
-                <div className="empty-box">未找到匹配的密码条目</div>
+                <div className="empty-box">{t('未找到匹配的密码条目', 'No matching entries found')}</div>
               ) : (
                 quickPickResults.map((item) => (
                   <button
@@ -2770,17 +2993,19 @@ export function App() {
 
     </div>
 
-    <footer className="status-bar" aria-label="状态栏">
+    <footer className="status-bar" aria-label={t('状态栏', 'Status bar')}>
       <div className="status-left">
         <span className={`state-line ${status && !status.locked ? 'ok' : ''}`}>
           <span className="state-dot" />
           {dbPath ? basenameOf(dbPath) : 'WirePass'}
         </span>
-        {isReadOnly && <span className="status-pill warn">只读</span>}
+        {isReadOnly && <span className="status-pill warn">{t('只读', 'Read-only')}</span>}
         {status && !status.locked && (
           <>
             <span className="status-sep" />
-            <span>{counts.active} 项</span>
+            <span>
+              {t(`${counts.active} 项`, `${counts.active} ${counts.active === 1 ? 'item' : 'items'}`)}
+            </span>
           </>
         )}
         {status && status.ssh_loaded_keys > 0 && (
@@ -2791,8 +3016,8 @@ export function App() {
               <button
                 type="button"
                 className="clip-clear-btn"
-                aria-label="清理 SSH 密钥"
-                title="清理 SSH 密钥"
+                aria-label={t('清理 SSH 密钥', 'Clear SSH keys')}
+                title={t('清理 SSH 密钥', 'Clear SSH keys')}
                 onClick={() => void handleClearSshKeys()}
               >
                 <XIcon size={10} />
@@ -2817,12 +3042,14 @@ export function App() {
             style={{ cursor: 'pointer' }}
             onClick={() => setNav('settings')}
           >
-            新版本 v{updateInfo.latest_version}
+            {t(`新版本 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)}
           </button>
         )}
         {clipboardTimer && (
-          <div className="clip-meter" aria-label="剪贴板清空倒计时">
-            <span className="clip-label mono">剪贴板 {clipRemainSecs}s</span>
+          <div className="clip-meter" aria-label={t('剪贴板清空倒计时', 'Clipboard clear countdown')}>
+            <span className="clip-label mono">
+              {t(`剪贴板 ${clipRemainSecs}s`, `Clipboard ${clipRemainSecs}s`)}
+            </span>
             <div
               className="clip-progress"
               role="progressbar"
@@ -2835,8 +3062,8 @@ export function App() {
             <button
               type="button"
               className="clip-clear-btn"
-              aria-label="立即清空剪贴板"
-              title="立即清空"
+              aria-label={t('立即清空剪贴板', 'Clear clipboard now')}
+              title={t('立即清空', 'Clear now')}
               onClick={() => void handleClearClipboardNow()}
             >
               <XIcon size={11} />

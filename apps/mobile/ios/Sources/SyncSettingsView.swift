@@ -22,11 +22,11 @@ struct SyncSettingsView: View {
     ]
 
     init(
-        title: String = "远程连接",
+        title: String = L("远程连接", "Remote Connection"),
         initialName: String = "",
         initialConfig: SyncConfig = SyncConfig(),
         showNameField: Bool = false,
-        saveLabel: String = "保存",
+        saveLabel: String = L("保存", "Save"),
         onTest: @escaping (SyncConfig) async -> String,
         onSave: @escaping (String, SyncConfig) async -> String?
     ) {
@@ -48,12 +48,12 @@ struct SyncSettingsView: View {
             Form {
                 if showNameField {
                     Section {
-                        TextField("名称", text: $displayName)
+                        TextField(L("名称", "Name"), text: $displayName)
                     }
                 }
 
                 Section {
-                    Picker("协议", selection: $config.kind) {
+                    Picker(L("协议", "Protocol"), selection: $config.kind) {
                         ForEach(providers, id: \.0) { item in
                             Text(item.1).tag(item.0)
                         }
@@ -63,16 +63,16 @@ struct SyncSettingsView: View {
 
                 if config.kind == "webdav" {
                     Section("WebDAV") {
-                        TextField("地址", text: $config.url)
+                        TextField(L("地址", "URL"), text: $config.url)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        TextField("用户名", text: $config.username)
+                        TextField(L("用户名", "Username"), text: $config.username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        SecureField("密码", text: $config.password)
-                        SecureField("Bearer 令牌", text: $config.bearer_token)
-                        Toggle("允许局域网 HTTP", isOn: $config.allow_insecure_http)
+                        SecureField(L("密码", "Password"), text: $config.password)
+                        SecureField(L("Bearer 令牌", "Bearer Token"), text: $config.bearer_token)
+                        Toggle(L("允许局域网 HTTP", "Allow LAN HTTP"), isOn: $config.allow_insecure_http)
                     }
                 }
 
@@ -86,25 +86,25 @@ struct SyncSettingsView: View {
                             .textInputAutocapitalization(.never)
                         TextField("Bucket", text: $config.bucket)
                             .textInputAutocapitalization(.never)
-                        TextField("对象路径", text: $config.key)
+                        TextField(L("对象路径", "Object Key"), text: $config.key)
                             .textInputAutocapitalization(.never)
                         TextField("Access Key ID", text: $config.access_key_id)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Secret Access Key", text: $config.secret_access_key)
                         Toggle("Path Style", isOn: $config.path_style)
-                        Toggle("允许局域网 HTTP", isOn: $config.allow_insecure_http)
+                        Toggle(L("允许局域网 HTTP", "Allow LAN HTTP"), isOn: $config.allow_insecure_http)
                     }
                 }
 
                 if config.kind == "onedrive" || config.kind == "google_drive" || config.kind == "dropbox" {
-                    Section("连接凭据") {
+                    Section(L("连接凭据", "Credentials")) {
                         if config.kind == "google_drive" {
-                            TextField("文件名", text: $config.file_name)
+                            TextField(L("文件名", "File Name"), text: $config.file_name)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         } else {
-                            TextField("远程路径", text: $config.remote_path)
+                            TextField(L("远程路径", "Remote Path"), text: $config.remote_path)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
@@ -117,7 +117,7 @@ struct SyncSettingsView: View {
                 }
 
                 Section {
-                    Button("测试连接") {
+                    Button(L("测试连接", "Test Connection")) {
                         busy = true
                         statusMessage = ""
                         let snapshot = config
@@ -141,7 +141,7 @@ struct SyncSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(L("取消", "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saveLabel) {

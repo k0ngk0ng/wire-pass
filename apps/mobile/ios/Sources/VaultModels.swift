@@ -1,5 +1,17 @@
 import Foundation
 
+func isChineseSystemLocale(_ preferred: [String] = Locale.preferredLanguages) -> Bool {
+    guard let first = preferred.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !first.isEmpty else {
+        return false
+    }
+    return first == "zh" || first.hasPrefix("zh-") || first.hasPrefix("zh_")
+}
+
+func L(_ zh: String, _ en: String) -> String {
+    isChineseSystemLocale() ? zh : en
+}
+
 struct FfiEnvelope<T: Decodable>: Decodable {
     let ok: Bool
     let data: T?
@@ -21,10 +33,21 @@ struct SavedDatabase: Codable, Identifiable, Hashable {
         sourceKind != "file"
     }
 
+    var displaySourceLabel: String {
+        switch sourceLabel {
+        case "local":
+            return L("本机", "Local")
+        case "file":
+            return L("文件", "File")
+        default:
+            return sourceLabel
+        }
+    }
+
     var iconName: String {
         switch sourceKind {
         case "file":
-            return sourceLabel == "本机" ? "internaldrive.fill" : "folder.fill"
+            return sourceLabel == "local" ? "internaldrive.fill" : "folder.fill"
         case "s3":
             return "externaldrive.connected.to.line.below.fill"
         case "webdav":

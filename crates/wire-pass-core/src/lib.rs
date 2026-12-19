@@ -3,6 +3,7 @@ pub mod error;
 pub mod kdbx;
 pub mod kdbx_model;
 pub mod keyfile;
+pub mod locale;
 pub mod memory;
 pub mod passgen;
 pub mod schema;

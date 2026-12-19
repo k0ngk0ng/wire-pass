@@ -796,33 +796,61 @@ try {
 
       const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
       if (fs.existsSync(chromePath)) {
-        const uiUrl = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}`;
-        const { stdout: dom } = await execFileAsync(
+        const uiUrlZh = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&lang=zh`;
+        const { stdout: domZh } = await execFileAsync(
           chromePath,
-          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', uiUrl],
+          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', uiUrlZh],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(dom.includes('分组'), 'Desktop group tree rendered');
-        assert.ok(dom.includes('设置'), 'Desktop Settings navigation rendered');
-        assert.ok(dom.includes('已解锁'), 'Desktop UI received live unlocked state');
-        assert.ok(dom.includes('日常网站'), 'Desktop UI rendered top-level folder');
-        assert.ok(dom.includes('status-bar'), 'Desktop UI rendered bottom status bar');
-        assert.ok(!dom.includes('KeePassXC'), 'Desktop UI must not mention competitor KeePassXC');
-        assert.ok(!dom.includes('1Password'), 'Desktop UI must not mention competitor 1Password');
-        assert.ok(!dom.includes('（'), 'Desktop UI must not contain full-width parenthetical clutter');
+        assert.ok(domZh.includes('分组'), 'Desktop Chinese group tree rendered');
+        assert.ok(domZh.includes('设置'), 'Desktop Chinese Settings navigation rendered');
+        assert.ok(domZh.includes('已解锁'), 'Desktop Chinese UI received live unlocked state');
+        assert.ok(domZh.includes('日常网站'), 'Desktop UI rendered top-level folder');
+        assert.ok(domZh.includes('status-bar'), 'Desktop UI rendered bottom status bar');
+        assert.ok(!domZh.includes('KeePassXC'), 'Desktop UI must not mention competitor KeePassXC');
+        assert.ok(!domZh.includes('1Password'), 'Desktop UI must not mention competitor 1Password');
+        assert.ok(!domZh.includes('（'), 'Desktop UI must not contain full-width parenthetical clutter');
 
-        const wizardUrl = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&wizard=1`;
-        const { stdout: wizardDom } = await execFileAsync(
+        const uiUrlEn = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&lang=en`;
+        const { stdout: domEn } = await execFileAsync(
           chromePath,
-          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', wizardUrl],
+          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', uiUrlEn],
           { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
         );
-        assert.ok(wizardDom.includes('数据库路径'), 'Wizard step 1 rendered');
-        assert.ok(wizardDom.includes('快捷集成'), 'Wizard step 2 rendered');
-        assert.ok(!wizardDom.includes('KeePassXC'), 'Wizard must not mention KeePassXC');
-        assert.ok(!wizardDom.includes('1Password'), 'Wizard must not mention 1Password');
-        assert.ok(!wizardDom.includes('（'), 'Wizard must not contain redundant parenthetical text');
-        return { corsVerified: true, headlessChromeDomVerified: true, setupWizardVerified: true };
+        assert.ok(domEn.includes('Groups'), 'Desktop English group tree rendered');
+        assert.ok(domEn.includes('Settings'), 'Desktop English Settings navigation rendered');
+        assert.ok(domEn.includes('Unlocked'), 'Desktop English UI received live unlocked state');
+        assert.ok(!domEn.includes('设置'), 'English UI must not leak Chinese nav labels');
+        assert.ok(!domEn.includes('已解锁'), 'English UI must not leak Chinese lock badges');
+
+        const wizardUrlZh = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&wizard=1&lang=zh`;
+        const { stdout: wizardDomZh } = await execFileAsync(
+          chromePath,
+          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', wizardUrlZh],
+          { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
+        );
+        assert.ok(wizardDomZh.includes('数据库路径'), 'Wizard step 1 Chinese rendered');
+        assert.ok(wizardDomZh.includes('快捷集成'), 'Wizard step 2 Chinese rendered');
+        assert.ok(!wizardDomZh.includes('KeePassXC'), 'Wizard must not mention KeePassXC');
+        assert.ok(!wizardDomZh.includes('1Password'), 'Wizard must not mention 1Password');
+        assert.ok(!wizardDomZh.includes('（'), 'Wizard must not contain redundant parenthetical text');
+
+        const wizardUrlEn = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&wizard=1&lang=en`;
+        const { stdout: wizardDomEn } = await execFileAsync(
+          chromePath,
+          ['--headless=new', '--disable-gpu', '--virtual-time-budget=3000', '--dump-dom', wizardUrlEn],
+          { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
+        );
+        assert.ok(wizardDomEn.includes('Database Path'), 'Wizard step 1 English rendered');
+        assert.ok(wizardDomEn.includes('Quick Integrations'), 'Wizard step 2 English rendered');
+        assert.ok(!/[\u4e00-\u9fff]/.test(wizardDomEn), 'English setup wizard must contain zero CJK characters');
+
+        return {
+          corsVerified: true,
+          headlessChromeDomVerified: true,
+          bilingualUiVerified: true,
+          setupWizardVerified: true
+        };
       }
       return { corsVerified: true, headlessChromeDomVerified: false };
     } finally {
@@ -1406,7 +1434,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.4 E2E Verification Report',
+  '# WirePass v0.2.5 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

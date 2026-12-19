@@ -100,7 +100,28 @@ fn is_unmounted_external_volume(dest_dir: &Path) -> bool {
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut comps = dest_dir.components();
+        if let (Some(c0), Some(c1), Some(c2)) = (comps.next(), comps.next(), comps.next()) {
+            if c0.as_os_str() == "/" && (c1.as_os_str() == "mnt" || c1.as_os_str() == "media") {
+                let vol_root = Path::new("/").join(c1.as_os_str()).join(c2.as_os_str());
+                return !vol_root.exists();
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Component;
+        if let Some(Component::Prefix(prefix)) = dest_dir.components().next() {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push("\\");
+            if !root.exists() {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = dest_dir;
     }

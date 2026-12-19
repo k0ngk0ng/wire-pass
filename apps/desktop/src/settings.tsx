@@ -25,8 +25,11 @@ import {
   SettingsIcon,
   ShieldIcon
 } from './icons';
+import { useI18n } from './i18n';
+import { LanguagePref } from './locale';
 
 export interface DesktopSettings {
+  language: LanguagePref;
   global_summon_shortcut: string;
   quick_pick_shortcut: string;
   lock_shortcut: string;
@@ -58,6 +61,7 @@ export function isMacPlatform(): boolean {
 }
 
 export const DEFAULT_SETTINGS: DesktopSettings = {
+  language: 'system',
   global_summon_shortcut: isMacPlatform() ? 'Control+Super+K' : 'Control+Alt+K',
   quick_pick_shortcut: 'CommandOrControl+K',
   lock_shortcut: 'CommandOrControl+Shift+L',
@@ -110,10 +114,10 @@ const CODE_KEY_MAP: Record<string, string> = {
   Backspace: 'Backspace'
 };
 
-export function formatShortcutDisplay(shortcut: string): string {
+export function formatShortcutDisplay(shortcut: string, emptyLabel = 'Not set'): string {
   const trimmed = shortcut.trim();
   if (!trimmed) {
-    return '未设置';
+    return emptyLabel;
   }
   const mac = isMacPlatform();
   return trimmed
@@ -261,6 +265,7 @@ interface ShortcutRowProps {
 }
 
 function ShortcutRecorderRow({ label, tag, value, disabled, onChange }: ShortcutRowProps) {
+  const { t } = useI18n();
   const [recording, setRecording] = useState(false);
 
   return (
@@ -274,7 +279,7 @@ function ShortcutRecorderRow({ label, tag, value, disabled, onChange }: Shortcut
           type="button"
           className={`shortcut-recorder mono ${recording ? 'recording' : ''}`}
           disabled={disabled}
-          aria-label={`录制${label}快捷键`}
+          aria-label={t(`录制${label}快捷键`, `Record ${label} shortcut`)}
           onClick={() => setRecording(true)}
           onBlur={() => setRecording(false)}
           onKeyDown={(e) => {
@@ -299,7 +304,9 @@ function ShortcutRecorderRow({ label, tag, value, disabled, onChange }: Shortcut
             }
           }}
         >
-          {recording ? '按下组合键 · Esc 取消' : formatShortcutDisplay(value)}
+          {recording
+            ? t('按下组合键 · Esc 取消', 'Press shortcut · Esc to cancel')
+            : formatShortcutDisplay(value, t('未设置', 'Not set'))}
         </button>
         {value && (
           <button
@@ -308,7 +315,7 @@ function ShortcutRecorderRow({ label, tag, value, disabled, onChange }: Shortcut
             disabled={disabled}
             onClick={() => onChange('')}
           >
-            禁用
+            {t('禁用', 'Disable')}
           </button>
         )}
       </div>
@@ -360,49 +367,49 @@ interface SettingsPageProps {
 }
 
 const AUTO_LOCK_OPTIONS = [
-  { secs: 60, label: '1 分钟' },
-  { secs: 180, label: '3 分钟' },
-  { secs: 300, label: '5 分钟' },
-  { secs: 900, label: '15 分钟' },
-  { secs: 1800, label: '30 分钟' },
-  { secs: 3600, label: '60 分钟' }
+  { secs: 60, zh: '1 分钟', en: '1 min' },
+  { secs: 180, zh: '3 分钟', en: '3 min' },
+  { secs: 300, zh: '5 分钟', en: '5 min' },
+  { secs: 900, zh: '15 分钟', en: '15 min' },
+  { secs: 1800, zh: '30 分钟', en: '30 min' },
+  { secs: 3600, zh: '60 分钟', en: '60 min' }
 ];
 
 const CLIPBOARD_OPTIONS = [
-  { secs: 10, label: '10 秒' },
-  { secs: 20, label: '20 秒' },
-  { secs: 30, label: '30 秒' },
-  { secs: 60, label: '60 秒' }
+  { secs: 10, zh: '10 秒', en: '10 s' },
+  { secs: 20, zh: '20 秒', en: '20 s' },
+  { secs: 30, zh: '30 秒', en: '30 s' },
+  { secs: 60, zh: '60 秒', en: '60 s' }
 ];
 
 const DOMAIN_LIMIT_OPTIONS = [
-  { limit: 3, label: '3 域名 / 5秒' },
-  { limit: 5, label: '5 域名 / 5秒' },
-  { limit: 10, label: '10 域名 / 5秒' }
+  { limit: 3, zh: '3 域名 / 5秒', en: '3 domains / 5s' },
+  { limit: 5, zh: '5 域名 / 5秒', en: '5 domains / 5s' },
+  { limit: 10, zh: '10 域名 / 5秒', en: '10 domains / 5s' }
 ];
 
 const BACKUP_INTERVAL_OPTIONS = [
-  { mins: 0, label: '关闭' },
-  { mins: 15, label: '15 分钟' },
-  { mins: 30, label: '30 分钟' },
-  { mins: 60, label: '1 小时' },
-  { mins: 360, label: '6 小时' }
+  { mins: 0, zh: '关闭', en: 'Off' },
+  { mins: 15, zh: '15 分钟', en: '15 min' },
+  { mins: 30, zh: '30 分钟', en: '30 min' },
+  { mins: 60, zh: '1 小时', en: '1 hr' },
+  { mins: 360, zh: '6 小时', en: '6 hr' }
 ];
 
 const BACKUP_KEEP_OPTIONS = [
-  { keep: 0, label: '不限' },
-  { keep: 10, label: '10 份' },
-  { keep: 30, label: '30 份' },
-  { keep: 50, label: '50 份' }
+  { keep: 0, zh: '不限', en: 'Unlimited' },
+  { keep: 10, zh: '10 份', en: '10 copies' },
+  { keep: 30, zh: '30 份', en: '30 copies' },
+  { keep: 50, zh: '50 份', en: '50 copies' }
 ];
 
 const PASS_LENGTH_OPTIONS = [16, 20, 24, 32];
 const WORD_COUNT_OPTIONS = [4, 5, 6, 8];
 const SEP_OPTIONS = [
-  { value: '-', label: '-' },
-  { value: '_', label: '_' },
-  { value: '.', label: '.' },
-  { value: ' ', label: '空格' }
+  { value: '-', zh: '-', en: '-' },
+  { value: '_', zh: '_', en: '_' },
+  { value: '.', zh: '.', en: '.' },
+  { value: ' ', zh: '空格', en: 'Space' }
 ];
 
 export function SettingsPage({
@@ -447,6 +454,7 @@ export function SettingsPage({
   onOpenWizard,
   onCopyText
 }: SettingsPageProps) {
+  const { t, pref, setPref } = useI18n();
   const [tab, setTab] = useState<SettingsTab>('general');
   const [saving, setSaving] = useState(false);
   const [customExtId, setCustomExtId] = useState('');
@@ -485,8 +493,8 @@ export function SettingsPage({
       return;
     }
     setSyncKind(syncStatus.kind);
-    const t = syncStatus.target as unknown as Record<string, string | number | boolean>;
-    setSyncDraft(t);
+    const target = syncStatus.target as unknown as Record<string, string | number | boolean>;
+    setSyncDraft(target);
   }, [syncStatus]);
 
   function buildSyncTarget(): SyncTarget {
@@ -581,14 +589,20 @@ export function SettingsPage({
   }
 
   const tabs: { id: SettingsTab; label: string }[] = [
-    { id: 'general', label: '常规' },
-    { id: 'security', label: '安全' },
-    { id: 'backup', label: '多云备份' },
-    { id: 'sync', label: '远程连接' },
-    { id: 'shortcuts', label: '快捷键' },
-    { id: 'browser', label: '浏览器' },
-    { id: 'cli', label: '命令行' },
-    { id: 'generator', label: '密码生成' }
+    { id: 'general', label: t('常规', 'General') },
+    { id: 'security', label: t('安全', 'Security') },
+    { id: 'backup', label: t('多云备份', 'Backups') },
+    { id: 'sync', label: t('远程连接', 'Remote Sync') },
+    { id: 'shortcuts', label: t('快捷键', 'Shortcuts') },
+    { id: 'browser', label: t('浏览器', 'Browser') },
+    { id: 'cli', label: t('命令行', 'CLI') },
+    { id: 'generator', label: t('密码生成', 'Generator') }
+  ];
+
+  const languageOptions: { value: LanguagePref; label: string }[] = [
+    { value: 'system', label: t('跟随系统', 'System') },
+    { value: 'en', label: 'English' },
+    { value: 'zh', label: '简体中文' }
   ];
 
   async function commitBackup(nextTargets: BackupTargetConfig[], nextInterval: number) {
@@ -616,7 +630,7 @@ export function SettingsPage({
     if (!trimmed) {
       return;
     }
-    if (backupTargets.some((t) => t.path === trimmed)) {
+    if (backupTargets.some((item) => item.path === trimmed)) {
       return;
     }
     const next: BackupTargetConfig[] = [
@@ -624,7 +638,7 @@ export function SettingsPage({
       {
         path: trimmed,
         enabled: true,
-        label: label || trimmed.split(/[/\\]/).filter(Boolean).pop() || '备份目录',
+        label: label || trimmed.split(/[/\\]/).filter(Boolean).pop() || t('备份目录', 'Backup folder'),
         max_keep: 0
       }
     ];
@@ -634,19 +648,19 @@ export function SettingsPage({
   const dbParentDir = dbPath.replace(/[/\\][^/\\]+$/, '').replace(/[/\\]+$/, '');
 
   return (
-    <section className="settings-page" aria-label="应用设置">
+    <section className="settings-page" aria-label={t('应用设置', 'Settings')}>
       <div className="settings-container">
-        <div className="settings-tabs" role="tablist" aria-label="设置分类">
-          {tabs.map((t) => (
+        <div className="settings-tabs" role="tablist" aria-label={t('设置分类', 'Settings sections')}>
+          {tabs.map((item) => (
             <button
-              key={t.id}
+              key={item.id}
               type="button"
               role="tab"
-              aria-selected={tab === t.id}
-              className={`settings-tab ${tab === t.id ? 'active' : ''}`}
-              onClick={() => setTab(t.id)}
+              aria-selected={tab === item.id}
+              className={`settings-tab ${tab === item.id ? 'active' : ''}`}
+              onClick={() => setTab(item.id)}
             >
-              {t.label}
+              {item.label}
             </button>
           ))}
         </div>
@@ -656,41 +670,60 @@ export function SettingsPage({
             <div className="panel">
               <div className="title-with-icon">
                 <SettingsIcon size={16} />
-                <h2>常规与窗口</h2>
+                <h2>{t('常规与窗口', 'General & Window')}</h2>
+              </div>
+              <div className="setting-block">
+                <span className="field-label">{t('语言', 'Language')}</span>
+                <div className="choice-row">
+                  {languageOptions.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={saving}
+                      className={`seg-btn ${pref === opt.value ? 'active choice' : ''}`}
+                      onClick={() => {
+                        setPref(opt.value);
+                        void commit({ language: opt.value });
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="setting-list">
                 <ToggleRow
-                  label="开机自动启动"
+                  label={t('开机自动启动', 'Launch at login')}
                   checked={settings.launch_at_login}
                   disabled={saving}
                   onChange={(v) => void commit({ launch_at_login: v })}
                 />
                 <ToggleRow
-                  label="关闭窗口时最小化到菜单栏"
+                  label={t('关闭窗口时最小化到菜单栏', 'Minimize to menu bar on close')}
                   checked={settings.minimize_to_tray_on_close}
                   disabled={saving}
                   onChange={(v) => void commit({ minimize_to_tray_on_close: v })}
                 />
                 <ToggleRow
-                  label="启动时隐藏窗口"
+                  label={t('启动时隐藏窗口', 'Start hidden')}
                   checked={settings.start_minimized}
                   disabled={saving}
                   onChange={(v) => void commit({ start_minimized: v })}
                 />
                 <ToggleRow
-                  label="防截屏与录屏"
+                  label={t('防截屏与录屏', 'Prevent screen capture')}
                   checked={settings.prevent_screen_capture}
                   disabled={saving}
                   onChange={(v) => void commit({ prevent_screen_capture: v })}
                 />
                 <ToggleRow
-                  label="保存前自动备份"
+                  label={t('保存前自动备份', 'Backup before saving')}
                   checked={settings.backup_before_save}
                   disabled={saving}
                   onChange={(v) => void commit({ backup_before_save: v })}
                 />
                 <ToggleRow
-                  label="自动检查更新"
+                  label={t('自动检查更新', 'Check for updates automatically')}
                   checked={settings.auto_check_updates}
                   disabled={saving}
                   onChange={(v) => void commit({ auto_check_updates: v })}
@@ -703,14 +736,14 @@ export function SettingsPage({
                 <div className="section-head">
                   <div className="title-with-icon">
                     <RefreshIcon size={16} />
-                    <h2>软件更新</h2>
+                    <h2>{t('软件更新', 'Software Update')}</h2>
                   </div>
                   <span className={`badge ${updateInfo?.update_available ? 'warn' : 'ok'}`}>
                     {updateInfo
                       ? updateInfo.update_available
-                        ? `可更新 v${updateInfo.latest_version}`
-                        : `v${updateInfo.current_version} 最新`
-                      : 'v0.2.4'}
+                        ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
+                        : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
+                      : 'v0.2.5'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -721,7 +754,7 @@ export function SettingsPage({
                     onClick={() => void onCheckUpdate()}
                   >
                     <RefreshIcon size={13} />
-                    <span>{checkingUpdate ? '检查中…' : '检查更新'}</span>
+                    <span>{checkingUpdate ? t('检查中…', 'Checking…') : t('检查更新', 'Check for Updates')}</span>
                   </button>
                   {updateInfo?.update_available && updateInfo.download_url && (
                     <button
@@ -730,7 +763,7 @@ export function SettingsPage({
                       disabled={installingUpdate}
                       onClick={() => void onInstallUpdate()}
                     >
-                      <span>{installingUpdate ? '正在下载校验…' : '立即更新'}</span>
+                      <span>{installingUpdate ? t('正在下载校验…', 'Downloading & verifying…') : t('立即更新', 'Install Update')}</span>
                     </button>
                   )}
                   {updateInfo?.update_available && (
@@ -739,7 +772,7 @@ export function SettingsPage({
                       className="btn ghost compact-btn"
                       onClick={() => void onOpenReleasePage(updateInfo.release_url)}
                     >
-                      <span>发布页</span>
+                      <span>{t('发布页', 'Release Notes')}</span>
                     </button>
                   )}
                 </div>
@@ -750,17 +783,17 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <FolderIcon size={16} />
-                  <h2>当前数据库</h2>
+                  <h2>{t('当前数据库', 'Current Vault')}</h2>
                 </div>
                 <button type="button" className="btn ghost compact-btn" onClick={onOpenWizard}>
                   <CompassIcon size={14} />
-                  <span>切换或新建</span>
+                  <span>{t('切换或新建', 'Switch or Create')}</span>
                 </button>
               </div>
-              <code className="code-box mono">{dbPath || '未打开数据库'}</code>
+              <code className="code-box mono">{dbPath || t('未打开数据库', 'No vault open')}</code>
               {keyfilePath && (
                 <div className="field-group">
-                  <span className="field-label">密钥文件</span>
+                  <span className="field-label">{t('密钥文件', 'Key File')}</span>
                   <code className="code-box mono">{keyfilePath}</code>
                 </div>
               )}
@@ -770,7 +803,7 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <SettingsIcon size={15} />
-                  <h2>本地服务连接</h2>
+                  <h2>{t('本地服务连接', 'Local Daemon Connection')}</h2>
                 </div>
                 <button
                   type="button"
@@ -781,14 +814,14 @@ export function SettingsPage({
                     setShowAdvanced((v) => !v);
                   }}
                 >
-                  {showAdvanced ? '收起' : '展开'}
+                  {showAdvanced ? t('收起', 'Collapse') : t('展开', 'Expand')}
                 </button>
               </div>
               {showAdvanced && (
                 <div className="form-grid">
                   <div className="field-group">
                     <label className="field-label" htmlFor="set-url">
-                      服务地址
+                      {t('服务地址', 'Daemon URL')}
                     </label>
                     <input
                       id="set-url"
@@ -799,7 +832,7 @@ export function SettingsPage({
                   </div>
                   <div className="field-group">
                     <label className="field-label" htmlFor="set-tok">
-                      访问令牌
+                      {t('访问令牌', 'Access Token')}
                     </label>
                     <input
                       id="set-tok"
@@ -815,7 +848,7 @@ export function SettingsPage({
                       className="btn primary"
                       onClick={() => onSaveConnection(draftUrl.trim(), draftToken.trim())}
                     >
-                      保存并重连
+                      {t('保存并重连', 'Save & Reconnect')}
                     </button>
                   </div>
                 </div>
@@ -828,11 +861,11 @@ export function SettingsPage({
           <div className="panel">
             <div className="title-with-icon">
               <ShieldIcon size={16} />
-              <h2>锁定与剪贴板</h2>
+              <h2>{t('锁定与剪贴板', 'Lock & Clipboard')}</h2>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">无操作自动上锁</span>
+              <span className="field-label">{t('无操作自动上锁', 'Auto-lock after inactivity')}</span>
               <div className="choice-row">
                 {AUTO_LOCK_OPTIONS.map((opt) => (
                   <button
@@ -842,7 +875,7 @@ export function SettingsPage({
                     className={`seg-btn ${settings.auto_lock_secs === opt.secs ? 'active choice' : ''}`}
                     onClick={() => void commit({ auto_lock_secs: opt.secs })}
                   >
-                    {opt.label}
+                    {t(opt.zh, opt.en)}
                   </button>
                 ))}
               </div>
@@ -850,27 +883,29 @@ export function SettingsPage({
 
             <div className="setting-list">
               <ToggleRow
-                label="锁屏或休眠时自动上锁"
+                label={t('锁屏或休眠时自动上锁', 'Lock on screen lock or sleep')}
                 checked={settings.lock_on_screen_lock}
                 disabled={saving}
                 onChange={(v) => void commit({ lock_on_screen_lock: v })}
               />
               <ToggleRow
-                label="隐藏窗口时立即上锁"
+                label={t('隐藏窗口时立即上锁', 'Lock when window is hidden')}
                 checked={settings.lock_on_minimize}
                 disabled={saving}
                 onChange={(v) => void commit({ lock_on_minimize: v })}
               />
               <ToggleRow
-                label="锁定时清理 SSH 密钥"
+                label={t('锁定时清理 SSH 密钥', 'Clear SSH keys on lock')}
                 checked={settings.ssh_agent_clear_on_lock}
                 disabled={saving}
                 onChange={(v) => void commit({ ssh_agent_clear_on_lock: v })}
               />
               <div className="setting-row">
                 <div className="setting-meta">
-                  <span className="setting-title">生物识别快速解锁</span>
-                  <span className="badge ok">{quickUnlockCount} 个已就绪</span>
+                  <span className="setting-title">{t('生物识别快速解锁', 'Biometric Quick Unlock')}</span>
+                  <span className="badge ok">
+                    {t(`${quickUnlockCount} 个已就绪`, `${quickUnlockCount} ready`)}
+                  </span>
                 </div>
                 {quickUnlockCount > 0 && (
                   <button
@@ -878,14 +913,14 @@ export function SettingsPage({
                     className="btn danger-ghost compact-btn"
                     onClick={() => void onClearQuickUnlock()}
                   >
-                    清除缓存
+                    {t('清除缓存', 'Clear Cache')}
                   </button>
                 )}
               </div>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">复制后自动清空剪贴板</span>
+              <span className="field-label">{t('复制后自动清空剪贴板', 'Clear clipboard after copy')}</span>
               <div className="choice-row">
                 {CLIPBOARD_OPTIONS.map((opt) => (
                   <button
@@ -895,7 +930,7 @@ export function SettingsPage({
                     className={`seg-btn ${settings.clipboard_clear_secs === opt.secs ? 'active choice' : ''}`}
                     onClick={() => void commit({ clipboard_clear_secs: opt.secs })}
                   >
-                    {opt.label}
+                    {t(opt.zh, opt.en)}
                   </button>
                 ))}
               </div>
@@ -909,16 +944,19 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <FolderIcon size={16} />
-                  <h2>多云备份</h2>
+                  <h2>{t('多云备份', 'Cloud Backups')}</h2>
                 </div>
                 <div className="pill-row">
-                  <span className={`badge ${backupTargets.some((t) => t.enabled) ? 'ok' : ''}`}>
-                    {backupTargets.filter((t) => t.enabled).length} 个启用
+                  <span className={`badge ${backupTargets.some((item) => item.enabled) ? 'ok' : ''}`}>
+                    {t(
+                      `${backupTargets.filter((item) => item.enabled).length} 个启用`,
+                      `${backupTargets.filter((item) => item.enabled).length} enabled`
+                    )}
                   </span>
                   <button
                     type="button"
                     className="btn primary compact-btn"
-                    disabled={backupBusy || !backupTargets.some((t) => t.enabled)}
+                    disabled={backupBusy || !backupTargets.some((item) => item.enabled)}
                     onClick={() => {
                       setBackupBusy(true);
                       void onRunBackup()
@@ -927,13 +965,13 @@ export function SettingsPage({
                     }}
                   >
                     <RefreshIcon size={13} />
-                    <span>{backupBusy ? '备份中…' : '立即备份'}</span>
+                    <span>{backupBusy ? t('备份中…', 'Backing up…') : t('立即备份', 'Back Up Now')}</span>
                   </button>
                 </div>
               </div>
 
               <div className="setting-block">
-                <span className="field-label">定时自动备份</span>
+                <span className="field-label">{t('定时自动备份', 'Scheduled backup')}</span>
                 <div className="choice-row">
                   {BACKUP_INTERVAL_OPTIONS.map((opt) => (
                     <button
@@ -943,7 +981,7 @@ export function SettingsPage({
                       className={`seg-btn ${backupInterval === opt.mins ? 'active choice' : ''}`}
                       onClick={() => void commitBackup(backupTargets, opt.mins)}
                     >
-                      {opt.label}
+                      {t(opt.zh, opt.en)}
                     </button>
                   ))}
                 </div>
@@ -951,14 +989,14 @@ export function SettingsPage({
 
               {backupStatus && backupStatus.cloud_folders.length > 0 && (
                 <div className="setting-block">
-                  <span className="field-label">发现的网盘目录</span>
+                  <span className="field-label">{t('发现的网盘目录', 'Detected cloud folders')}</span>
                   <div className="choice-row">
                     {backupStatus.cloud_folders.map((folder) => {
                       const targetPath = appendWirepassFolder(folder.path);
                       const isPrimary =
                         dbParentDir.length > 0 &&
                         targetPath.toLowerCase() === dbParentDir.toLowerCase();
-                      const added = backupTargets.some((t) => t.path === targetPath);
+                      const added = backupTargets.some((item) => item.path === targetPath);
                       if (isPrimary) {
                         return null;
                       }
@@ -970,7 +1008,7 @@ export function SettingsPage({
                           className={`seg-btn ${added ? 'active choice' : ''}`}
                           onClick={() => addBackupTarget(targetPath, folder.label)}
                         >
-                          {added ? `已添加 ${folder.label}` : `+ ${folder.label}`}
+                          {added ? t(`已添加 ${folder.label}`, `Added ${folder.label}`) : `+ ${folder.label}`}
                         </button>
                       );
                     })}
@@ -981,7 +1019,7 @@ export function SettingsPage({
               <div className="input-row">
                 <input
                   className="input mono"
-                  placeholder="输入备份目录路径"
+                  placeholder={t('输入备份目录路径', 'Enter backup folder path')}
                   value={customBackupPath}
                   onChange={(e) => setCustomBackupPath(e.target.value)}
                   onKeyDown={(e) => {
@@ -1000,7 +1038,7 @@ export function SettingsPage({
                     setCustomBackupPath('');
                   }}
                 >
-                  添加
+                  {t('添加', 'Add')}
                 </button>
                 {isTauri && (
                   <button
@@ -1015,39 +1053,39 @@ export function SettingsPage({
                       })
                     }
                   >
-                    选择目录
+                    {t('选择目录', 'Choose Folder')}
                   </button>
                 )}
               </div>
 
               <div className="card-list">
                 {backupTargets.length === 0 ? (
-                  <div className="empty-box">未添加备份目录</div>
+                  <div className="empty-box">{t('未添加备份目录', 'No backup folders added')}</div>
                 ) : (
                   backupTargets.map((item, idx) => (
                     <div key={item.path} className="device-card">
                       <div className="entry-text">
-                        <span className="entry-title">{item.label || '备份目录'}</span>
+                        <span className="entry-title">{item.label || t('备份目录', 'Backup folder')}</span>
                         <span className="entry-sub mono">{item.path}</span>
                       </div>
                       <div className="pill-row">
                         <select
-                          aria-label={`${item.label}保留份数`}
+                          aria-label={t(`${item.label}保留份数`, `Retention count for ${item.label}`)}
                           className="input"
                           style={{ width: 'auto', padding: '4px 8px', fontSize: '12px' }}
                           value={item.max_keep}
                           disabled={backupBusy}
                           onChange={(e) => {
                             const maxKeep = Number(e.target.value) || 0;
-                            const next = backupTargets.map((t, i) =>
-                              i === idx ? { ...t, max_keep: maxKeep } : t
+                            const next = backupTargets.map((target, i) =>
+                              i === idx ? { ...target, max_keep: maxKeep } : target
                             );
                             void commitBackup(next, backupInterval);
                           }}
                         >
                           {BACKUP_KEEP_OPTIONS.map((opt) => (
                             <option key={opt.keep} value={opt.keep}>
-                              {opt.label}
+                              {t(opt.zh, opt.en)}
                             </option>
                           ))}
                         </select>
@@ -1055,12 +1093,12 @@ export function SettingsPage({
                           type="button"
                           role="switch"
                           aria-checked={item.enabled}
-                          aria-label={`启用 ${item.label}`}
+                          aria-label={t(`启用 ${item.label}`, `Enable ${item.label}`)}
                           disabled={backupBusy}
                           className={`toggle-switch ${item.enabled ? 'on' : ''}`}
                           onClick={() => {
-                            const next = backupTargets.map((t, i) =>
-                              i === idx ? { ...t, enabled: !t.enabled } : t
+                            const next = backupTargets.map((target, i) =>
+                              i === idx ? { ...target, enabled: !target.enabled } : target
                             );
                             void commitBackup(next, backupInterval);
                           }}
@@ -1076,7 +1114,7 @@ export function SettingsPage({
                             void commitBackup(next, backupInterval);
                           }}
                         >
-                          移除
+                          {t('移除', 'Remove')}
                         </button>
                       </div>
                     </div>
@@ -1088,7 +1126,7 @@ export function SettingsPage({
             {backupReport && backupReport.results.length > 0 && (
               <div className="panel">
                 <div className="section-head">
-                  <h3>最近备份记录</h3>
+                  <h3>{t('最近备份记录', 'Recent Backup Report')}</h3>
                   <span className="badge mono">{backupReport.timestamp}</span>
                 </div>
                 <div className="card-list">
@@ -1106,12 +1144,12 @@ export function SettingsPage({
                         }`}
                       >
                         {r.status === 'copied'
-                          ? '已备份'
+                          ? t('已备份', 'Backed up')
                           : r.status === 'unchanged'
-                            ? '无变更'
+                            ? t('无变更', 'Unchanged')
                             : r.status === 'missing'
-                              ? '未挂载'
-                              : '失败'}
+                              ? t('未挂载', 'Unavailable')
+                              : t('失败', 'Failed')}
                       </span>
                     </div>
                   ))}
@@ -1127,24 +1165,24 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <RefreshIcon size={16} />
-                  <h2>远程连接</h2>
+                  <h2>{t('远程连接', 'Remote Sync')}</h2>
                 </div>
                 <span className={`badge ${syncStatus?.enabled ? 'ok' : ''}`}>
-                  {syncStatus?.enabled ? syncStatus.kind.toUpperCase() : '未启用'}
+                  {syncStatus?.enabled ? syncStatus.kind.toUpperCase() : t('未启用', 'Disabled')}
                 </span>
               </div>
 
               <div className="choice-row">
                 {(
                   [
-                    ['none', '关闭'],
+                    ['none', t('关闭', 'Off')],
                     ['webdav', 'WebDAV'],
                     ['s3', 'S3'],
                     ['onedrive', 'OneDrive'],
                     ['google_drive', 'Google Drive'],
                     ['dropbox', 'Dropbox'],
                     ['sftp', 'SFTP'],
-                    ['local_mirror', '镜像目录']
+                    ['local_mirror', t('镜像目录', 'Mirror Folder')]
                   ] as [SyncTargetKind, string][]
                 ).map(([id, label]) => (
                   <button
@@ -1165,7 +1203,7 @@ export function SettingsPage({
                 <div className="form-grid">
                   <div className="field-group">
                     <label className="field-label" htmlFor="dav-url">
-                      地址
+                      {t('地址', 'URL')}
                     </label>
                     <input
                       id="dav-url"
@@ -1178,7 +1216,7 @@ export function SettingsPage({
                   <div className="two-col">
                     <div className="field-group">
                       <label className="field-label" htmlFor="dav-user">
-                        用户名
+                        {t('用户名', 'Username')}
                       </label>
                       <input
                         id="dav-user"
@@ -1189,7 +1227,7 @@ export function SettingsPage({
                     </div>
                     <div className="field-group">
                       <label className="field-label" htmlFor="dav-pass">
-                        密码
+                        {t('密码', 'Password')}
                       </label>
                       <input
                         id="dav-pass"
@@ -1202,20 +1240,20 @@ export function SettingsPage({
                   </div>
                   <div className="field-group">
                     <label className="field-label" htmlFor="dav-tok">
-                      Bearer 令牌
+                      {t('Bearer 令牌', 'Bearer Token')}
                     </label>
                     <input
                       id="dav-tok"
                       type="password"
                       className="input mono"
-                      placeholder="留空则使用账号密码"
+                      placeholder={t('留空则使用账号密码', 'Leave empty to use username and password')}
                       value={String(syncDraft['bearer_token'] ?? '')}
                       onChange={(e) => setDraftField('bearer_token', e.target.value)}
                     />
                   </div>
                   <div className="setting-list">
                     <ToggleRow
-                      label="允许局域网 HTTP"
+                      label={t('允许局域网 HTTP', 'Allow LAN HTTP')}
                       checked={Boolean(syncDraft['allow_insecure_http'] ?? false)}
                       onChange={(v) => setDraftField('allow_insecure_http', v)}
                     />
@@ -1265,7 +1303,7 @@ export function SettingsPage({
                     </div>
                     <div className="field-group">
                       <label className="field-label" htmlFor="s3-key">
-                        对象路径
+                        {t('对象路径', 'Object Key')}
                       </label>
                       <input
                         id="s3-key"
@@ -1309,7 +1347,9 @@ export function SettingsPage({
                   <div className="two-col">
                     <div className="field-group">
                       <label className="field-label" htmlFor="cloud-path">
-                        {syncKind === 'google_drive' ? '文件名' : '远程路径'}
+                        {syncKind === 'google_drive'
+                          ? t('文件名', 'File Name')
+                          : t('远程路径', 'Remote Path')}
                       </label>
                       <input
                         id="cloud-path"
@@ -1373,7 +1413,7 @@ export function SettingsPage({
                   <div className="two-col">
                     <div className="field-group">
                       <label className="field-label" htmlFor="sftp-host">
-                        主机
+                        {t('主机', 'Host')}
                       </label>
                       <input
                         id="sftp-host"
@@ -1385,7 +1425,7 @@ export function SettingsPage({
                     </div>
                     <div className="field-group">
                       <label className="field-label" htmlFor="sftp-port">
-                        端口
+                        {t('端口', 'Port')}
                       </label>
                       <input
                         id="sftp-port"
@@ -1399,7 +1439,7 @@ export function SettingsPage({
                   <div className="two-col">
                     <div className="field-group">
                       <label className="field-label" htmlFor="sftp-user">
-                        用户名
+                        {t('用户名', 'Username')}
                       </label>
                       <input
                         id="sftp-user"
@@ -1410,7 +1450,7 @@ export function SettingsPage({
                     </div>
                     <div className="field-group">
                       <label className="field-label" htmlFor="sftp-id">
-                        私钥路径
+                        {t('私钥路径', 'Identity File')}
                       </label>
                       <input
                         id="sftp-id"
@@ -1423,7 +1463,7 @@ export function SettingsPage({
                   </div>
                   <div className="field-group">
                     <label className="field-label" htmlFor="sftp-path">
-                      远程路径
+                      {t('远程路径', 'Remote Path')}
                     </label>
                     <input
                       id="sftp-path"
@@ -1439,7 +1479,7 @@ export function SettingsPage({
               {syncKind === 'local_mirror' && (
                 <div className="field-group">
                   <label className="field-label" htmlFor="mir-path">
-                    目标路径
+                    {t('目标路径', 'Target Path')}
                   </label>
                   <input
                     id="mir-path"
@@ -1465,18 +1505,20 @@ export function SettingsPage({
                           setSyncNote(
                             p.reachable
                               ? p.remote_exists
-                                ? '连接正常，远端文件已存在'
-                                : '连接正常，首次同步将上传'
-                              : '无法访问目标'
+                                ? t('连接正常，远端文件已存在', 'Connected, remote file exists')
+                                : t('连接正常，首次同步将上传', 'Connected, first sync will upload')
+                              : t('无法访问目标', 'Target unreachable')
                           )
                         )
                         .catch((err) =>
-                          setSyncNote(err instanceof Error ? err.message : '连接失败')
+                          setSyncNote(
+                            err instanceof Error ? err.message : t('连接失败', 'Connection failed')
+                          )
                         )
                         .finally(() => setSyncBusy(false));
                     }}
                   >
-                    测试连接
+                    {t('测试连接', 'Test Connection')}
                   </button>
                 )}
                 <button
@@ -1487,12 +1529,16 @@ export function SettingsPage({
                     setSyncBusy(true);
                     setSyncNote('');
                     void onSaveSync(buildSyncTarget())
-                      .then(() => setSyncNote('已保存同步配置'))
-                      .catch((err) => setSyncNote(err instanceof Error ? err.message : '保存失败'))
+                      .then(() => setSyncNote(t('已保存同步配置', 'Sync configuration saved')))
+                      .catch((err) =>
+                        setSyncNote(
+                          err instanceof Error ? err.message : t('保存失败', 'Save failed')
+                        )
+                      )
                       .finally(() => setSyncBusy(false));
                   }}
                 >
-                  保存配置
+                  {t('保存配置', 'Save Config')}
                 </button>
                 <button
                   type="button"
@@ -1504,15 +1550,22 @@ export function SettingsPage({
                     void onRunSync()
                       .then((r) =>
                         setSyncNote(
-                          `${r.action} · 新增 ${r.entries_added} 更新 ${r.entries_updated} 删除 ${r.entries_deleted}`
+                          t(
+                            `${r.action} · 新增 ${r.entries_added} 更新 ${r.entries_updated} 删除 ${r.entries_deleted}`,
+                            `${r.action} · +${r.entries_added} ~${r.entries_updated} -${r.entries_deleted}`
+                          )
                         )
                       )
-                      .catch((err) => setSyncNote(err instanceof Error ? err.message : '同步失败'))
+                      .catch((err) =>
+                        setSyncNote(
+                          err instanceof Error ? err.message : t('同步失败', 'Sync failed')
+                        )
+                      )
                       .finally(() => setSyncBusy(false));
                   }}
                 >
                   <RefreshIcon size={13} />
-                  <span>立即同步</span>
+                  <span>{t('立即同步', 'Sync Now')}</span>
                 </button>
               </div>
               {syncNote && <span className="entry-sub mono">{syncNote}</span>}
@@ -1521,11 +1574,13 @@ export function SettingsPage({
             <div className="panel">
               <div className="title-with-icon">
                 <FolderIcon size={16} />
-                <h2>网盘与共享目录</h2>
+                <h2>{t('网盘与共享目录', 'Cloud & Shared Folders')}</h2>
               </div>
               <div className="chip-row">
                 {(syncStatus?.cloud_folders ?? []).length === 0 ? (
-                  <span className="badge">未检测到本地网盘目录</span>
+                  <span className="badge">
+                    {t('未检测到本地网盘目录', 'No local cloud folders detected')}
+                  </span>
                 ) : (
                   (syncStatus?.cloud_folders ?? []).map((f) => (
                     <button
@@ -1558,13 +1613,19 @@ export function SettingsPage({
                     onClick={() => {
                       if (!shareUrl.trim()) return;
                       void onMountShare(shareUrl.trim())
-                        .then(() => setSyncNote('已请求系统挂载共享目录'))
+                        .then(() =>
+                          setSyncNote(
+                            t('已请求系统挂载共享目录', 'Requested system to mount share')
+                          )
+                        )
                         .catch((err) =>
-                          setSyncNote(typeof err === 'string' ? err : '挂载失败')
+                          setSyncNote(
+                            typeof err === 'string' ? err : t('挂载失败', 'Mount failed')
+                          )
                         );
                     }}
                   >
-                    挂载
+                    {t('挂载', 'Mount')}
                   </button>
                 </div>
               )}
@@ -1577,7 +1638,7 @@ export function SettingsPage({
             <div className="section-head">
               <div className="title-with-icon">
                 <KeyIcon size={16} />
-                <h2>快捷键</h2>
+                <h2>{t('快捷键', 'Shortcuts')}</h2>
               </div>
               <button
                 type="button"
@@ -1592,7 +1653,7 @@ export function SettingsPage({
                   })
                 }
               >
-                恢复默认
+                {t('恢复默认', 'Reset Defaults')}
               </button>
             </div>
 
@@ -1604,29 +1665,29 @@ export function SettingsPage({
 
             <div className="setting-list">
               <ShortcutRecorderRow
-                label="全局呼出"
-                tag={isTauri ? '全局' : '桌面端'}
+                label={t('全局呼出', 'Global Summon')}
+                tag={isTauri ? t('全局', 'Global') : t('桌面端', 'Desktop')}
                 value={settings.global_summon_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ global_summon_shortcut: v })}
               />
               <ShortcutRecorderRow
-                label="快速搜索"
-                tag="应用内"
+                label={t('快速搜索', 'Quick Search')}
+                tag={t('应用内', 'In-App')}
                 value={settings.quick_pick_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ quick_pick_shortcut: v })}
               />
               <ShortcutRecorderRow
-                label="新建条目"
-                tag="应用内"
+                label={t('新建条目', 'New Entry')}
+                tag={t('应用内', 'In-App')}
                 value={settings.new_entry_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ new_entry_shortcut: v })}
               />
               <ShortcutRecorderRow
-                label="立即锁定"
-                tag="应用内"
+                label={t('立即锁定', 'Lock Now')}
+                tag={t('应用内', 'In-App')}
                 value={settings.lock_shortcut}
                 disabled={saving}
                 onChange={(v) => void commit({ lock_shortcut: v })}
@@ -1639,7 +1700,7 @@ export function SettingsPage({
           <div className="panel">
             <div className="title-with-icon">
               <GlobeIcon size={16} />
-              <h2>浏览器集成</h2>
+              <h2>{t('浏览器集成', 'Browser Integration')}</h2>
             </div>
 
             <div className="setting-list">
@@ -1649,7 +1710,7 @@ export function SettingsPage({
                     <div className="setting-meta">
                       <span className="setting-title">{b.name}</span>
                       <span className={`badge ${b.enabled ? 'ok' : ''}`}>
-                        {b.enabled ? '已启用' : '未启用'}
+                        {b.enabled ? t('已启用', 'Enabled') : t('未启用', 'Disabled')}
                       </span>
                     </div>
                     <span className="entry-sub mono">{b.manifest_path}</span>
@@ -1658,7 +1719,7 @@ export function SettingsPage({
                     type="button"
                     role="switch"
                     aria-checked={b.enabled}
-                    aria-label={`启用 ${b.name} 集成`}
+                    aria-label={t(`启用 ${b.name} 集成`, `Enable ${b.name} integration`)}
                     className={`toggle-switch ${b.enabled ? 'on' : ''}`}
                     onClick={() => void onToggleBrowser(b.id, !b.enabled, customExtId.trim() || undefined)}
                   >
@@ -1670,12 +1731,12 @@ export function SettingsPage({
 
             <div className="field-group">
               <label className="field-label" htmlFor="ext-id">
-                自定义扩展 ID
+                {t('自定义扩展 ID', 'Custom Extension ID')}
               </label>
               <input
                 id="ext-id"
                 className="input mono"
-                placeholder="留空使用默认扩展 ID"
+                placeholder={t('留空使用默认扩展 ID', 'Leave empty to use default extension ID')}
                 value={customExtId}
                 onChange={(e) => setCustomExtId(e.target.value)}
               />
@@ -1683,14 +1744,16 @@ export function SettingsPage({
 
             <div className="setting-block">
               <div className="section-head">
-                <span className="field-label">异常请求熔断阈值</span>
+                <span className="field-label">
+                  {t('异常请求熔断阈值', 'Anomaly circuit-breaker threshold')}
+                </span>
                 {circuitTripped && (
                   <button
                     type="button"
                     className="btn danger-ghost compact-btn"
                     onClick={() => void onResetCircuit()}
                   >
-                    解除熔断
+                    {t('解除熔断', 'Reset Breaker')}
                   </button>
                 )}
               </div>
@@ -1703,7 +1766,7 @@ export function SettingsPage({
                     className={`seg-btn ${settings.max_domains_per_5s === opt.limit ? 'active choice' : ''}`}
                     onClick={() => void commit({ max_domains_per_5s: opt.limit })}
                   >
-                    {opt.label}
+                    {t(opt.zh, opt.en)}
                   </button>
                 ))}
               </div>
@@ -1717,10 +1780,10 @@ export function SettingsPage({
               <div className="section-head">
                 <div className="title-with-icon">
                   <BotIcon size={16} />
-                  <h2>wirepass 命令行</h2>
+                  <h2>{t('wirepass 命令行', 'wirepass CLI')}</h2>
                 </div>
                 <span className={`badge ${cliStatus?.cli_installed ? 'ok' : ''}`}>
-                  {cliStatus?.cli_installed ? '已安装' : '未安装'}
+                  {cliStatus?.cli_installed ? t('已安装', 'Installed') : t('未安装', 'Not Installed')}
                 </span>
               </div>
 
@@ -1732,7 +1795,9 @@ export function SettingsPage({
                     className="btn primary compact-btn"
                     onClick={() => void onInstallCli()}
                   >
-                    {cliStatus?.cli_installed ? '重新安装' : '安装到 PATH'}
+                    {cliStatus?.cli_installed
+                      ? t('重新安装', 'Reinstall')
+                      : t('安装到 PATH', 'Install to PATH')}
                   </button>
                   {cliStatus?.cli_installed && (
                     <button
@@ -1740,7 +1805,7 @@ export function SettingsPage({
                       className="btn danger-ghost compact-btn"
                       onClick={() => void onUninstallCli()}
                     >
-                      卸载
+                      {t('卸载', 'Uninstall')}
                     </button>
                   )}
                 </div>
@@ -1749,17 +1814,17 @@ export function SettingsPage({
               <pre className="code-box mono">{`wirepass status
 wirepass unlock
 wirepass list --ai-only
-wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.com/v1/models`}</pre>
+wirepass run --env API_KEY="${t('wp://AI 凭证/OpenAI', 'wp://AI Credentials/OpenAI')}" -- curl https://api.openai.com/v1/models`}</pre>
             </div>
 
             <div className="panel">
               <div className="section-head">
                 <div className="title-with-icon">
                   <ShieldIcon size={16} />
-                  <h2>AI 技能</h2>
+                  <h2>{t('AI 技能', 'AI Skill')}</h2>
                 </div>
                 <span className={`badge ${cliStatus?.skill_installed ? 'ok' : ''}`}>
-                  {cliStatus?.skill_installed ? '已安装' : '未安装'}
+                  {cliStatus?.skill_installed ? t('已安装', 'Installed') : t('未安装', 'Not Installed')}
                 </span>
               </div>
 
@@ -1770,18 +1835,21 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                   onClick={() => void onInstallSkill()}
                 >
                   <CheckIcon size={13} />
-                  <span>安装到 Agent 目录</span>
+                  <span>{t('安装到 Agent 目录', 'Install to Agent Folder')}</span>
                 </button>
                 {cliStatus?.skill_content && (
                   <button
                     type="button"
                     className="btn ghost compact-btn"
                     onClick={() =>
-                      void onCopyText(cliStatus.skill_content, '已复制 SKILL.md 全文')
+                      void onCopyText(
+                        cliStatus.skill_content,
+                        t('已复制 SKILL.md 全文', 'Copied SKILL.md')
+                      )
                     }
                   >
                     <CopyIcon size={13} />
-                    <span>复制 SKILL.md</span>
+                    <span>{t('复制 SKILL.md', 'Copy SKILL.md')}</span>
                   </button>
                 )}
               </div>
@@ -1794,18 +1862,22 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
             <div className="panel">
               <div className="title-with-icon">
                 <KeyIcon size={16} />
-                <h2>SSH 密钥代理</h2>
+                <h2>{t('SSH 密钥代理', 'SSH Key Agent')}</h2>
               </div>
               <div className="setting-list">
                 <ToggleRow
-                  label="自动同步到系统 SSH Agent"
-                  badge={sshLoadedKeys > 0 ? `${sshLoadedKeys} 个已加载` : undefined}
+                  label={t('自动同步到系统 SSH Agent', 'Sync to system SSH Agent')}
+                  badge={
+                    sshLoadedKeys > 0
+                      ? t(`${sshLoadedKeys} 个已加载`, `${sshLoadedKeys} loaded`)
+                      : undefined
+                  }
                   checked={settings.ssh_agent_sync_system}
                   disabled={saving}
                   onChange={(v) => void commit({ ssh_agent_sync_system: v })}
                 />
                 <ToggleRow
-                  label="锁定时清理 SSH 密钥"
+                  label={t('锁定时清理 SSH 密钥', 'Clear SSH keys on lock')}
                   checked={settings.ssh_agent_clear_on_lock}
                   disabled={saving}
                   onChange={(v) => void commit({ ssh_agent_clear_on_lock: v })}
@@ -1813,21 +1885,25 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                 {sshLoadedKeys > 0 && (
                   <div className="setting-row">
                     <div className="setting-meta">
-                      <span className="setting-title">已加载到系统代理</span>
-                      <span className="badge ok">{sshLoadedKeys} 个密钥</span>
+                      <span className="setting-title">
+                        {t('已加载到系统代理', 'Loaded in system agent')}
+                      </span>
+                      <span className="badge ok">
+                        {t(`${sshLoadedKeys} 个密钥`, `${sshLoadedKeys} keys`)}
+                      </span>
                     </div>
                     <button
                       type="button"
                       className="btn danger-ghost compact-btn"
                       onClick={() => void onClearSshKeys()}
                     >
-                      立即清理
+                      {t('立即清理', 'Clear Now')}
                     </button>
                   </div>
                 )}
                 <ToggleRow
-                  label="启用独立代理"
-                  badge="重启生效"
+                  label={t('启用独立代理', 'Enable standalone agent')}
+                  badge={t('重启生效', 'Restart required')}
                   checked={settings.ssh_agent_enabled}
                   disabled={saving}
                   onChange={(v) => void commit({ ssh_agent_enabled: v })}
@@ -1842,12 +1918,12 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                     onClick={() =>
                       void onCopyText(
                         `export SSH_AUTH_SOCK="${sshAgentSocket}"`,
-                        '已复制 SSH_AUTH_SOCK 命令'
+                        t('已复制 SSH_AUTH_SOCK 命令', 'Copied SSH_AUTH_SOCK command')
                       )
                     }
                   >
                     <CopyIcon size={13} />
-                    <span>复制</span>
+                    <span>{t('复制', 'Copy')}</span>
                   </button>
                 </div>
               )}
@@ -1859,11 +1935,11 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
           <div className="panel">
             <div className="title-with-icon">
               <LockIcon size={16} />
-              <h2>密码生成</h2>
+              <h2>{t('密码生成', 'Password Generator')}</h2>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">随机密码长度</span>
+              <span className="field-label">{t('随机密码长度', 'Password length')}</span>
               <div className="choice-row">
                 {PASS_LENGTH_OPTIONS.map((len) => (
                   <button
@@ -1873,7 +1949,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                     className={`seg-btn ${settings.gen_password_length === len ? 'active choice' : ''}`}
                     onClick={() => void commit({ gen_password_length: len })}
                   >
-                    {len} 位
+                    {t(`${len} 位`, `${len} chars`)}
                   </button>
                 ))}
               </div>
@@ -1881,7 +1957,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
 
             <div className="setting-list">
               <ToggleRow
-                label="包含特殊符号"
+                label={t('包含特殊符号', 'Include symbols')}
                 checked={settings.gen_include_symbols}
                 disabled={saving}
                 onChange={(v) => void commit({ gen_include_symbols: v })}
@@ -1889,7 +1965,7 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
             </div>
 
             <div className="setting-block">
-              <span className="field-label">词组词数</span>
+              <span className="field-label">{t('词组词数', 'Passphrase words')}</span>
               <div className="choice-row">
                 {WORD_COUNT_OPTIONS.map((w) => (
                   <button
@@ -1899,14 +1975,14 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                     className={`seg-btn ${settings.gen_passphrase_words === w ? 'active choice' : ''}`}
                     onClick={() => void commit({ gen_passphrase_words: w })}
                   >
-                    {w} 词
+                    {t(`${w} 词`, `${w} words`)}
                   </button>
                 ))}
               </div>
             </div>
 
             <div className="setting-block">
-              <span className="field-label">词组分隔符</span>
+              <span className="field-label">{t('词组分隔符', 'Word separator')}</span>
               <div className="choice-row">
                 {SEP_OPTIONS.map((sep) => (
                   <button
@@ -1916,14 +1992,16 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                     className={`seg-btn mono ${settings.gen_passphrase_separator === sep.value ? 'active choice' : ''}`}
                     onClick={() => void commit({ gen_passphrase_separator: sep.value })}
                   >
-                    {sep.label}
+                    {t(sep.zh, sep.en)}
                   </button>
                 ))}
               </div>
             </div>
 
             <div className="cmd-bar">
-              <code className="mono">{previewVal || '点击右侧按当前规则试生成'}</code>
+              <code className="mono">
+                {previewVal || t('点击右侧按当前规则试生成', 'Click to preview with current rules')}
+              </code>
               <div className="pill-row">
                 <button
                   type="button"
@@ -1931,14 +2009,14 @@ wirepass run --env API_KEY="wp://AI 凭证/OpenAI" -- curl https://api.openai.co
                   onClick={() => void handlePreview('password')}
                 >
                   <RefreshIcon size={13} />
-                  <span>试看密码</span>
+                  <span>{t('试看密码', 'Preview Password')}</span>
                 </button>
                 <button
                   type="button"
                   className="btn ghost compact-btn"
                   onClick={() => void handlePreview('passphrase')}
                 >
-                  <span>试看词组</span>
+                  <span>{t('试看词组', 'Preview Passphrase')}</span>
                 </button>
               </div>
             </div>

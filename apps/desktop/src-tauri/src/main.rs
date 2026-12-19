@@ -6,7 +6,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -20,6 +20,9 @@ use wire_pass_cli::nmh::{build_nmh_manifest, default_nmh_manifest_path, SUPPORTE
 use wire_pass_core::kdbx::save_kdbx4_atomic;
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxKdfParams};
 use wire_pass_core::keyfile::{load_keyfile, write_keyfile_v2};
+use wire_pass_core::locale::{
+    detect_system_locale, normalize_language_pref, resolve_locale, AppLocale,
+};
 use wire_pass_core::memory::{harden_process, ZeroingSystemAlloc};
 use wire_pass_daemon::hitl::NativeOsHitlApprover;
 use wire_pass_daemon::server::{build_router, AppState};
@@ -62,6 +65,21 @@ struct DesktopSettings {
     ssh_agent_sync_system: bool,
     ssh_agent_clear_on_lock: bool,
     auto_check_updates: bool,
+    language: String,
+}
+
+fn cached_system_locale() -> Option<&'static str> {
+    static SYS_LOCALE: OnceLock<Option<String>> = OnceLock::new();
+    SYS_LOCALE.get_or_init(detect_system_locale).as_deref()
+}
+
+fn locale_for_pref(pref: &str) -> AppLocale {
+    resolve_locale(pref, cached_system_locale())
+}
+
+fn current_locale() -> AppLocale {
+    let prefs = load_prefs();
+    locale_for_pref(&prefs.settings.language)
 }
 
 #[cfg(target_os = "macos")]
@@ -99,6 +117,7 @@ impl Default for DesktopSettings {
             ssh_agent_sync_system: true,
             ssh_agent_clear_on_lock: true,
             auto_check_updates: true,
+            language: "system".to_string(),
         }
     }
 }
@@ -147,6 +166,7 @@ struct BootstrapResponse {
     suggested_kdbx_files: Vec<String>,
     ssh_agent_socket: String,
     shortcut_conflict: Option<String>,
+    system_locale: Option<String>,
     settings: DesktopSettings,
 }
 
@@ -372,18 +392,34 @@ fn apply_global_shortcut(app: &tauri::AppHandle, shortcut_str: &str) -> Result<(
         return Ok(());
     }
     let label = format_shortcut_label(trimmed);
-    let parsed: Shortcut = trimmed
-        .parse()
-        .map_err(|_| format!("快捷键格式无效：{label}"))?;
-    mgr.register(parsed)
-        .map_err(|_| format!("全局快捷键 {label} 已被其他应用占用，请在设置中更改"))
+    let loc = current_locale();
+    let parsed: Shortcut = trimmed.parse().map_err(|_| {
+        loc.pick(
+            &format!("快捷键格式无效：{label}"),
+            &format!("Invalid shortcut format: {label}"),
+        )
+        .to_string()
+    })?;
+    mgr.register(parsed).map_err(|_| {
+        loc.pick(
+            &format!("全局快捷键 {label} 已被其他应用占用，请在设置中更改"),
+            &format!(
+                "Global shortcut {label} is already in use by another app. Change it in Settings."
+            ),
+        )
+        .to_string()
+    })
 }
 
 fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let loc = current_locale();
     #[cfg(target_os = "macos")]
     {
-        let home = dirs::home_dir().ok_or_else(|| "无法定位用户目录".to_string())?;
+        let home = dirs::home_dir().ok_or_else(|| {
+            loc.pick("无法定位用户目录", "Cannot locate home directory")
+                .to_string()
+        })?;
         let plist = home.join("Library/LaunchAgents/com.k0ngk0ng.wirepass.plist");
         if !enabled {
             if plist.exists() {
@@ -420,7 +456,10 @@ fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let home = dirs::home_dir().ok_or_else(|| "无法定位用户目录".to_string())?;
+        let home = dirs::home_dir().ok_or_else(|| {
+            loc.pick("无法定位用户目录", "Cannot locate home directory")
+                .to_string()
+        })?;
         let desktop_file = home.join(".config/autostart/wirepass.desktop");
         if !enabled {
             if desktop_file.exists() {
@@ -749,6 +788,7 @@ fn bootstrap_desktop(
                 suggested_kdbx_files,
                 ssh_agent_socket,
                 shortcut_conflict,
+                system_locale: cached_system_locale().map(str::to_string),
                 settings: prefs.settings,
             });
         }
@@ -767,6 +807,7 @@ fn bootstrap_desktop(
         suggested_kdbx_files,
         ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
         shortcut_conflict,
+        system_locale: cached_system_locale().map(str::to_string),
         settings: prefs.settings,
     })
 }
@@ -781,7 +822,12 @@ fn create_and_start_kdbx(
     db_name: String,
 ) -> Result<BootstrapResponse, String> {
     if master_password.len() < 8 {
-        return Err("主密码至少需要 8 位字符".to_string());
+        return Err(current_locale()
+            .pick(
+                "主密码至少需要 8 位字符",
+                "Master password must be at least 8 characters",
+            )
+            .to_string());
     }
     let path = PathBuf::from(db_path.trim());
     let kf_opt = keyfile_path
@@ -835,6 +881,7 @@ fn create_and_start_kdbx(
         suggested_kdbx_files,
         ssh_agent_socket,
         shortcut_conflict,
+        system_locale: cached_system_locale().map(str::to_string),
         settings: prefs.settings,
     })
 }
@@ -848,7 +895,13 @@ fn open_and_start_kdbx(
 ) -> Result<BootstrapResponse, String> {
     let path = PathBuf::from(db_path.trim());
     if !path.exists() {
-        return Err(format!("找不到数据库文件：{}", path.display()));
+        let loc = current_locale();
+        return Err(loc
+            .pick(
+                &format!("找不到数据库文件：{}", path.display()),
+                &format!("Database file not found: {}", path.display()),
+            )
+            .to_string());
     }
     let kf_opt = keyfile_path
         .map(|s| s.trim().to_string())
@@ -881,6 +934,7 @@ fn open_and_start_kdbx(
         suggested_kdbx_files,
         ssh_agent_socket,
         shortcut_conflict,
+        system_locale: cached_system_locale().map(str::to_string),
         settings: prefs.settings,
     })
 }
@@ -921,13 +975,13 @@ fn save_backup_config_pref(
 
 #[tauri::command]
 fn pick_backup_folder() -> Result<Option<String>, String> {
+    let loc = current_locale();
+    let title = loc.pick("选择多云备份目录", "Choose Backup Folder");
     #[cfg(target_os = "macos")]
     {
+        let script = format!("POSIX path of (choose folder with prompt \"{title}\")");
         let out = Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose folder with prompt \"选择多云备份目录\")",
-            ])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -941,6 +995,7 @@ fn pick_backup_folder() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = title;
         let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
@@ -951,12 +1006,9 @@ fn pick_backup_folder() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let title_arg = format!("--title={title}");
         let out = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=选择多云备份目录",
-            ])
+            .args(["--file-selection", "--directory", &title_arg])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -967,6 +1019,7 @@ fn pick_backup_folder() -> Result<Option<String>, String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
+        let _ = title;
         Ok(None)
     }
 }
@@ -988,6 +1041,7 @@ fn run_embedded_daemon_backup(app: &tauri::AppHandle) {
 
 #[tauri::command]
 fn mount_network_share(url: String) -> Result<(), String> {
+    let loc = current_locale();
     let trimmed = url.trim();
     if !(trimmed.starts_with("smb://")
         || trimmed.starts_with("afp://")
@@ -996,7 +1050,12 @@ fn mount_network_share(url: String) -> Result<(), String> {
         || trimmed.starts_with("davs://")
         || trimmed.starts_with("dav://"))
     {
-        return Err("仅支持 smb / nfs / sftp / dav / davs / afp 协议地址".to_string());
+        return Err(loc
+            .pick(
+                "仅支持 smb / nfs / sftp / dav / davs / afp 协议地址",
+                "Only smb / nfs / sftp / dav / davs / afp URLs are supported",
+            )
+            .to_string());
     }
     #[cfg(target_os = "macos")]
     {
@@ -1007,7 +1066,9 @@ fn mount_network_share(url: String) -> Result<(), String> {
         if status.success() {
             Ok(())
         } else {
-            Err("无法发起系统挂载".to_string())
+            Err(loc
+                .pick("无法发起系统挂载", "Failed to start system mount")
+                .to_string())
         }
     }
     #[cfg(target_os = "linux")]
@@ -1019,13 +1080,20 @@ fn mount_network_share(url: String) -> Result<(), String> {
         if status.success() {
             Ok(())
         } else {
-            Err("无法发起系统挂载".to_string())
+            Err(loc
+                .pick("无法发起系统挂载", "Failed to start system mount")
+                .to_string())
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = trimmed;
-        Err("请在系统文件管理器中映射网络驱动器".to_string())
+        Err(loc
+            .pick(
+                "请在系统文件管理器中映射网络驱动器",
+                "Map the network drive in your system file manager",
+            )
+            .to_string())
     }
 }
 
@@ -1040,6 +1108,7 @@ fn save_desktop_settings(
     settings.max_domains_per_5s = settings.max_domains_per_5s.clamp(2, 50);
     settings.gen_password_length = settings.gen_password_length.clamp(12, 64);
     settings.gen_passphrase_words = settings.gen_passphrase_words.clamp(4, 10);
+    settings.language = normalize_language_pref(&settings.language);
 
     let prev = load_prefs();
     let had_conflict = state
@@ -1071,6 +1140,7 @@ fn save_desktop_settings(
     if let Ok(menu) = build_app_menu(&app, &settings) {
         let _ = app.set_menu(menu);
     }
+    refresh_tray_locale(&app, &state, &settings.language);
     if let Ok(guard) = state.holder.lock() {
         if let Some(daemon) = &guard.daemon {
             if let Ok(mut d) = daemon.try_lock() {
@@ -1296,14 +1366,23 @@ fn install_cli_to_path() -> Result<CliAndSkillStatus, String> {
                 return Ok(get_cli_and_skill_status());
             }
         }
-        Err("无法写入 /usr/local/bin 或 ~/.local/bin，请检查目录权限".to_string())
+        Err(current_locale()
+            .pick(
+                "无法写入 /usr/local/bin 或 ~/.local/bin，请检查目录权限",
+                "Cannot write to /usr/local/bin or ~/.local/bin. Check directory permissions.",
+            )
+            .to_string())
     }
     #[cfg(windows)]
     {
         let target = preferred_cli_install_paths()
             .into_iter()
             .next()
-            .ok_or_else(|| "无法定位安装目录".to_string())?;
+            .ok_or_else(|| {
+                current_locale()
+                    .pick("无法定位安装目录", "Cannot locate installation directory")
+                    .to_string()
+            })?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -1332,7 +1411,9 @@ fn uninstall_cli() -> Result<CliAndSkillStatus, String> {
 fn install_ai_skill() -> Result<CliAndSkillStatus, String> {
     let targets = default_skill_target_paths();
     if targets.is_empty() {
-        return Err("无法定位用户主目录".to_string());
+        return Err(current_locale()
+            .pick("无法定位用户主目录", "Cannot locate home directory")
+            .to_string());
     }
     for target in targets {
         if let Some(parent) = target.parent() {
@@ -1345,13 +1426,12 @@ fn install_ai_skill() -> Result<CliAndSkillStatus, String> {
 
 #[tauri::command]
 fn pick_kdbx_file() -> Result<Option<String>, String> {
+    let title = current_locale().pick("选择数据库文件", "Choose Database File");
     #[cfg(target_os = "macos")]
     {
+        let script = format!("POSIX path of (choose file with prompt \"{title}\")");
         let out = Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose file with prompt \"选择数据库文件\")",
-            ])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1362,6 +1442,7 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = title;
         let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'WirePass (*.kdbx)|*.kdbx|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
@@ -1372,12 +1453,9 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let title_arg = format!("--title={title}");
         let out = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--file-filter=*.kdbx",
-                "--title=选择数据库文件",
-            ])
+            .args(["--file-selection", "--file-filter=*.kdbx", &title_arg])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1388,19 +1466,21 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
+        let _ = title;
         Ok(None)
     }
 }
 
 #[tauri::command]
 fn save_kdbx_file() -> Result<Option<String>, String> {
+    let title = current_locale().pick("新建数据库", "Create Database");
     #[cfg(target_os = "macos")]
     {
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"{title}\" default name \"WirePass.kdbx\")"
+        );
         let out = Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose file name with prompt \"新建数据库\" default name \"WirePass.kdbx\")",
-            ])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1414,6 +1494,7 @@ fn save_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = title;
         let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'WirePass (*.kdbx)|*.kdbx'; $d.FileName = 'WirePass.kdbx'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
@@ -1424,8 +1505,14 @@ fn save_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let title_arg = format!("--title={title}");
         let out = Command::new("zenity")
-            .args(["--file-selection", "--save", "--filename=WirePass.kdbx"])
+            .args([
+                "--file-selection",
+                "--save",
+                "--filename=WirePass.kdbx",
+                &title_arg,
+            ])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1436,19 +1523,19 @@ fn save_kdbx_file() -> Result<Option<String>, String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
+        let _ = title;
         Ok(None)
     }
 }
 
 #[tauri::command]
 fn pick_keyfile() -> Result<Option<String>, String> {
+    let title = current_locale().pick("选择密钥文件", "Choose Key File");
     #[cfg(target_os = "macos")]
     {
+        let script = format!("POSIX path of (choose file with prompt \"{title}\")");
         let out = Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose file with prompt \"选择密钥文件\")",
-            ])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1459,6 +1546,7 @@ fn pick_keyfile() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = title;
         let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Key File (*.keyx;*.key)|*.keyx;*.key|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", script])
@@ -1469,8 +1557,9 @@ fn pick_keyfile() -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let title_arg = format!("--title={title}");
         let out = Command::new("zenity")
-            .args(["--file-selection", "--title=选择密钥文件"])
+            .args(["--file-selection", &title_arg])
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1481,12 +1570,15 @@ fn pick_keyfile() -> Result<Option<String>, String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
+        let _ = title;
         Ok(None)
     }
 }
 
 #[tauri::command]
 fn pick_ssh_key_file() -> Result<Option<String>, String> {
+    let loc = current_locale();
+    let title = loc.pick("选择 SSH 私钥文件", "Choose SSH Private Key");
     let chosen: Option<String> = {
         #[cfg(target_os = "macos")]
         {
@@ -1495,11 +1587,10 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
                 .filter(|p| p.is_dir())
             {
                 Some(ssh_dir) => format!(
-                    "POSIX path of (choose file with prompt \"选择 SSH 私钥文件\" default location (POSIX file \"{}\") with invisibles)",
+                    "POSIX path of (choose file with prompt \"{title}\" default location (POSIX file \"{}\") with invisibles)",
                     ssh_dir.to_string_lossy().replace('"', "\\\"")
                 ),
-                None => "POSIX path of (choose file with prompt \"选择 SSH 私钥文件\" with invisibles)"
-                    .to_string(),
+                None => format!("POSIX path of (choose file with prompt \"{title}\" with invisibles)"),
             };
             let out = Command::new("osascript")
                 .args(["-e", &script])
@@ -1514,6 +1605,7 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
         }
         #[cfg(target_os = "windows")]
         {
+            let _ = title;
             let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
             let out = Command::new("powershell")
                 .args(["-NoProfile", "-Command", script])
@@ -1524,8 +1616,9 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
         }
         #[cfg(target_os = "linux")]
         {
+            let title_arg = format!("--title={title}");
             let out = Command::new("zenity")
-                .args(["--file-selection", "--title=选择 SSH 私钥文件"])
+                .args(["--file-selection", &title_arg])
                 .output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
@@ -1537,6 +1630,7 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
+            let _ = title;
             None
         }
     };
@@ -1546,9 +1640,17 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
     };
     let bytes = fs::read(&path).map_err(|e| e.to_string())?;
     if bytes.len() > 65_536 {
-        return Err("私钥文件过大".to_string());
+        return Err(loc
+            .pick("私钥文件过大", "Private key file is too large")
+            .to_string());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "文件不是有效的文本格式私钥".to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        loc.pick(
+            "文件不是有效的文本格式私钥",
+            "File is not a valid text private key",
+        )
+        .to_string()
+    })?;
     Ok(Some(text))
 }
 
@@ -1607,6 +1709,14 @@ fn build_macos_tray_template_icon(locked: bool) -> tauri::image::Image<'static> 
     tauri::image::Image::new_owned(rgba, size, size)
 }
 
+fn tray_tooltip_text(loc: AppLocale, locked: bool) -> &'static str {
+    if locked {
+        loc.pick("WirePass · 已锁定", "WirePass · Locked")
+    } else {
+        loc.pick("WirePass · 已解锁", "WirePass · Unlocked")
+    }
+}
+
 fn update_tray_lock_icon(app: &tauri::AppHandle, locked: bool) {
     let Some(tray) = app.tray_by_id("wirepass-tray") else {
         return;
@@ -1615,11 +1725,7 @@ fn update_tray_lock_icon(app: &tauri::AppHandle, locked: bool) {
     {
         let _ = tray.set_icon_templated(Some(build_macos_tray_template_icon(locked)));
     }
-    let _ = tray.set_tooltip(Some(if locked {
-        "WirePass · 已锁定"
-    } else {
-        "WirePass · 已解锁"
-    }));
+    let _ = tray.set_tooltip(Some(tray_tooltip_text(current_locale(), locked)));
 }
 
 #[tauri::command]
@@ -1770,7 +1876,12 @@ async fn install_app_update(
                             lock_embedded_daemon_sync(&app, "app_update");
                             let _ = Command::new("/bin/sh").arg(&script_path).spawn();
                             app.exit(0);
-                            return Ok("正在替换并重启 WirePass".to_string());
+                            return Ok(current_locale()
+                                .pick(
+                                    "正在替换并重启 WirePass",
+                                    "Replacing and restarting WirePass",
+                                )
+                                .to_string());
                         }
                     } else {
                         let _ = Command::new("hdiutil")
@@ -1781,7 +1892,12 @@ async fn install_app_update(
             }
         }
         let _ = Command::new("open").arg(&dest_path).spawn();
-        Ok("已完成下载校验，请安装打开的镜像".to_string())
+        Ok(current_locale()
+            .pick(
+                "已完成下载校验，请安装打开的镜像",
+                "Verified download. Install from the opened image.",
+            )
+            .to_string())
     }
 
     #[cfg(target_os = "windows")]
@@ -1791,7 +1907,9 @@ async fn install_app_update(
             .args(["/C", "start", "", &dest_path.to_string_lossy()])
             .spawn()
             .map_err(|e| e.to_string())?;
-        Ok("已启动新版安装程序".to_string())
+        Ok(current_locale()
+            .pick("已启动新版安装程序", "Launched updated installer")
+            .to_string())
     }
 
     #[cfg(target_os = "linux")]
@@ -1800,13 +1918,25 @@ async fn install_app_update(
         if let Some(parent) = dest_path.parent() {
             let _ = Command::new("xdg-open").arg(parent).spawn();
         }
-        Ok(format!("已下载并校验：{}", dest_path.display()))
+        let path_str = dest_path.display();
+        Ok(current_locale()
+            .pick(
+                &format!("已下载并校验：{path_str}"),
+                &format!("Downloaded and verified: {path_str}"),
+            )
+            .to_string())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = app;
-        Ok(format!("已下载：{}", dest_path.display()))
+        let path_str = dest_path.display();
+        Ok(current_locale()
+            .pick(
+                &format!("已下载：{path_str}"),
+                &format!("Downloaded: {path_str}"),
+            )
+            .to_string())
     }
 }
 
@@ -1814,27 +1944,35 @@ fn build_app_menu(
     app: &tauri::AppHandle,
     settings: &DesktopSettings,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let open_settings = MenuItemBuilder::with_id("open-settings", "设置…")
+    let loc = locale_for_pref(&settings.language);
+    let open_settings = MenuItemBuilder::with_id("open-settings", loc.pick("设置…", "Settings…"))
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
-    let mut qp_builder = MenuItemBuilder::with_id("quick-pick", "快速搜索复制");
+    let mut qp_builder =
+        MenuItemBuilder::with_id("quick-pick", loc.pick("快速搜索复制", "Quick Pick"));
     if !settings.quick_pick_shortcut.trim().is_empty() {
         qp_builder = qp_builder.accelerator(settings.quick_pick_shortcut.trim());
     }
     let open_quick_pick = qp_builder.build(app)?;
 
-    let mut new_builder = MenuItemBuilder::with_id("new-entry", "新建密码条目");
+    let mut new_builder =
+        MenuItemBuilder::with_id("new-entry", loc.pick("新建密码条目", "New Entry"));
     if !settings.new_entry_shortcut.trim().is_empty() {
         new_builder = new_builder.accelerator(settings.new_entry_shortcut.trim());
     }
     let new_entry = new_builder.build(app)?;
 
-    let mut lock_builder = MenuItemBuilder::with_id("lock-vault-all", "锁定全部");
+    let mut lock_builder =
+        MenuItemBuilder::with_id("lock-vault-all", loc.pick("锁定全部", "Lock All"));
     if !settings.lock_shortcut.trim().is_empty() {
         lock_builder = lock_builder.accelerator(settings.lock_shortcut.trim());
     }
     let lock_all = lock_builder.build(app)?;
-    let lock_db_only = MenuItemBuilder::with_id("lock-vault-keep-ssh", "仅锁数据库").build(app)?;
+    let lock_db_only = MenuItemBuilder::with_id(
+        "lock-vault-keep-ssh",
+        loc.pick("仅锁数据库", "Lock Vault Only"),
+    )
+    .build(app)?;
 
     let app_submenu = SubmenuBuilder::new(app, "WirePass")
         .item(&open_settings)
@@ -1844,18 +1982,42 @@ fn build_app_menu(
         .item(&lock_all)
         .item(&lock_db_only)
         .separator()
-        .item(&PredefinedMenuItem::hide(app, Some("隐藏 WirePass"))?)
-        .item(&PredefinedMenuItem::quit(app, Some("退出 WirePass"))?)
+        .item(&PredefinedMenuItem::hide(
+            app,
+            Some(loc.pick("隐藏 WirePass", "Hide WirePass")),
+        )?)
+        .item(&PredefinedMenuItem::quit(
+            app,
+            Some(loc.pick("退出 WirePass", "Quit WirePass")),
+        )?)
         .build()?;
 
-    let edit_submenu = SubmenuBuilder::new(app, "编辑")
-        .item(&PredefinedMenuItem::undo(app, Some("撤销"))?)
-        .item(&PredefinedMenuItem::redo(app, Some("重做"))?)
+    let edit_submenu = SubmenuBuilder::new(app, loc.pick("编辑", "Edit"))
+        .item(&PredefinedMenuItem::undo(
+            app,
+            Some(loc.pick("撤销", "Undo")),
+        )?)
+        .item(&PredefinedMenuItem::redo(
+            app,
+            Some(loc.pick("重做", "Redo")),
+        )?)
         .separator()
-        .item(&PredefinedMenuItem::cut(app, Some("剪切"))?)
-        .item(&PredefinedMenuItem::copy(app, Some("拷贝"))?)
-        .item(&PredefinedMenuItem::paste(app, Some("粘贴"))?)
-        .item(&PredefinedMenuItem::select_all(app, Some("全选"))?)
+        .item(&PredefinedMenuItem::cut(
+            app,
+            Some(loc.pick("剪切", "Cut")),
+        )?)
+        .item(&PredefinedMenuItem::copy(
+            app,
+            Some(loc.pick("拷贝", "Copy")),
+        )?)
+        .item(&PredefinedMenuItem::paste(
+            app,
+            Some(loc.pick("粘贴", "Paste")),
+        )?)
+        .item(&PredefinedMenuItem::select_all(
+            app,
+            Some(loc.pick("全选", "Select All")),
+        )?)
         .build()?;
 
     MenuBuilder::new(app)
@@ -1864,18 +2026,38 @@ fn build_app_menu(
         .build()
 }
 
-fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    let show_item = MenuItemBuilder::with_id("tray-show", "打开 WirePass").build(app)?;
-    let quick_item = MenuItemBuilder::with_id("tray-quick-pick", "快速搜索复制").build(app)?;
-    let lock_item = MenuItemBuilder::with_id("tray-lock-all", "锁定全部").build(app)?;
-    let lock_keep_ssh_item =
-        MenuItemBuilder::with_id("tray-lock-keep-ssh", "仅锁数据库").build(app)?;
-    let clear_ssh_item = MenuItemBuilder::with_id("tray-ssh-clear", "清理 SSH 密钥").build(app)?;
-    let backup_item = MenuItemBuilder::with_id("tray-backup", "立即多云备份").build(app)?;
-    let settings_item = MenuItemBuilder::with_id("tray-settings", "设置…").build(app)?;
-    let quit_item = MenuItemBuilder::with_id("tray-quit", "退出 WirePass").build(app)?;
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    loc: AppLocale,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let show_item =
+        MenuItemBuilder::with_id("tray-show", loc.pick("打开 WirePass", "Open WirePass"))
+            .build(app)?;
+    let quick_item =
+        MenuItemBuilder::with_id("tray-quick-pick", loc.pick("快速搜索复制", "Quick Pick"))
+            .build(app)?;
+    let lock_item =
+        MenuItemBuilder::with_id("tray-lock-all", loc.pick("锁定全部", "Lock All")).build(app)?;
+    let lock_keep_ssh_item = MenuItemBuilder::with_id(
+        "tray-lock-keep-ssh",
+        loc.pick("仅锁数据库", "Lock Vault Only"),
+    )
+    .build(app)?;
+    let clear_ssh_item = MenuItemBuilder::with_id(
+        "tray-ssh-clear",
+        loc.pick("清理 SSH 密钥", "Clear SSH Keys"),
+    )
+    .build(app)?;
+    let backup_item =
+        MenuItemBuilder::with_id("tray-backup", loc.pick("立即多云备份", "Back Up Now"))
+            .build(app)?;
+    let settings_item =
+        MenuItemBuilder::with_id("tray-settings", loc.pick("设置…", "Settings…")).build(app)?;
+    let quit_item =
+        MenuItemBuilder::with_id("tray-quit", loc.pick("退出 WirePass", "Quit WirePass"))
+            .build(app)?;
 
-    let tray_menu = MenuBuilder::new(app)
+    MenuBuilder::new(app)
         .item(&show_item)
         .item(&quick_item)
         .item(&lock_item)
@@ -1886,11 +2068,38 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .item(&settings_item)
         .separator()
         .item(&quit_item)
-        .build()?;
+        .build()
+}
+
+fn refresh_tray_locale(
+    app: &tauri::AppHandle,
+    state: &tauri::State<'_, ManagedDesktopState>,
+    language_pref: &str,
+) {
+    let loc = locale_for_pref(language_pref);
+    let Some(tray) = app.tray_by_id("wirepass-tray") else {
+        return;
+    };
+    if let Ok(menu) = build_tray_menu(app, loc) {
+        let _ = tray.set_menu(Some(menu));
+    }
+    let locked = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.daemon.clone())
+        .and_then(|daemon| daemon.try_lock().ok().map(|d| d.is_locked()))
+        .unwrap_or(true);
+    let _ = tray.set_tooltip(Some(tray_tooltip_text(loc, locked)));
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let loc = current_locale();
+    let tray_menu = build_tray_menu(app, loc)?;
 
     let mut builder = TrayIconBuilder::with_id("wirepass-tray")
         .menu(&tray_menu)
-        .tooltip("WirePass · 已锁定")
+        .tooltip(tray_tooltip_text(loc, true))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show" => focus_main_window(app),
             "tray-quick-pick" => dispatch_window_event(app, "wirepass-summon", true),
