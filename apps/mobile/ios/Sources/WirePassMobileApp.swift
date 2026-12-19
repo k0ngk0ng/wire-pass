@@ -13,6 +13,8 @@ final class VaultStore: ObservableObject {
     @Published var navPath: [VaultRoute] = []
     @Published var revision = 0
     @Published var toastMessage: String?
+    @Published var clipboardExpiresAt: Date?
+    let clipboardTotalSecs: Double = 20
 
     let ffi = WirePassFfiBridge()
     private let keyStore = SecureEnclaveKeyStore()
@@ -626,6 +628,10 @@ final class VaultStore: ObservableObject {
     }
 
     func lock() {
+        if clipboardExpiresAt != nil {
+            UIPasteboard.general.items = []
+            clipboardExpiresAt = nil
+        }
         activeDatabase = nil
         isReadOnly = false
         navPath.removeAll()
@@ -645,15 +651,23 @@ final class VaultStore: ObservableObject {
     }
 
     func copySensitive(_ value: String, label: String = "已复制") {
+        let expires = Date().addingTimeInterval(clipboardTotalSecs)
         let item: [String: Any] = [UTType.utf8PlainText.identifier: value]
         UIPasteboard.general.setItems(
             [item],
             options: [
                 .localOnly: true,
-                .expirationDate: Date().addingTimeInterval(20)
+                .expirationDate: expires
             ]
         )
-        showToast("\(label)，20 秒后清空")
+        clipboardExpiresAt = expires
+        showToast(label)
+    }
+
+    func clearClipboardNow() {
+        UIPasteboard.general.items = []
+        clipboardExpiresAt = nil
+        showToast("已清空剪贴板")
     }
 
     func copyPlain(_ value: String, label: String = "已复制") {
@@ -692,18 +706,54 @@ struct WirePassMobileApp: App {
                         }
                 }
 
-                if let toast = store.toastMessage {
-                    VStack {
-                        Spacer()
+                VStack(spacing: 8) {
+                    Spacer()
+                    if let toast = store.toastMessage {
                         Text(toast)
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                             .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.bottom, 28)
+                            .transition(.opacity)
                     }
-                    .transition(.opacity)
+                    if let expiresAt = store.clipboardExpiresAt {
+                        TimelineView(.periodic(from: .now, by: 0.1)) { context in
+                            let remain = max(0, expiresAt.timeIntervalSince(context.date))
+                            if remain > 0 {
+                                HStack(spacing: 10) {
+                                    Text("剪贴板 \(Int(ceil(remain)))s")
+                                        .font(.caption.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    ProgressView(value: remain, total: store.clipboardTotalSecs)
+                                        .tint(.blue)
+                                        .frame(width: 96)
+                                    Button {
+                                        store.clearClipboardNow()
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("立即清空剪贴板")
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+                            } else {
+                                Color.clear
+                                    .frame(width: 0, height: 0)
+                                    .onAppear {
+                                        if store.clipboardExpiresAt == expiresAt {
+                                            store.clipboardExpiresAt = nil
+                                        }
+                                    }
+                            }
+                        }
+                    }
                 }
+                .padding(.bottom, 22)
             }
             .preferredColorScheme(.dark)
             .onChange(of: scenePhase) { _, next in
@@ -1336,6 +1386,14 @@ struct GroupBrowserView: View {
                         .background(Color.green.opacity(0.18), in: Capsule())
                         .foregroundStyle(.green)
                 }
+                if item.has_ssh_key == true {
+                    Text("SSH")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
             }
             .padding(.vertical, 2)
         }
@@ -1463,6 +1521,19 @@ struct EntryDetailView: View {
                                 Image(systemName: "doc.on.doc")
                             }
                             .buttonStyle(.borderless)
+                        }
+                    }
+
+                    if d.ssh_private_key_present == true {
+                        HStack {
+                            Text("SSH 密钥").foregroundStyle(.secondary)
+                            Spacer()
+                            Text("已配置")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.orange)
                         }
                     }
                 }

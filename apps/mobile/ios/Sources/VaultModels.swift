@@ -77,6 +77,7 @@ struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
     let group: String
     let reference: String?
     let has_totp: Bool
+    let has_ssh_key: Bool?
     let match_snippet: String?
 }
 
@@ -92,6 +93,7 @@ struct KdbxEntrySecret: Decodable, Identifiable {
     let totp_secret: String?
     let totp: String?
     let totp_remaining_secs: Int?
+    let ssh_private_key_present: Bool?
     let history_count: Int?
 }
 

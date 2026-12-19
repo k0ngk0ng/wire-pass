@@ -3,13 +3,16 @@ use base64::Engine;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 use wire_pass_core::kdbx::{open_kdbx_file, save_kdbx4_atomic};
-use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxGroup, KdbxKdfParams};
+use wire_pass_core::kdbx_model::{
+    CompositeKey, KdbxBinary, KdbxDatabase, KdbxEntry, KdbxGroup, KdbxKdfParams,
+};
 use wire_pass_core::keyfile::{load_keyfile, write_keyfile_v2};
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
 use wire_pass_core::totp::{generate_totp, TotpAlgorithm};
@@ -125,7 +128,26 @@ fn collect_groups(group: &KdbxGroup, recycle_id: Option<Uuid>, prefix: &str, out
     }
 }
 
-fn entry_summary_json(entry: &KdbxEntry, group_path: &str, match_snippet: Option<String>) -> Value {
+fn entry_has_ssh_key(entry: &KdbxEntry, binaries: &BTreeMap<usize, KdbxBinary>) -> bool {
+    if entry.ssh_private_key().is_some() {
+        return true;
+    }
+    entry.binary_refs.values().any(|idx| {
+        binaries.get(idx).is_some_and(|b| {
+            std::str::from_utf8(&b.data).is_ok_and(|t| {
+                let s = t.trim();
+                s.contains("-----BEGIN ") && s.contains("PRIVATE KEY-----")
+            })
+        })
+    })
+}
+
+fn entry_summary_json(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+    group_path: &str,
+    match_snippet: Option<String>,
+) -> Value {
     let tags: Vec<String> = entry
         .tags
         .split([';', ','])
@@ -141,7 +163,8 @@ fn entry_summary_json(entry: &KdbxEntry, group_path: &str, match_snippet: Option
         "group": group_path,
         "reference": entry_reference(group_path, entry.title()),
         "tags": tags,
-        "has_totp": entry.totp_secret().is_some()
+        "has_totp": entry.totp_secret().is_some(),
+        "has_ssh_key": entry_has_ssh_key(entry, binaries)
     });
     if let Some(snippet) = match_snippet {
         obj["match_snippet"] = json!(snippet);
@@ -152,11 +175,15 @@ fn entry_summary_json(entry: &KdbxEntry, group_path: &str, match_snippet: Option
 fn list_entries_json(db: &KdbxDatabase) -> Vec<Value> {
     db.all_entries(false)
         .into_iter()
-        .map(|(entry, _, group_path)| entry_summary_json(entry, &group_path, None))
+        .map(|(entry, _, group_path)| entry_summary_json(entry, &db.binaries, &group_path, None))
         .collect()
 }
 
-fn entry_detail_json(entry: &KdbxEntry, group_path: &str) -> Value {
+fn entry_detail_json(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+    group_path: &str,
+) -> Value {
     let now = now_unix_secs();
     let totp_secret = entry.totp_secret();
     let (totp, totp_remaining_secs) = match &totp_secret {
@@ -186,6 +213,7 @@ fn entry_detail_json(entry: &KdbxEntry, group_path: &str) -> Value {
         "totp_secret": totp_secret,
         "totp": totp,
         "totp_remaining_secs": totp_remaining_secs,
+        "ssh_private_key_present": entry_has_ssh_key(entry, binaries),
         "history_count": entry.history.len(),
         "updated_at": entry.times.last_modification_time.to_rfc3339()
     })
@@ -353,7 +381,7 @@ pub extern "C" fn wire_pass_kdbx_get_entry(
     let Some((entry, _, group_path)) = db.root.find_entry(uuid) else {
         return err_json("entry not found");
     };
-    ok_json(entry_detail_json(entry, &group_path))
+    ok_json(entry_detail_json(entry, &db.binaries, &group_path))
 }
 
 #[no_mangle]
@@ -574,7 +602,7 @@ pub extern "C" fn wire_pass_session_browse(group_uuid: *const c_char) -> *mut c_
     let entries: Vec<Value> = group
         .entries
         .iter()
-        .map(|e| entry_summary_json(e, &path, None))
+        .map(|e| entry_summary_json(e, &session.db.binaries, &path, None))
         .collect();
     ok_json(json!({
         "group_id": group.uuid.to_string(),
@@ -611,7 +639,7 @@ pub extern "C" fn wire_pass_session_search(query: *const c_char) -> *mut c_char 
         .filter(|(entry, _, group_path)| entry.matches_query(trimmed, group_path))
         .map(|(entry, _, group_path)| {
             let snippet = entry.search_snippet(trimmed);
-            entry_summary_json(entry, &group_path, snippet)
+            entry_summary_json(entry, &session.db.binaries, &group_path, snippet)
         })
         .collect();
     ok_json(json!(hits))
@@ -694,7 +722,7 @@ pub extern "C" fn wire_pass_session_get_entry(entry_uuid: *const c_char) -> *mut
     let Some((entry, _, group_path)) = session.db.root.find_entry(uuid) else {
         return err_json("entry not found");
     };
-    ok_json(entry_detail_json(entry, &group_path))
+    ok_json(entry_detail_json(entry, &session.db.binaries, &group_path))
 }
 
 #[no_mangle]
@@ -874,7 +902,7 @@ pub extern "C" fn wire_pass_session_save_entry(entry_json: *const c_char) -> *mu
     let Some((entry, _, group_path)) = session.db.root.find_entry(target_uuid) else {
         return err_json("entry not found after save");
     };
-    ok_json(entry_detail_json(entry, &group_path))
+    ok_json(entry_detail_json(entry, &session.db.binaries, &group_path))
 }
 
 #[no_mangle]

@@ -389,6 +389,9 @@ export function App() {
     try {
       const st = await client.status();
       setStatus(st);
+      if (tauriInvoke) {
+        void tauriInvoke('sync_tray_lock_state', { locked: st.locked }).catch(() => null);
+      }
       setDbPath(st.db_path);
       setKeyfilePath(st.keyfile_path);
       if (st.keyfile_path && !unlockKeyfile) {

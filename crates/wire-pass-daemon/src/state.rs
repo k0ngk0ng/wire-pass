@@ -265,6 +265,10 @@ impl DaemonCore {
         &self.db_path
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.open_db.is_none()
+    }
+
     pub fn set_sync_target(&mut self, target: SyncTarget) -> Result<SyncStatusDto, DaemonError> {
         target
             .validate()

@@ -272,6 +272,7 @@ fn lock_embedded_daemon_with_options(
         if let Ok(mut d) = daemon.try_lock() {
             d.lock_with_options(reason, clear_ssh_override);
         }
+        update_tray_lock_icon(app, true);
         dispatch_window_event(app, "wirepass-state-changed", false);
     }
 }
@@ -554,6 +555,7 @@ fn spawn_embedded_ssh_agent(socket_path: PathBuf, daemon: Arc<Mutex<DaemonCore>>
 }
 
 fn start_embedded_daemon(
+    app: &tauri::AppHandle,
     state: &ManagedDesktopState,
     db_path: PathBuf,
     keyfile_path: Option<PathBuf>,
@@ -602,6 +604,8 @@ fn start_embedded_daemon(
         core.unlock(Some(&pw), None, true)
             .map_err(|e| e.to_string())?;
     }
+    let initial_locked = core.is_locked();
+    update_tray_lock_icon(app, initial_locked);
 
     let mut token_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut token_bytes);
@@ -625,6 +629,7 @@ fn start_embedded_daemon(
     let router = build_router(app_state);
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
+    let ticker_app = app.clone();
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Runtime::new() else {
             let _ = tx.send(Err("failed to create tokio runtime".to_string()));
@@ -632,11 +637,20 @@ fn start_embedded_daemon(
         };
         rt.block_on(async move {
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                let mut last_locked = initial_locked;
                 loop {
                     ticker.tick().await;
-                    let mut d = sweep_arc.lock().await;
-                    d.check_idle_timeout();
+                    let locked = {
+                        let mut d = sweep_arc.lock().await;
+                        d.check_idle_timeout();
+                        d.is_locked()
+                    };
+                    if locked != last_locked {
+                        last_locked = locked;
+                        update_tray_lock_icon(&ticker_app, locked);
+                        dispatch_window_event(&ticker_app, "wirepass-state-changed", false);
+                    }
                 }
             });
 
@@ -683,6 +697,7 @@ fn start_embedded_daemon(
 
 #[tauri::command]
 fn bootstrap_desktop(
+    app: tauri::AppHandle,
     state: tauri::State<'_, ManagedDesktopState>,
 ) -> Result<BootstrapResponse, String> {
     let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
@@ -702,7 +717,7 @@ fn bootstrap_desktop(
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from);
             let (daemon_url, token, ssh_agent_socket) =
-                start_embedded_daemon(&state, path, kf, None)?;
+                start_embedded_daemon(&app, &state, path, kf, None)?;
             return Ok(BootstrapResponse {
                 mode: "ready".to_string(),
                 daemon_url,
@@ -737,6 +752,7 @@ fn bootstrap_desktop(
 
 #[tauri::command]
 fn create_and_start_kdbx(
+    app: tauri::AppHandle,
     state: tauri::State<'_, ManagedDesktopState>,
     db_path: String,
     keyfile_path: Option<String>,
@@ -776,6 +792,7 @@ fn create_and_start_kdbx(
     write_prefs(&prefs)?;
 
     let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(
+        &app,
         &state,
         path.clone(),
         kf_opt.as_ref().map(PathBuf::from),
@@ -803,6 +820,7 @@ fn create_and_start_kdbx(
 
 #[tauri::command]
 fn open_and_start_kdbx(
+    app: tauri::AppHandle,
     state: tauri::State<'_, ManagedDesktopState>,
     db_path: String,
     keyfile_path: Option<String>,
@@ -820,6 +838,7 @@ fn open_and_start_kdbx(
     write_prefs(&prefs)?;
 
     let (daemon_url, token, ssh_agent_socket) = start_embedded_daemon(
+        &app,
         &state,
         path.clone(),
         kf_opt.as_ref().map(PathBuf::from),
@@ -1435,7 +1454,7 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn build_macos_tray_template_icon() -> tauri::image::Image<'static> {
+fn build_macos_tray_template_icon(locked: bool) -> tauri::image::Image<'static> {
     let size: u32 = 44;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let samples: u32 = 8;
@@ -1450,10 +1469,21 @@ fn build_macos_tray_template_icon() -> tauri::image::Image<'static> {
                     let y = (py as f32 + (sy as f32 + 0.5) / samples as f32) * 0.5;
 
                     let dx = (x - 11.0).abs();
-                    let shackle_sdf = if y <= 7.75 {
-                        (dx.hypot(y - 7.75) - 3.5).abs() - 1.15
+                    let shackle_sdf = if locked {
+                        if y <= 7.75 {
+                            (dx.hypot(y - 7.75) - 3.5).abs() - 1.15
+                        } else {
+                            (dx - 3.5).hypot((y - 11.0).max(0.0)) - 1.15
+                        }
                     } else {
-                        (dx - 3.5).hypot((y - 11.0).max(0.0)) - 1.15
+                        let cy = 6.2f32;
+                        if y <= cy {
+                            (dx.hypot(y - cy) - 3.5).abs() - 1.15
+                        } else {
+                            let left_leg = (x - 7.5).hypot((y - 11.0).max(0.0)) - 1.15;
+                            let right_cap = (x - 14.5).hypot(y - cy) - 1.15;
+                            left_leg.min(right_cap)
+                        }
                     };
 
                     let qx = dx - 4.0;
@@ -1476,6 +1506,26 @@ fn build_macos_tray_template_icon() -> tauri::image::Image<'static> {
     }
 
     tauri::image::Image::new_owned(rgba, size, size)
+}
+
+fn update_tray_lock_icon(app: &tauri::AppHandle, locked: bool) {
+    let Some(tray) = app.tray_by_id("wirepass-tray") else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray.set_icon_templated(Some(build_macos_tray_template_icon(locked)));
+    }
+    let _ = tray.set_tooltip(Some(if locked {
+        "WirePass · 已锁定"
+    } else {
+        "WirePass · 已解锁"
+    }));
+}
+
+#[tauri::command]
+fn sync_tray_lock_state(app: tauri::AppHandle, locked: bool) {
+    update_tray_lock_icon(&app, locked);
 }
 
 fn build_app_menu(
@@ -1554,9 +1604,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .item(&quit_item)
         .build()?;
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("wirepass-tray")
         .menu(&tray_menu)
-        .tooltip("WirePass")
+        .tooltip("WirePass · 已锁定")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray-show" => focus_main_window(app),
             "tray-quick-pick" => dispatch_window_event(app, "wirepass-summon", true),
@@ -1587,7 +1637,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        builder = builder.icon_templated(build_macos_tray_template_icon());
+        builder = builder.icon_templated(build_macos_tray_template_icon(true));
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1709,7 +1759,8 @@ fn main() {
             pick_kdbx_file,
             save_kdbx_file,
             pick_keyfile,
-            pick_ssh_key_file
+            pick_ssh_key_file,
+            sync_tray_lock_state
         ])
         .build(tauri::generate_context!());
 
