@@ -1,4 +1,6 @@
 use crate::nmh::run_nmh_loop;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs;
@@ -124,6 +126,14 @@ pub enum Commands {
     Merge,
     Sync,
     Backup,
+    Attachment {
+        #[command(subcommand)]
+        action: AttachmentCommand,
+    },
+    History {
+        #[command(subcommand)]
+        action: HistoryCommand,
+    },
     Genpass {
         #[arg(long, default_value_t = 24)]
         length: usize,
@@ -152,6 +162,38 @@ pub enum BioCommand {
 #[derive(Debug, Subcommand)]
 pub enum SshCommand {
     Clear,
+    List,
+    Load { entry_id: String },
+    Unload { entry_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AttachmentCommand {
+    List {
+        entry_id: String,
+    },
+    Add {
+        entry_id: String,
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Save {
+        entry_id: String,
+        name: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Remove {
+        entry_id: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommand {
+    List { entry_id: String },
+    Restore { entry_id: String, index: usize },
 }
 
 fn default_token_path() -> PathBuf {
@@ -214,6 +256,30 @@ async fn daemon_post(daemon: &str, token: &str, path: &str, body: Value) -> Resu
         .post(url)
         .bearer_auth(token)
         .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.as_u16() == 204 {
+        return Ok(json!({ "ok": true }));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon error")
+            .to_string());
+    }
+    Ok(val)
+}
+
+async fn daemon_delete(daemon: &str, token: &str, path: &str) -> Result<Value, String> {
+    let client = http_client()?;
+    let url = format!("{}{}", daemon.trim_end_matches('/'), path);
+    let resp = client
+        .delete(url)
+        .bearer_auth(token)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -373,6 +439,35 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
             SshCommand::Clear => {
                 let token = read_token(cli.token_file.as_ref())?;
                 let res = daemon_post(&daemon_url, &token, "/v1/ssh/clear", json!({})).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            SshCommand::List => {
+                let token = read_token(cli.token_file.as_ref())?;
+                let res = daemon_get(&daemon_url, &token, "/v1/ssh/loaded").await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            SshCommand::Load { entry_id } => {
+                let token = read_token(cli.token_file.as_ref())?;
+                let path = format!("/v1/entries/{entry_id}/ssh/load");
+                let res = daemon_post(&daemon_url, &token, &path, json!({})).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            SshCommand::Unload { entry_id } => {
+                let token = read_token(cli.token_file.as_ref())?;
+                let path = format!("/v1/entries/{entry_id}/ssh/unload");
+                let res = daemon_post(&daemon_url, &token, &path, json!({})).await?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
@@ -576,6 +671,110 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
             );
             Ok(())
+        }
+        Commands::Attachment { action } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            match action {
+                AttachmentCommand::List { entry_id } => {
+                    let path = format!("/v1/entries/{entry_id}");
+                    let detail = daemon_get(&daemon_url, &token, &path).await?;
+                    let atts = detail.get("attachments").cloned().unwrap_or(json!([]));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&atts).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                AttachmentCommand::Add {
+                    entry_id,
+                    file,
+                    name,
+                } => {
+                    let bytes = fs::read(&file).map_err(|e| e.to_string())?;
+                    let att_name = name.unwrap_or_else(|| {
+                        file.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment.bin")
+                            .to_string()
+                    });
+                    let path = format!("/v1/entries/{entry_id}/attachment");
+                    let res = daemon_post(
+                        &daemon_url,
+                        &token,
+                        &path,
+                        json!({
+                            "name": att_name,
+                            "data_b64": B64.encode(&bytes)
+                        }),
+                    )
+                    .await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                AttachmentCommand::Save {
+                    entry_id,
+                    name,
+                    out,
+                } => {
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                    let path = format!("/v1/entries/{entry_id}/attachment?name={encoded}");
+                    let res = daemon_get(&daemon_url, &token, &path).await?;
+                    let b64 = res
+                        .get("data_b64")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "missing data_b64".to_string())?;
+                    let bytes = B64.decode(b64).map_err(|e| e.to_string())?;
+                    fs::write(&out, &bytes).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "saved": out.to_string_lossy(),
+                            "bytes": bytes.len()
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                AttachmentCommand::Remove { entry_id, name } => {
+                    let encoded: String =
+                        url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                    let path = format!("/v1/entries/{entry_id}/attachment?name={encoded}");
+                    let res = daemon_delete(&daemon_url, &token, &path).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+            }
+        }
+        Commands::History { action } => {
+            let token = read_token(cli.token_file.as_ref())?;
+            match action {
+                HistoryCommand::List { entry_id } => {
+                    let path = format!("/v1/entries/{entry_id}");
+                    let detail = daemon_get(&daemon_url, &token, &path).await?;
+                    let hist = detail.get("history").cloned().unwrap_or(json!([]));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&hist).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                HistoryCommand::Restore { entry_id, index } => {
+                    let path = format!("/v1/entries/{entry_id}/history/{index}/restore");
+                    let res = daemon_post(&daemon_url, &token, &path, json!({})).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+            }
         }
         Commands::Genpass {
             length,

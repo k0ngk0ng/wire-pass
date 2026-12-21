@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1654,6 +1656,160 @@ fn pick_ssh_key_file() -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+#[derive(Serialize)]
+struct PickedAttachmentFile {
+    name: String,
+    size_bytes: usize,
+    data_b64: String,
+}
+
+#[tauri::command]
+fn pick_attachment_file() -> Result<Option<PickedAttachmentFile>, String> {
+    let loc = current_locale();
+    let title = loc.pick("选择要导入的附件文件", "Choose Attachment File");
+    let chosen: Option<String> = {
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!("POSIX path of (choose file with prompt \"{title}\")");
+            let out = Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                None
+            } else {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = title;
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-Command", script])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let title_arg = format!("--title={title}");
+            let out = Command::new("zenity")
+                .args(["--file-selection", &title_arg])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                None
+            } else {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = title;
+            None
+        }
+    };
+    let Some(path_str) = chosen else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&path_str);
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if bytes.len() > 50 * 1024 * 1024 {
+        return Err(loc
+            .pick("附件文件超过 50 MB 上限", "Attachment exceeds 50 MB limit")
+            .to_string());
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    Ok(Some(PickedAttachmentFile {
+        name,
+        size_bytes: bytes.len(),
+        data_b64: B64.encode(&bytes),
+    }))
+}
+
+#[tauri::command]
+fn save_attachment_file(
+    suggested_name: String,
+    data_b64: String,
+) -> Result<Option<String>, String> {
+    let loc = current_locale();
+    let title = loc.pick("保存附件", "Save Attachment");
+    let clean_name = Path::new(&suggested_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment.bin")
+        .replace(['"', '\''], "");
+    let bytes = B64
+        .decode(data_b64.trim())
+        .map_err(|e| format!("invalid base64: {e}"))?;
+    let dest: Option<String> = {
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                "POSIX path of (choose file name with prompt \"{title}\" default name \"{clean_name}\")"
+            );
+            let out = Command::new("osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                None
+            } else {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = title;
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{clean_name}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+            );
+            let out = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let title_arg = format!("--title={title}");
+            let name_arg = format!("--filename={clean_name}");
+            let out = Command::new("zenity")
+                .args(["--file-selection", "--save", &name_arg, &title_arg])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                None
+            } else {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (title, clean_name);
+            None
+        }
+    };
+    let Some(dest_str) = dest else {
+        return Ok(None);
+    };
+    fs::write(&dest_str, &bytes).map_err(|e| e.to_string())?;
+    Ok(Some(dest_str))
+}
+
 #[cfg(target_os = "macos")]
 fn build_macos_tray_template_icon(locked: bool) -> tauri::image::Image<'static> {
     let size: u32 = 44;
@@ -2256,6 +2412,8 @@ fn main() {
             save_kdbx_file,
             pick_keyfile,
             pick_ssh_key_file,
+            pick_attachment_file,
+            save_attachment_file,
             sync_tray_lock_state,
             check_app_update,
             install_app_update,

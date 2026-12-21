@@ -331,3 +331,157 @@ fn locale_resolution_follows_system_and_defaults_unsupported_to_english() {
     assert_eq!(resolve_locale("zh", Some("en-US")), AppLocale::Zh);
     assert_eq!(resolve_locale("zh", Some("ja-JP")), AppLocale::Zh);
 }
+
+#[test]
+fn attachments_crud_dedup_search_prune_and_merge_roundtrip() {
+    let composite = CompositeKey::from_credentials(Some("Attach-Pass-2026!"), None).unwrap();
+    let mut db = KdbxDatabase::new("AttachVault", KdbxKdfParams::fast_for_tests());
+    let gid = db.ensure_group_by_name("Docs");
+    let mut e1 = KdbxEntry::new("SSL Cert");
+    let e1_id = e1.uuid;
+    let e2 = KdbxEntry::new("Backup Cert");
+    let e2_id = e2.uuid;
+    e1.set_str("Notes", "production cert", false);
+    db.root.find_group_mut(gid).unwrap().entries.push(e1);
+    db.root.find_group_mut(gid).unwrap().entries.push(e2);
+
+    assert!(db.set_entry_attachment(e1_id, "server.pem".to_string(), b"PEM-V1-DATA".to_vec()));
+    assert!(db.set_entry_attachment(e2_id, "copy.pem".to_string(), b"PEM-V1-DATA".to_vec()));
+    assert_eq!(db.binaries.len(), 1);
+    assert_eq!(
+        db.get_entry_attachment(e1_id, "server.pem")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"PEM-V1-DATA"
+    );
+
+    let (e1_ref, _, e1_path) = db.root.find_entry(e1_id).unwrap();
+    assert!(e1_ref.matches_query("server.pem", &e1_path));
+
+    assert!(db.set_entry_attachment(e1_id, "server.pem".to_string(), b"PEM-V2-DATA".to_vec()));
+    assert_eq!(
+        db.get_entry_attachment(e1_id, "server.pem")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"PEM-V2-DATA"
+    );
+    assert_eq!(
+        db.get_entry_history_attachment(e1_id, 1, "server.pem")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"PEM-V1-DATA"
+    );
+
+    assert!(db.remove_entry_attachment(e2_id, "copy.pem"));
+    assert!(db.get_entry_attachment(e2_id, "copy.pem").is_none());
+
+    let bytes = write_kdbx4_bytes(&db, &composite).unwrap();
+    let reopened = read_kdbx_bytes(&bytes, &composite).unwrap();
+    assert_eq!(
+        reopened
+            .get_entry_attachment(e1_id, "server.pem")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"PEM-V2-DATA"
+    );
+    assert_eq!(
+        reopened
+            .get_entry_history_attachment(e1_id, 1, "server.pem")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"PEM-V1-DATA"
+    );
+
+    let mut remote = KdbxDatabase::new("AttachVault", KdbxKdfParams::fast_for_tests());
+    let rgid = remote.ensure_group_by_name("Docs");
+    let e3 = KdbxEntry::new("Remote Key");
+    let e3_id = e3.uuid;
+    remote.root.find_group_mut(rgid).unwrap().entries.push(e3);
+    assert!(remote.set_entry_attachment(e3_id, "remote.txt".to_string(), b"REMOTE-ONLY".to_vec()));
+
+    let mut merged = reopened.clone();
+    let rep = merged.merge_from(&remote);
+    assert_eq!(rep.entries_added, 1);
+    assert_eq!(
+        merged
+            .get_entry_attachment(e3_id, "remote.txt")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"REMOTE-ONLY"
+    );
+    assert_eq!(
+        merged
+            .get_entry_attachment(e1_id, "server.pem")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"PEM-V2-DATA"
+    );
+}
+
+#[test]
+fn history_restore_preserves_all_fields_attachments_and_is_reversible() {
+    let mut db = KdbxDatabase::new("HistVault", KdbxKdfParams::fast_for_tests());
+    let gid = db.ensure_group_by_name("Ops");
+    let mut entry = KdbxEntry::new("DB Root");
+    let eid = entry.uuid;
+    entry.set_str("UserName", "root_v1", false);
+    entry.set_str("Password", "pass_v1", true);
+    entry.set_str("Notes", "important notes v1", false);
+    entry.set_str("Env", "staging", false);
+    entry.tags = "db;v1".to_string();
+    db.root.find_group_mut(gid).unwrap().entries.push(entry);
+    assert!(db.set_entry_attachment(eid, "ca.crt".to_string(), b"CERT-V1".to_vec()));
+
+    {
+        let e = db.root.find_entry_mut(eid).unwrap();
+        e.push_history_snapshot(10);
+        e.set_str("Title", "DB Root V2", false);
+        e.set_str("UserName", "root_v2", false);
+        e.set_str("Password", "pass_v2", true);
+        e.set_str("Notes", "notes v2", false);
+        e.set_str("Env", "prod", false);
+        e.tags = "db;v2".to_string();
+        e.binary_refs.clear();
+        e.times.last_modification_time = chrono::Utc::now();
+    }
+    db.prune_unused_binaries();
+
+    assert!(db.get_entry_attachment(eid, "ca.crt").is_none());
+    let hist_idx = {
+        let (e, _, _) = db.root.find_entry(eid).unwrap();
+        e.history
+            .iter()
+            .position(|h| h.notes() == "important notes v1" && h.binary_refs.contains_key("ca.crt"))
+            .unwrap()
+    };
+
+    assert!(db.restore_entry_history(eid, hist_idx));
+    let (restored, _, _) = db.root.find_entry(eid).unwrap();
+    assert_eq!(restored.title(), "DB Root");
+    assert_eq!(restored.username(), "root_v1");
+    assert_eq!(restored.password(), "pass_v1");
+    assert_eq!(restored.notes(), "important notes v1");
+    assert_eq!(restored.get_str("Env"), "staging");
+    assert_eq!(restored.tags, "db;v1");
+    assert_eq!(
+        db.get_entry_attachment(eid, "ca.crt")
+            .unwrap()
+            .data
+            .as_slice(),
+        b"CERT-V1"
+    );
+    let (restored2, _, _) = db.root.find_entry(eid).unwrap();
+    assert!(restored2.history.iter().any(|h| h.title() == "DB Root V2"));
+
+    let hist_before = restored2.history.len();
+    assert!(db.delete_entry_history(eid, 0));
+    let (after_del, _, _) = db.root.find_entry(eid).unwrap();
+    assert_eq!(after_del.history.len(), hist_before - 1);
+}

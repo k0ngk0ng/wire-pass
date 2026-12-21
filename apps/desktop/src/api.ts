@@ -42,6 +42,37 @@ export interface GroupNodeDto {
   children: GroupNodeDto[];
 }
 
+export interface AttachmentMetaDto {
+  name: string;
+  size_bytes: number;
+  mime_type: string;
+  preview_kind: 'image' | 'pdf' | 'text' | 'none';
+}
+
+export interface AttachmentDataDto {
+  name: string;
+  size_bytes: number;
+  mime_type: string;
+  preview_kind: 'image' | 'pdf' | 'text' | 'none';
+  data_b64: string;
+}
+
+export interface EntrySshPolicy {
+  allowed: boolean;
+  add_on_open: boolean;
+  remove_on_close: boolean;
+  confirm: boolean;
+  attachment_name: string | null;
+}
+
+export interface LoadedSshEntryDto {
+  uuid: string;
+  title: string;
+  group_path: string;
+  auto_load: boolean;
+  attachment_name: string | null;
+}
+
 export interface EntrySummaryDto {
   uuid: string;
   group_uuid: string;
@@ -53,6 +84,9 @@ export interface EntrySummaryDto {
   tags: string[];
   has_totp: boolean;
   has_ssh_key: boolean;
+  ssh_auto_load: boolean;
+  ssh_loaded: boolean;
+  attachment_count: number;
   ai_policy: AiEntryPolicy;
   updated_at: string;
   history_count: number;
@@ -61,10 +95,18 @@ export interface EntrySummaryDto {
 }
 
 export interface HistoryItemDto {
+  index: number;
   title: string;
   username: string;
   password: string;
   url: string;
+  notes: string;
+  tags: string[];
+  totp_secret: string | null;
+  ssh_private_key_present: boolean;
+  custom_fields: Record<string, string>;
+  attachments: AttachmentMetaDto[];
+  ai_policy: AiEntryPolicy;
   updated_at: string;
 }
 
@@ -83,6 +125,10 @@ export interface EntryDetailDto {
   totp_code: string | null;
   totp_remaining_secs: number | null;
   ssh_private_key_present: boolean;
+  ssh_policy: EntrySshPolicy;
+  ssh_loaded: boolean;
+  ssh_candidate_attachments: string[];
+  attachments: AttachmentMetaDto[];
   custom_fields: Record<string, string>;
   ai_policy: AiEntryPolicy;
   created_at: string;
@@ -405,6 +451,69 @@ export class DaemonClient {
 
   clearSshKeys(): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/ssh/clear', { method: 'POST' });
+  }
+
+  listLoadedSshEntries(): Promise<LoadedSshEntryDto[]> {
+    return this.request<LoadedSshEntryDto[]>('/v1/ssh/loaded');
+  }
+
+  getAttachment(uuid: string, name: string): Promise<AttachmentDataDto> {
+    return this.request<AttachmentDataDto>(
+      `/v1/entries/${encodeURIComponent(uuid)}/attachment?name=${encodeURIComponent(name)}`
+    );
+  }
+
+  putAttachment(uuid: string, name: string, dataB64: string): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}/attachment`, {
+      method: 'POST',
+      body: JSON.stringify({ name, data_b64: dataB64 })
+    });
+  }
+
+  deleteAttachment(uuid: string, name: string): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(
+      `/v1/entries/${encodeURIComponent(uuid)}/attachment?name=${encodeURIComponent(name)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  getHistoryAttachment(uuid: string, index: number, name: string): Promise<AttachmentDataDto> {
+    return this.request<AttachmentDataDto>(
+      `/v1/entries/${encodeURIComponent(uuid)}/history/${index}/attachment?name=${encodeURIComponent(name)}`
+    );
+  }
+
+  restoreHistory(uuid: string, index: number): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(
+      `/v1/entries/${encodeURIComponent(uuid)}/history/${index}/restore`,
+      { method: 'POST' }
+    );
+  }
+
+  deleteHistory(uuid: string, index: number): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(
+      `/v1/entries/${encodeURIComponent(uuid)}/history/${index}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  setEntrySshPolicy(uuid: string, policy: EntrySshPolicy): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}/ssh-policy`, {
+      method: 'POST',
+      body: JSON.stringify(policy)
+    });
+  }
+
+  loadEntrySshKey(uuid: string): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}/ssh/load`, {
+      method: 'POST'
+    });
+  }
+
+  unloadEntrySshKey(uuid: string): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}/ssh/unload`, {
+      method: 'POST'
+    });
   }
 
   listGroups(): Promise<GroupNodeDto> {

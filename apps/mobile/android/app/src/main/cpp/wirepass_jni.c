@@ -207,6 +207,88 @@ Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionDeleteEntry(
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionGetAttachment(
+    JNIEnv *env, jobject thiz, jstring entry_uuid, jstring name) {
+    (void)thiz;
+    const char *id = borrow_utf(env, entry_uuid);
+    const char *nm = borrow_utf(env, name);
+    char *res = wire_pass_session_get_attachment(id, nm);
+    release_utf(env, name, nm);
+    release_utf(env, entry_uuid, id);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionPutAttachment(
+    JNIEnv *env, jobject thiz, jstring entry_uuid, jstring name, jstring data_b64) {
+    (void)thiz;
+    const char *id = borrow_utf(env, entry_uuid);
+    const char *nm = borrow_utf(env, name);
+    const char *b64 = borrow_utf(env, data_b64);
+    char *res = wire_pass_session_put_attachment(id, nm, b64);
+    release_utf(env, data_b64, b64);
+    release_utf(env, name, nm);
+    release_utf(env, entry_uuid, id);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionDeleteAttachment(
+    JNIEnv *env, jobject thiz, jstring entry_uuid, jstring name) {
+    (void)thiz;
+    const char *id = borrow_utf(env, entry_uuid);
+    const char *nm = borrow_utf(env, name);
+    char *res = wire_pass_session_delete_attachment(id, nm);
+    release_utf(env, name, nm);
+    release_utf(env, entry_uuid, id);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionGetHistoryAttachment(
+    JNIEnv *env, jobject thiz, jstring entry_uuid, jint history_index, jstring name) {
+    (void)thiz;
+    if (history_index < 0) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"invalid history index\"}");
+    }
+    size_t idx = (size_t)history_index;
+    const char *id = borrow_utf(env, entry_uuid);
+    const char *nm = borrow_utf(env, name);
+    char *res = wire_pass_session_get_history_attachment(id, idx, nm);
+    release_utf(env, name, nm);
+    release_utf(env, entry_uuid, id);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionRestoreHistory(
+    JNIEnv *env, jobject thiz, jstring entry_uuid, jint history_index) {
+    (void)thiz;
+    if (history_index < 0) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"invalid history index\"}");
+    }
+    size_t idx = (size_t)history_index;
+    const char *id = borrow_utf(env, entry_uuid);
+    char *res = wire_pass_session_restore_history(id, idx);
+    release_utf(env, entry_uuid, id);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionDeleteHistory(
+    JNIEnv *env, jobject thiz, jstring entry_uuid, jint history_index) {
+    (void)thiz;
+    if (history_index < 0) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"invalid history index\"}");
+    }
+    size_t idx = (size_t)history_index;
+    const char *id = borrow_utf(env, entry_uuid);
+    char *res = wire_pass_session_delete_history(id, idx);
+    release_utf(env, entry_uuid, id);
+    return finish_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_k0ngk0ng_wirepass_WirePassFfi_sessionSync(
     JNIEnv *env, jobject thiz, jstring target_json, jstring last_etag) {
     (void)thiz;

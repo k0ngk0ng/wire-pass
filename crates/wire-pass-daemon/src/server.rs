@@ -7,15 +7,17 @@ use crate::error::DaemonError;
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
     AgentLease, BackupStatusDto, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput,
-    EntrySummaryDto, GroupNodeDto, SyncStatusDto,
+    EntrySshPolicyInput, EntrySummaryDto, GroupNodeDto, LoadedSshEntryDto, SyncStatusDto,
 };
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -97,6 +99,26 @@ pub struct ListEntriesQuery {
 #[derive(Debug, Deserialize)]
 pub struct DeleteEntryQuery {
     pub permanent: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AttachmentNameQuery {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutAttachmentRequest {
+    pub name: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttachmentDataResponse {
+    pub name: String,
+    pub size_bytes: usize,
+    pub mime_type: String,
+    pub preview_kind: String,
+    pub data_b64: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +266,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/unlock/quick", post(handle_quick_unlock))
         .route("/v1/lock", post(handle_lock))
         .route("/v1/ssh/clear", post(handle_ssh_clear))
+        .route("/v1/ssh/loaded", get(handle_ssh_loaded))
         .route(
             "/v1/groups",
             get(handle_list_groups).post(handle_create_group),
@@ -259,6 +282,28 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(handle_delete_entry),
         )
         .route("/v1/entries/{id}/totp", get(handle_entry_totp))
+        .route(
+            "/v1/entries/{id}/attachment",
+            get(handle_get_attachment)
+                .post(handle_put_attachment)
+                .delete(handle_delete_attachment)
+                .layer(DefaultBodyLimit::max(72 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/entries/{id}/history/{index}/attachment",
+            get(handle_get_history_attachment),
+        )
+        .route(
+            "/v1/entries/{id}/history/{index}/restore",
+            post(handle_restore_history),
+        )
+        .route(
+            "/v1/entries/{id}/history/{index}",
+            delete(handle_delete_history),
+        )
+        .route("/v1/entries/{id}/ssh-policy", post(handle_set_ssh_policy))
+        .route("/v1/entries/{id}/ssh/load", post(handle_load_entry_ssh))
+        .route("/v1/entries/{id}/ssh/unload", post(handle_unload_entry_ssh))
         .route("/v1/database/merge", post(handle_merge_external))
         .route("/v1/sync/status", get(handle_sync_status))
         .route("/v1/sync/config", post(handle_sync_config))
@@ -863,4 +908,150 @@ async fn handle_backup_run(
     check_auth(&headers, &st.bearer_token)?;
     let mut daemon = st.daemon.lock().await;
     Ok(Json(daemon.run_multi_cloud_backups("user")))
+}
+
+async fn handle_ssh_loaded(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<LoadedSshEntryDto>>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let daemon = st.daemon.lock().await;
+    Ok(Json(daemon.list_loaded_ssh_entries()))
+}
+
+async fn handle_get_attachment(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<AttachmentNameQuery>,
+) -> Result<Json<AttachmentDataResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let att = daemon
+        .get_entry_attachment(id, &q.name)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(AttachmentDataResponse {
+        name: att.name,
+        size_bytes: att.size_bytes,
+        mime_type: att.mime_type,
+        preview_kind: att.preview_kind,
+        data_b64: B64.encode(&att.data),
+    }))
+}
+
+async fn handle_put_attachment(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PutAttachmentRequest>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let bytes = B64
+        .decode(req.data_b64.trim())
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .put_entry_attachment(id, req.name, bytes)
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(detail))
+}
+
+async fn handle_delete_attachment(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<AttachmentNameQuery>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .delete_entry_attachment(id, &q.name)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(detail))
+}
+
+async fn handle_get_history_attachment(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(Uuid, usize)>,
+    Query(q): Query<AttachmentNameQuery>,
+) -> Result<Json<AttachmentDataResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let att = daemon
+        .get_entry_history_attachment(id, index, &q.name)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(AttachmentDataResponse {
+        name: att.name,
+        size_bytes: att.size_bytes,
+        mime_type: att.mime_type,
+        preview_kind: att.preview_kind,
+        data_b64: B64.encode(&att.data),
+    }))
+}
+
+async fn handle_restore_history(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(Uuid, usize)>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .restore_entry_history(id, index)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(detail))
+}
+
+async fn handle_delete_history(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(Uuid, usize)>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .delete_entry_history(id, index)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(detail))
+}
+
+async fn handle_set_ssh_policy(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<EntrySshPolicyInput>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .set_entry_ssh_policy(id, req)
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(detail))
+}
+
+async fn handle_load_entry_ssh(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .load_entry_ssh_key(id)
+        .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(detail))
+}
+
+async fn handle_unload_entry_ssh(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let mut daemon = st.daemon.lock().await;
+    let detail = daemon
+        .unload_entry_ssh_key(id)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(detail))
 }

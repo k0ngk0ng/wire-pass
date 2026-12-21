@@ -36,6 +36,12 @@ object WirePassFfi {
     external fun sessionFindByOrigin(origin: String): String
     external fun sessionSaveEntry(entryJson: String): String
     external fun sessionDeleteEntry(entryUuid: String, permanent: Boolean): String
+    external fun sessionGetAttachment(entryUuid: String, name: String): String
+    external fun sessionPutAttachment(entryUuid: String, name: String, dataB64: String): String
+    external fun sessionDeleteAttachment(entryUuid: String, name: String): String
+    external fun sessionGetHistoryAttachment(entryUuid: String, historyIndex: Int, name: String): String
+    external fun sessionRestoreHistory(entryUuid: String, historyIndex: Int): String
+    external fun sessionDeleteHistory(entryUuid: String, historyIndex: Int): String
     external fun sessionSync(targetJson: String, lastEtag: String?): String
     external fun syncTest(targetJson: String): String
     external fun sessionSetReadOnly(readOnly: Boolean): String

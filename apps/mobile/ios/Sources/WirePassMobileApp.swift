@@ -576,6 +576,89 @@ final class VaultStore: ObservableObject {
         }
     }
 
+    func getAttachment(uuid: String, name: String) async throws -> AttachmentData {
+        let bridge = ffi
+        return try await Task.detached(priority: .userInitiated) {
+            try bridge.getAttachment(uuid: uuid, name: name)
+        }.value
+    }
+
+    func getHistoryAttachment(uuid: String, index: Int, name: String) async throws -> AttachmentData {
+        let bridge = ffi
+        return try await Task.detached(priority: .userInitiated) {
+            try bridge.getHistoryAttachment(uuid: uuid, index: index, name: name)
+        }.value
+    }
+
+    func putAttachment(uuid: String, name: String, data: Data) async throws -> KdbxEntrySecret {
+        guard !isReadOnly else {
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: L("数据库为只读模式", "Database is in read-only mode")])
+        }
+        let bridge = ffi
+        let b64 = data.base64EncodedString()
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try bridge.putAttachment(uuid: uuid, name: name, dataB64: b64)
+        }.value
+        try persistStaged()
+        revision += 1
+        showToast(L("已导入附件", "Attachment imported"))
+        if activeDatabase?.isRemote == true {
+            Task { _ = await self.runSync(silent: true) }
+        }
+        return updated
+    }
+
+    func deleteAttachment(uuid: String, name: String) async throws -> KdbxEntrySecret {
+        guard !isReadOnly else {
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: L("数据库为只读模式", "Database is in read-only mode")])
+        }
+        let bridge = ffi
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try bridge.deleteAttachment(uuid: uuid, name: name)
+        }.value
+        try persistStaged()
+        revision += 1
+        showToast(L("已删除附件", "Attachment deleted"))
+        if activeDatabase?.isRemote == true {
+            Task { _ = await self.runSync(silent: true) }
+        }
+        return updated
+    }
+
+    func restoreHistory(uuid: String, index: Int) async throws -> KdbxEntrySecret {
+        guard !isReadOnly else {
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: L("数据库为只读模式", "Database is in read-only mode")])
+        }
+        let bridge = ffi
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try bridge.restoreHistory(uuid: uuid, index: index)
+        }.value
+        try persistStaged()
+        revision += 1
+        showToast(L("已恢复历史版本", "History version restored"))
+        if activeDatabase?.isRemote == true {
+            Task { _ = await self.runSync(silent: true) }
+        }
+        return updated
+    }
+
+    func deleteHistory(uuid: String, index: Int) async throws -> KdbxEntrySecret {
+        guard !isReadOnly else {
+            throw NSError(domain: "WirePass", code: 5, userInfo: [NSLocalizedDescriptionKey: L("数据库为只读模式", "Database is in read-only mode")])
+        }
+        let bridge = ffi
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try bridge.deleteHistory(uuid: uuid, index: index)
+        }.value
+        try persistStaged()
+        revision += 1
+        showToast(L("已删除历史记录", "History entry deleted"))
+        if activeDatabase?.isRemote == true {
+            Task { _ = await self.runSync(silent: true) }
+        }
+        return updated
+    }
+
     func testSync(_ config: SyncConfig) async -> String {
         let json = config.toTargetJson()
         let bridge = ffi
@@ -1398,6 +1481,14 @@ struct GroupBrowserView: View {
                         .background(Color.orange.opacity(0.18), in: Capsule())
                         .foregroundStyle(.orange)
                 }
+                if let attCount = item.attachment_count, attCount > 0 {
+                    Label("\(attCount)", systemImage: "paperclip")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.blue)
+                }
             }
             .padding(.vertical, 2)
         }
@@ -1446,6 +1537,9 @@ struct EntryDetailView: View {
     @State private var totpRemaining = 0
     @State private var showingEdit = false
     @State private var loadError: String?
+    @State private var showingAttachImporter = false
+    @State private var previewAttachment: AttachmentData?
+    @State private var inspectHistory: HistorySnapshot?
 
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -1548,6 +1642,105 @@ struct EntryDetailView: View {
                     }
                 }
 
+                if let fields = d.custom_fields, !fields.isEmpty {
+                    Section(L("自定义字段", "Custom Fields")) {
+                        ForEach(fields.keys.sorted(), id: \.self) { key in
+                            HStack {
+                                Text(key).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(fields[key] ?? "")
+                                    .font(.footnote.monospaced())
+                                    .lineLimit(2)
+                                Button {
+                                    store.copyPlain(fields[key] ?? "", label: L("已复制字段", "Field copied"))
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    let atts = d.attachments ?? []
+                    if atts.isEmpty {
+                        Text(L("暂无附件", "No attachments"))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(atts) { att in
+                            HStack {
+                                Image(systemName: "paperclip")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(att.name).lineLimit(1)
+                                    Text(formatByteSize(att.size_bytes))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(L("查看", "View")) {
+                                    Task {
+                                        if let loaded = try? await store.getAttachment(uuid: d.id, name: att.name) {
+                                            previewAttachment = loaded
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                if !store.isReadOnly {
+                                    Button(L("删除", "Delete"), role: .destructive) {
+                                        Task {
+                                            if let updated = try? await store.deleteAttachment(uuid: d.id, name: att.name) {
+                                                detail = updated
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !store.isReadOnly {
+                        Button {
+                            showingAttachImporter = true
+                        } label: {
+                            Label(L("导入文件", "Import File"), systemImage: "square.and.arrow.down")
+                        }
+                    }
+                } header: {
+                    Text(L("附件", "Attachments"))
+                }
+
+                if let hist = d.history, !hist.isEmpty {
+                    Section(L("历史版本", "History")) {
+                        ForEach(hist.reversed()) { snap in
+                            Button {
+                                inspectHistory = snap
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(snap.title.isEmpty ? L("未命名", "Untitled") : snap.title)
+                                            .foregroundStyle(.primary)
+                                        Text(formatIsoTimestamp(snap.updated_at))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if let snapAtts = snap.attachments, !snapAtts.isEmpty {
+                                        Label("\(snapAtts.count)", systemImage: "paperclip")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if !store.isReadOnly {
                     Section {
                         Button(L("删除条目", "Delete Entry"), role: .destructive) {
@@ -1587,6 +1780,38 @@ struct EntryDetailView: View {
                 EntryEditorView(store: store, existing: d, groupId: nil, defaultGroup: d.group)
             }
         }
+        .sheet(item: $previewAttachment) { att in
+            AttachmentPreviewSheet(store: store, attachment: att)
+        }
+        .sheet(item: $inspectHistory) { snap in
+            if let d = detail {
+                HistorySnapshotSheet(
+                    store: store,
+                    entryId: d.id,
+                    snapshot: snap,
+                    onUpdated: { updated in
+                        detail = updated
+                    }
+                )
+            }
+        }
+        .fileImporter(isPresented: $showingAttachImporter, allowedContentTypes: [.data, .item]) { result in
+            guard case .success(let url) = result, let d = detail else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let bytes = try? Data(contentsOf: url) else {
+                store.showToast(L("无法读取所选文件", "Cannot read selected file"))
+                return
+            }
+            let fileName = url.lastPathComponent
+            Task {
+                do {
+                    detail = try await store.putAttachment(uuid: d.id, name: fileName, data: bytes)
+                } catch {
+                    store.showToast(error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func reload() async {
@@ -1612,6 +1837,281 @@ struct EntryDetailView: View {
     private func formatTotp(_ code: String) -> String {
         guard code.count == 6 else { return code }
         return "\(code.prefix(3)) \(code.suffix(3))"
+    }
+}
+
+private func formatByteSize(_ bytes: Int) -> String {
+    if bytes < 1024 {
+        return "\(bytes) B"
+    }
+    if bytes < 1024 * 1024 {
+        return String(format: "%.1f KB", Double(bytes) / 1024.0)
+    }
+    return String(format: "%.2f MB", Double(bytes) / (1024.0 * 1024.0))
+}
+
+private func formatIsoTimestamp(_ raw: String) -> String {
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let date = parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+    guard let date else { return raw }
+    let fmt = DateFormatter()
+    fmt.dateStyle = .medium
+    fmt.timeStyle = .short
+    return fmt.string(from: date)
+}
+
+struct AttachmentPreviewSheet: View {
+    @ObservedObject var store: VaultStore
+    let attachment: AttachmentData
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var exportURL: URL?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if attachment.preview_kind == "image",
+                   let bytes = attachment.rawBytes,
+                   let uiImage = UIImage(data: bytes) {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .padding()
+                    }
+                } else if attachment.preview_kind == "text",
+                          let bytes = attachment.rawBytes,
+                          let text = String(data: bytes, encoding: .utf8) {
+                    ScrollView {
+                        Text(text)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "doc.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.secondary)
+                        Text(attachment.name).font(.headline)
+                        Text("\(formatByteSize(attachment.size_bytes)) · \(attachment.mime_type)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle(attachment.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("关闭", "Close")) { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if attachment.preview_kind == "text",
+                       let bytes = attachment.rawBytes,
+                       let text = String(data: bytes, encoding: .utf8) {
+                        Button {
+                            store.copySensitive(text, label: L("已复制内容", "Content copied"))
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                    }
+                    if let url = exportURL {
+                        ShareLink(item: url) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                if let bytes = attachment.rawBytes {
+                    let safeName = (attachment.name as NSString).lastPathComponent
+                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+                    if (try? bytes.write(to: tmp, options: .atomic)) != nil {
+                        exportURL = tmp
+                    }
+                }
+            }
+            .onDisappear {
+                if let url = exportURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+}
+
+struct HistorySnapshotSheet: View {
+    @ObservedObject var store: VaultStore
+    let entryId: String
+    let snapshot: HistorySnapshot
+    let onUpdated: (KdbxEntrySecret) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var revealPassword = false
+    @State private var previewAttachment: AttachmentData?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L("版本信息", "Version")) {
+                    HStack {
+                        Text(L("时间", "Modified")).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(formatIsoTimestamp(snapshot.updated_at)).font(.footnote)
+                    }
+                    HStack {
+                        Text(L("标题", "Title")).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(snapshot.title)
+                    }
+                    if !snapshot.username.isEmpty {
+                        HStack {
+                            Text(L("账号", "Username")).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(snapshot.username).font(.footnote.monospaced())
+                            Button { store.copyPlain(snapshot.username, label: L("已复制账号", "Username copied")) } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    if !snapshot.password.isEmpty {
+                        HStack {
+                            Text(L("密码", "Password")).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(revealPassword ? snapshot.password : String(repeating: "•", count: snapshot.password.count))
+                                .font(.footnote.monospaced())
+                                .lineLimit(1)
+                            Button { revealPassword.toggle() } label: {
+                                Image(systemName: revealPassword ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                            Button { store.copySensitive(snapshot.password, label: L("已复制密码", "Password copied")) } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    if !snapshot.url.isEmpty {
+                        HStack {
+                            Text(L("网址", "URL")).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(snapshot.url).font(.footnote.monospaced()).lineLimit(1)
+                        }
+                    }
+                    if let tags = snapshot.tags, !tags.isEmpty {
+                        HStack {
+                            Text(L("标签", "Tags")).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(tags.joined(separator: ", ")).font(.footnote)
+                        }
+                    }
+                    if let totp = snapshot.totp_secret, !totp.isEmpty {
+                        HStack {
+                            Text(L("TOTP 密钥", "TOTP Secret")).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(totp).font(.footnote.monospaced()).lineLimit(1)
+                        }
+                    }
+                }
+
+                if !snapshot.notes.isEmpty {
+                    Section(L("备注", "Notes")) {
+                        Text(snapshot.notes)
+                    }
+                }
+
+                if let fields = snapshot.custom_fields, !fields.isEmpty {
+                    Section(L("自定义字段", "Custom Fields")) {
+                        ForEach(fields.keys.sorted(), id: \.self) { key in
+                            HStack {
+                                Text(key).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(fields[key] ?? "").font(.footnote.monospaced())
+                            }
+                        }
+                    }
+                }
+
+                if let atts = snapshot.attachments, !atts.isEmpty {
+                    Section(L("附件", "Attachments")) {
+                        ForEach(atts) { att in
+                            HStack {
+                                Image(systemName: "paperclip").foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(att.name).lineLimit(1)
+                                    Text(formatByteSize(att.size_bytes))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(L("查看", "View")) {
+                                    Task {
+                                        if let loaded = try? await store.getHistoryAttachment(
+                                            uuid: entryId,
+                                            index: snapshot.index,
+                                            name: att.name
+                                        ) {
+                                            previewAttachment = loaded
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+
+                if !store.isReadOnly {
+                    Section {
+                        Button(L("恢复此版本", "Restore This Version")) {
+                            busy = true
+                            Task {
+                                defer { busy = false }
+                                do {
+                                    let updated = try await store.restoreHistory(uuid: entryId, index: snapshot.index)
+                                    onUpdated(updated)
+                                    dismiss()
+                                } catch {
+                                    store.showToast(error.localizedDescription)
+                                }
+                            }
+                        }
+                        .disabled(busy)
+
+                        Button(L("删除此记录", "Delete Snapshot"), role: .destructive) {
+                            busy = true
+                            Task {
+                                defer { busy = false }
+                                do {
+                                    let updated = try await store.deleteHistory(uuid: entryId, index: snapshot.index)
+                                    onUpdated(updated)
+                                    dismiss()
+                                } catch {
+                                    store.showToast(error.localizedDescription)
+                                }
+                            }
+                        }
+                        .disabled(busy)
+                    }
+                }
+            }
+            .navigationTitle(L("历史版本", "History Snapshot"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("关闭", "Close")) { dismiss() }
+                }
+            }
+            .sheet(item: $previewAttachment) { att in
+                AttachmentPreviewSheet(store: store, attachment: att)
+            }
+        }
     }
 }
 

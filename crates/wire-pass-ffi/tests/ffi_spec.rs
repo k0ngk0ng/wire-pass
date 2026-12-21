@@ -13,10 +13,13 @@ use wire_pass_ffi::{
     wire_pass_free_string, wire_pass_generate_password, wire_pass_kdbx_derive_composite,
     wire_pass_kdbx_find_by_origin, wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries,
     wire_pass_session_browse, wire_pass_session_create_db, wire_pass_session_create_group,
-    wire_pass_session_delete_entry, wire_pass_session_find_by_origin, wire_pass_session_get_entry,
-    wire_pass_session_list, wire_pass_session_lock, wire_pass_session_open,
-    wire_pass_session_open_with_key, wire_pass_session_save_entry, wire_pass_session_search,
-    wire_pass_session_set_read_only, wire_pass_session_totp,
+    wire_pass_session_delete_attachment, wire_pass_session_delete_entry,
+    wire_pass_session_find_by_origin, wire_pass_session_get_attachment,
+    wire_pass_session_get_entry, wire_pass_session_get_history_attachment, wire_pass_session_list,
+    wire_pass_session_lock, wire_pass_session_open, wire_pass_session_open_with_key,
+    wire_pass_session_put_attachment, wire_pass_session_restore_history,
+    wire_pass_session_save_entry, wire_pass_session_search, wire_pass_session_set_read_only,
+    wire_pass_session_totp,
 };
 
 fn consume(ptr: *mut std::os::raw::c_char) -> Value {
@@ -327,6 +330,108 @@ fn ffi_session_browse_nested_groups_and_full_non_secret_search() {
         false
     );
     assert_eq!(std::fs::read(&db_path).unwrap(), snapshot_bytes);
+
+    let _ = consume(wire_pass_session_lock());
+}
+
+#[test]
+fn ffi_session_attachments_and_history_restore() {
+    let _guard = SESSION_TEST_GUARD.lock().unwrap();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("attach-hist.kdbx");
+    let c_db = CString::new(db_path.to_str().unwrap()).unwrap();
+    let c_name = CString::new("AttachHist").unwrap();
+    let c_pw = CString::new("Ffi-Attach-2026!").unwrap();
+
+    assert_eq!(
+        consume(wire_pass_session_create_db(
+            c_db.as_ptr(),
+            c_name.as_ptr(),
+            c_pw.as_ptr(),
+            std::ptr::null(),
+            1
+        ))["ok"],
+        true
+    );
+
+    let entry1 = CString::new(
+        json!({
+            "title": "Server A",
+            "username": "ops1",
+            "password": "pw1",
+            "notes": "notes v1",
+            "tags": ["prod"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let saved1 = consume(wire_pass_session_save_entry(entry1.as_ptr()));
+    assert_eq!(saved1["ok"], true);
+    let eid = saved1["data"]["id"].as_str().unwrap().to_string();
+    let c_eid = CString::new(eid.clone()).unwrap();
+    let c_att_name = CString::new("notes.txt").unwrap();
+    let c_att_b64 = CString::new("aGVsbG8tZmlsZQ==").unwrap();
+
+    let put_res = consume(wire_pass_session_put_attachment(
+        c_eid.as_ptr(),
+        c_att_name.as_ptr(),
+        c_att_b64.as_ptr(),
+    ));
+    assert_eq!(put_res["ok"], true);
+    assert_eq!(put_res["data"]["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(put_res["data"]["attachments"][0]["name"], "notes.txt");
+
+    let get_att = consume(wire_pass_session_get_attachment(
+        c_eid.as_ptr(),
+        c_att_name.as_ptr(),
+    ));
+    assert_eq!(get_att["ok"], true);
+    assert_eq!(get_att["data"]["data_b64"], "aGVsbG8tZmlsZQ==");
+
+    let entry2 = CString::new(
+        json!({
+            "id": eid,
+            "title": "Server A V2",
+            "username": "ops2",
+            "password": "pw2",
+            "notes": "notes v2",
+            "tags": ["staging"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let saved2 = consume(wire_pass_session_save_entry(entry2.as_ptr()));
+    assert_eq!(saved2["ok"], true);
+    let hist = saved2["data"]["history"].as_array().unwrap();
+    assert!(!hist.is_empty());
+    let snap = hist
+        .iter()
+        .find(|h| h["notes"] == "notes v1" && !h["attachments"].as_array().unwrap().is_empty())
+        .unwrap();
+    assert_eq!(snap["username"], "ops1");
+    assert_eq!(snap["attachments"][0]["name"], "notes.txt");
+    let snap_idx = snap["index"].as_u64().unwrap() as usize;
+
+    let hist_att = consume(wire_pass_session_get_history_attachment(
+        c_eid.as_ptr(),
+        snap_idx,
+        c_att_name.as_ptr(),
+    ));
+    assert_eq!(hist_att["ok"], true);
+    assert_eq!(hist_att["data"]["data_b64"], "aGVsbG8tZmlsZQ==");
+
+    let del_att = consume(wire_pass_session_delete_attachment(
+        c_eid.as_ptr(),
+        c_att_name.as_ptr(),
+    ));
+    assert_eq!(del_att["ok"], true);
+    assert_eq!(del_att["data"]["attachments"].as_array().unwrap().len(), 0);
+
+    let restored = consume(wire_pass_session_restore_history(c_eid.as_ptr(), snap_idx));
+    assert_eq!(restored["ok"], true);
+    assert_eq!(restored["data"]["title"], "Server A");
+    assert_eq!(restored["data"]["notes"], "notes v1");
+    assert_eq!(restored["data"]["attachments"].as_array().unwrap().len(), 1);
 
     let _ = consume(wire_pass_session_lock());
 }

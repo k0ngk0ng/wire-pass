@@ -121,6 +121,58 @@ final class WirePassFfiBridge: @unchecked Sendable {
         }
     }
 
+    func getAttachment(uuid: String, name: String) throws -> AttachmentData {
+        let ptr = uuid.withCString { idP in
+            name.withCString { nP in
+                wire_pass_session_get_attachment(idP, nP)
+            }
+        }
+        return try consume(ptr)
+    }
+
+    func putAttachment(uuid: String, name: String, dataB64: String) throws -> KdbxEntrySecret {
+        let ptr = uuid.withCString { idP in
+            name.withCString { nP in
+                dataB64.withCString { bP in
+                    wire_pass_session_put_attachment(idP, nP, bP)
+                }
+            }
+        }
+        return try consume(ptr)
+    }
+
+    func deleteAttachment(uuid: String, name: String) throws -> KdbxEntrySecret {
+        let ptr = uuid.withCString { idP in
+            name.withCString { nP in
+                wire_pass_session_delete_attachment(idP, nP)
+            }
+        }
+        return try consume(ptr)
+    }
+
+    func getHistoryAttachment(uuid: String, index: Int, name: String) throws -> AttachmentData {
+        let ptr = uuid.withCString { idP in
+            name.withCString { nP in
+                wire_pass_session_get_history_attachment(idP, index, nP)
+            }
+        }
+        return try consume(ptr)
+    }
+
+    func restoreHistory(uuid: String, index: Int) throws -> KdbxEntrySecret {
+        let ptr = uuid.withCString { idP in
+            wire_pass_session_restore_history(idP, index)
+        }
+        return try consume(ptr)
+    }
+
+    func deleteHistory(uuid: String, index: Int) throws -> KdbxEntrySecret {
+        let ptr = uuid.withCString { idP in
+            wire_pass_session_delete_history(idP, index)
+        }
+        return try consume(ptr)
+    }
+
     func sync(targetJson: String, lastEtag: String?) throws -> RemoteSyncResult {
         let ptr = targetJson.withCString { tP in
             withOptionalCString(lastEtag) { eP in

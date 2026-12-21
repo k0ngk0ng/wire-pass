@@ -11,7 +11,8 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 use wire_pass_core::kdbx::{open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{
-    CompositeKey, KdbxBinary, KdbxDatabase, KdbxEntry, KdbxGroup, KdbxKdfParams,
+    guess_attachment_mime_and_preview, CompositeKey, KdbxBinary, KdbxDatabase, KdbxEntry,
+    KdbxGroup, KdbxKdfParams,
 };
 use wire_pass_core::keyfile::{load_keyfile, write_keyfile_v2};
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
@@ -155,6 +156,11 @@ fn entry_summary_json(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
+    let attachment_count = entry
+        .binary_refs
+        .keys()
+        .filter(|name| !name.eq_ignore_ascii_case("KeeAgent.settings"))
+        .count();
     let mut obj = json!({
         "id": entry.uuid.to_string(),
         "title": entry.title(),
@@ -164,7 +170,8 @@ fn entry_summary_json(
         "reference": entry_reference(group_path, entry.title()),
         "tags": tags,
         "has_totp": entry.totp_secret().is_some(),
-        "has_ssh_key": entry_has_ssh_key(entry, binaries)
+        "has_ssh_key": entry_has_ssh_key(entry, binaries),
+        "attachment_count": attachment_count
     });
     if let Some(snippet) = match_snippet {
         obj["match_snippet"] = json!(snippet);
@@ -176,6 +183,48 @@ fn list_entries_json(db: &KdbxDatabase) -> Vec<Value> {
     db.all_entries(false)
         .into_iter()
         .map(|(entry, _, group_path)| entry_summary_json(entry, &db.binaries, &group_path, None))
+        .collect()
+}
+
+fn entry_attachments_json(entry: &KdbxEntry, binaries: &BTreeMap<usize, KdbxBinary>) -> Vec<Value> {
+    entry
+        .binary_refs
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("KeeAgent.settings"))
+        .filter_map(|(name, idx)| {
+            let bin = binaries.get(idx)?;
+            let (mime, preview) = guess_attachment_mime_and_preview(name, &bin.data);
+            Some(json!({
+                "name": name,
+                "size_bytes": bin.data.len(),
+                "mime_type": mime,
+                "preview_kind": preview
+            }))
+        })
+        .collect()
+}
+
+fn entry_custom_fields_json(entry: &KdbxEntry) -> BTreeMap<String, String> {
+    let reserved = [
+        "Title",
+        "UserName",
+        "Password",
+        "URL",
+        "Notes",
+        "otp",
+        "TimeOtp-Secret-Base32",
+        "WirePass.AI.AllowRun",
+        "WirePass.AI.AllowProxy",
+        "WirePass.AI.AllowedHosts",
+        "WirePass.AI.InjectHeader",
+        "WirePass.Security.RequireBio",
+        "WirePass.SSH.PrivateKey",
+    ];
+    entry
+        .strings
+        .iter()
+        .filter(|(k, _)| !reserved.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.value.to_string()))
         .collect()
 }
 
@@ -200,6 +249,36 @@ fn entry_detail_json(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
+    let attachments = entry_attachments_json(entry, binaries);
+    let custom_fields = entry_custom_fields_json(entry);
+    let history: Vec<Value> = entry
+        .history
+        .iter()
+        .enumerate()
+        .map(|(index, h)| {
+            let h_tags: Vec<String> = h
+                .tags
+                .split([';', ','])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            json!({
+                "index": index,
+                "title": h.title(),
+                "username": h.username(),
+                "password": h.password(),
+                "url": h.url(),
+                "notes": h.notes(),
+                "tags": h_tags,
+                "totp_secret": h.totp_secret(),
+                "ssh_private_key_present": entry_has_ssh_key(h, binaries),
+                "custom_fields": entry_custom_fields_json(h),
+                "attachments": entry_attachments_json(h, binaries),
+                "updated_at": h.times.last_modification_time.to_rfc3339()
+            })
+        })
+        .collect();
     json!({
         "id": entry.uuid.to_string(),
         "group": group_path,
@@ -214,6 +293,9 @@ fn entry_detail_json(
         "totp": totp,
         "totp_remaining_secs": totp_remaining_secs,
         "ssh_private_key_present": entry_has_ssh_key(entry, binaries),
+        "custom_fields": custom_fields,
+        "attachments": attachments,
+        "history": history,
         "history_count": entry.history.len(),
         "updated_at": entry.times.last_modification_time.to_rfc3339()
     })
@@ -1150,6 +1232,247 @@ pub extern "C" fn wire_pass_session_lock() -> *mut c_char {
     };
     *guard = None;
     ok_json(json!({ "locked": true }))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_get_attachment(
+    entry_uuid: *const c_char,
+    name: *const c_char,
+) -> *mut c_char {
+    let id_str = match read_c_str(entry_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let att_name = match read_c_str(name) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let uuid = match Uuid::parse_str(&id_str) {
+        Ok(u) => u,
+        Err(_) => return err_json("invalid entry uuid"),
+    };
+    let guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_ref() else {
+        return err_json("vault is locked");
+    };
+    let Some(bin) = session.db.get_entry_attachment(uuid, &att_name) else {
+        return err_json("attachment not found");
+    };
+    let (mime, preview) = guess_attachment_mime_and_preview(&att_name, &bin.data);
+    ok_json(json!({
+        "name": att_name,
+        "size_bytes": bin.data.len(),
+        "mime_type": mime,
+        "preview_kind": preview,
+        "data_b64": B64.encode(&bin.data)
+    }))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_put_attachment(
+    entry_uuid: *const c_char,
+    name: *const c_char,
+    data_b64: *const c_char,
+) -> *mut c_char {
+    let id_str = match read_c_str(entry_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let att_name = match read_c_str(name) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let raw_b64 = match read_c_str(data_b64) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let uuid = match Uuid::parse_str(&id_str) {
+        Ok(u) => u,
+        Err(_) => return err_json("invalid entry uuid"),
+    };
+    let bytes = match B64.decode(raw_b64.trim()) {
+        Ok(b) => b,
+        Err(e) => return err_json(format!("invalid base64: {e}")),
+    };
+    let mut guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_mut() else {
+        return err_json("vault is locked");
+    };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
+    if !session.db.set_entry_attachment(uuid, att_name, bytes) {
+        return err_json("entry not found");
+    }
+    if let Err(e) = save_kdbx4_atomic(&session.db_path, &session.db, &session.composite, true) {
+        return err_json(e.to_string());
+    }
+    let Some((entry, _, group_path)) = session.db.root.find_entry(uuid) else {
+        return err_json("entry not found after save");
+    };
+    ok_json(entry_detail_json(entry, &session.db.binaries, &group_path))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_delete_attachment(
+    entry_uuid: *const c_char,
+    name: *const c_char,
+) -> *mut c_char {
+    let id_str = match read_c_str(entry_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let att_name = match read_c_str(name) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let uuid = match Uuid::parse_str(&id_str) {
+        Ok(u) => u,
+        Err(_) => return err_json("invalid entry uuid"),
+    };
+    let mut guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_mut() else {
+        return err_json("vault is locked");
+    };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
+    if !session.db.remove_entry_attachment(uuid, &att_name) {
+        return err_json("attachment not found");
+    }
+    if let Err(e) = save_kdbx4_atomic(&session.db_path, &session.db, &session.composite, true) {
+        return err_json(e.to_string());
+    }
+    let Some((entry, _, group_path)) = session.db.root.find_entry(uuid) else {
+        return err_json("entry not found after save");
+    };
+    ok_json(entry_detail_json(entry, &session.db.binaries, &group_path))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_get_history_attachment(
+    entry_uuid: *const c_char,
+    history_index: usize,
+    name: *const c_char,
+) -> *mut c_char {
+    let id_str = match read_c_str(entry_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let att_name = match read_c_str(name) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let uuid = match Uuid::parse_str(&id_str) {
+        Ok(u) => u,
+        Err(_) => return err_json("invalid entry uuid"),
+    };
+    let guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_ref() else {
+        return err_json("vault is locked");
+    };
+    let Some(bin) = session
+        .db
+        .get_entry_history_attachment(uuid, history_index, &att_name)
+    else {
+        return err_json("history attachment not found");
+    };
+    let (mime, preview) = guess_attachment_mime_and_preview(&att_name, &bin.data);
+    ok_json(json!({
+        "name": att_name,
+        "size_bytes": bin.data.len(),
+        "mime_type": mime,
+        "preview_kind": preview,
+        "data_b64": B64.encode(&bin.data)
+    }))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_restore_history(
+    entry_uuid: *const c_char,
+    history_index: usize,
+) -> *mut c_char {
+    let id_str = match read_c_str(entry_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let uuid = match Uuid::parse_str(&id_str) {
+        Ok(u) => u,
+        Err(_) => return err_json("invalid entry uuid"),
+    };
+    let mut guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_mut() else {
+        return err_json("vault is locked");
+    };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
+    if !session.db.restore_entry_history(uuid, history_index) {
+        return err_json("history snapshot not found");
+    }
+    if let Err(e) = save_kdbx4_atomic(&session.db_path, &session.db, &session.composite, true) {
+        return err_json(e.to_string());
+    }
+    let Some((entry, _, group_path)) = session.db.root.find_entry(uuid) else {
+        return err_json("entry not found after restore");
+    };
+    ok_json(entry_detail_json(entry, &session.db.binaries, &group_path))
+}
+
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_session_delete_history(
+    entry_uuid: *const c_char,
+    history_index: usize,
+) -> *mut c_char {
+    let id_str = match read_c_str(entry_uuid) {
+        Ok(v) => v,
+        Err(e) => return err_json(e),
+    };
+    let uuid = match Uuid::parse_str(&id_str) {
+        Ok(u) => u,
+        Err(_) => return err_json("invalid entry uuid"),
+    };
+    let mut guard = match session_lock() {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    let Some(session) = guard.as_mut() else {
+        return err_json("vault is locked");
+    };
+    if session.read_only {
+        return err_json("数据库为只读模式");
+    }
+    if !session.db.delete_entry_history(uuid, history_index) {
+        return err_json("history snapshot not found");
+    }
+    if let Err(e) = save_kdbx4_atomic(&session.db_path, &session.db, &session.composite, true) {
+        return err_json(e.to_string());
+    }
+    let Some((entry, _, group_path)) = session.db.root.find_entry(uuid) else {
+        return err_json("entry not found after delete");
+    };
+    ok_json(entry_detail_json(entry, &session.db.binaries, &group_path))
 }
 
 #[no_mangle]

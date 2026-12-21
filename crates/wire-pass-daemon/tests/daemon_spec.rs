@@ -357,11 +357,16 @@ fn ssh_agent_parses_openssh_pem_attachments_respects_flags_and_returns_empty_whe
     let sk_skip = SigningKey::from_bytes(&seed_skip);
     let pem_skip = encode_openssh_ed25519_pem(&sk_skip, "manual-only");
 
+    let seed_unconfigured = [0x55u8; 32];
+    let sk_unconfigured = SigningKey::from_bytes(&seed_unconfigured);
+    let pem_unconfigured = encode_openssh_ed25519_pem(&sk_unconfigured, "unconfigured-attach");
+
     let mut e1 = KdbxEntry::new("Prod PEM");
     e1.set_ssh_private_key(Some(&pem_a));
 
     let mut e2 = KdbxEntry::new("KPXC Attach");
     e2.binary_refs.insert("id_ed25519".to_string(), 0);
+    e2.binary_refs.insert("KeeAgent.settings".to_string(), 10);
     db.binaries.insert(
         0,
         KdbxBinary {
@@ -369,12 +374,23 @@ fn ssh_agent_parses_openssh_pem_attachments_respects_flags_and_returns_empty_whe
             memory_protected: true,
         },
     );
+    db.binaries.insert(
+        10,
+        KdbxBinary {
+            data: Zeroizing::new(
+                br#"<?xml version="1.0" encoding="utf-8"?><EntrySettings><AllowUseOfSshKey>true</AllowUseOfSshKey><AddAtDatabaseOpen>true</AddAtDatabaseOpen><RemoveAtDatabaseClose>true</RemoveAtDatabaseClose><Location><SelectedType>attachment</SelectedType><AttachmentName>id_ed25519</AttachmentName></Location></EntrySettings>"#
+                    .to_vec(),
+            ),
+            memory_protected: false,
+        },
+    );
 
     let mut e3 = KdbxEntry::new("Disabled Key");
     e3.binary_refs.insert("id_ed25519_skip".to_string(), 1);
     e3.custom_data.insert(
         "KPXC_SSH_AGENT_SETTINGS".to_string(),
-        r#"{"AddAtDatabaseOpen":false,"RemoveAtDatabaseClose":true}"#.to_string(),
+        r#"{"AllowUseOfSshKey":true,"AddAtDatabaseOpen":false,"RemoveAtDatabaseClose":true}"#
+            .to_string(),
     );
     db.binaries.insert(
         1,
@@ -389,11 +405,23 @@ fn ssh_agent_parses_openssh_pem_attachments_respects_flags_and_returns_empty_whe
         "-----BEGIN OPENSSH PRIVATE KEY-----\nnot-valid!\n-----END OPENSSH PRIVATE KEY-----",
     ));
 
+    let mut e5 = KdbxEntry::new("Unconfigured PEM Attach");
+    let e5_id = e5.uuid;
+    e5.binary_refs.insert("tls.pem".to_string(), 2);
+    db.binaries.insert(
+        2,
+        KdbxBinary {
+            data: Zeroizing::new(pem_unconfigured.into_bytes()),
+            memory_protected: true,
+        },
+    );
+
     let g = db.root.find_group_mut(gid).unwrap();
     g.entries.push(e1);
     g.entries.push(e2);
     g.entries.push(e3);
     g.entries.push(e4);
+    g.entries.push(e5);
     save_kdbx4_atomic(&db_path, &db, &composite, false).unwrap();
 
     let mut daemon = DaemonCore::new(
@@ -416,6 +444,48 @@ fn ssh_agent_parses_openssh_pem_attachments_respects_flags_and_returns_empty_whe
     let ids = parse_identities_answer(&id_reply).unwrap();
     assert_eq!(ids.len(), 2);
 
+    let e5_detail = daemon.get_entry_detail(e5_id).unwrap();
+    assert!(e5_detail.ssh_private_key_present);
+    assert!(!e5_detail.ssh_policy.allowed);
+    assert!(!e5_detail.ssh_policy.add_on_open);
+
+    daemon.load_entry_ssh_key(e5_id).unwrap();
+    let id_reply_manual =
+        handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    assert_eq!(parse_identities_answer(&id_reply_manual).unwrap().len(), 3);
+
+    daemon.unload_entry_ssh_key(e5_id).unwrap();
+    let id_reply_unloaded =
+        handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    assert_eq!(
+        parse_identities_answer(&id_reply_unloaded).unwrap().len(),
+        2
+    );
+
+    daemon
+        .unlock_with_options(Some("Ssh-Vault-2026!"), None, false, false)
+        .unwrap();
+    let updated_e5 = daemon
+        .set_entry_ssh_policy(
+            e5_id,
+            wire_pass_daemon::state::EntrySshPolicyInput {
+                allowed: true,
+                add_on_open: true,
+                remove_on_close: true,
+                confirm: false,
+                attachment_name: Some("tls.pem".to_string()),
+            },
+        )
+        .unwrap();
+    assert!(updated_e5.ssh_policy.allowed);
+    assert!(updated_e5.ssh_policy.add_on_open);
+    let id_reply_opted_in =
+        handle_ssh_agent_message(&mut daemon, &build_identities_request()).unwrap();
+    assert_eq!(
+        parse_identities_answer(&id_reply_opted_in).unwrap().len(),
+        3
+    );
+
     let challenge = b"openssh-pem-auth-challenge";
     let sign_reply =
         handle_ssh_agent_message(&mut daemon, &build_sign_request(&ids[0].0, challenge)).unwrap();
@@ -424,6 +494,10 @@ fn ssh_agent_parses_openssh_pem_attachments_respects_flags_and_returns_empty_whe
     assert!(
         sk_a.verifying_key().verify(challenge, &sig).is_ok()
             || sk_b.verifying_key().verify(challenge, &sig).is_ok()
+            || sk_unconfigured
+                .verifying_key()
+                .verify(challenge, &sig)
+                .is_ok()
     );
 
     daemon.lock("test");
@@ -459,4 +533,120 @@ fn lock_respects_clear_ssh_agent_on_lock_setting_and_explicit_override() {
 
     daemon.update_config(None, None, None, None, Some(true), false);
     assert!(daemon.status().clear_ssh_agent_on_lock);
+}
+
+#[test]
+fn attachments_and_full_history_inspect_and_restore_respect_read_only() {
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let mut custom = std::collections::BTreeMap::new();
+    custom.insert("Region".to_string(), "ap-east-1".to_string());
+    let created = daemon
+        .create_entry(EntryMutationInput {
+            group_uuid: None,
+            group_name: Some("Ops".to_string()),
+            title: "Cert Host".to_string(),
+            username: Some("admin".to_string()),
+            password: Some("pw-v1".to_string()),
+            url: Some("https://ops.example".to_string()),
+            notes: Some("initial server notes".to_string()),
+            tags: Some(vec!["prod".to_string(), "tls".to_string()]),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            ssh_private_key: None,
+            custom_fields: Some(custom),
+            ai_policy: None,
+        })
+        .unwrap();
+    let eid = created.uuid;
+
+    let with_att = daemon
+        .put_entry_attachment(eid, "ca.crt".to_string(), b"CERT-BYTES-V1".to_vec())
+        .unwrap();
+    assert_eq!(with_att.attachments.len(), 1);
+    assert_eq!(with_att.attachments[0].name, "ca.crt");
+    assert_eq!(with_att.attachments[0].size_bytes, 13);
+
+    let list = daemon.list_entries(false).unwrap();
+    let summary = list.iter().find(|e| e.uuid == eid).unwrap();
+    assert_eq!(summary.attachment_count, 1);
+
+    let att_data = daemon.get_entry_attachment(eid, "ca.crt").unwrap();
+    assert_eq!(att_data.data, b"CERT-BYTES-V1");
+
+    let mut custom_v2 = std::collections::BTreeMap::new();
+    custom_v2.insert("Region".to_string(), "us-west-2".to_string());
+    let v2 = daemon
+        .update_entry(
+            eid,
+            EntryMutationInput {
+                group_uuid: None,
+                group_name: None,
+                title: "Cert Host V2".to_string(),
+                username: Some("admin2".to_string()),
+                password: Some("pw-v2".to_string()),
+                url: Some("https://ops2.example".to_string()),
+                notes: Some("updated notes v2".to_string()),
+                tags: Some(vec!["staging".to_string()]),
+                totp_secret: None,
+                ssh_private_key: None,
+                custom_fields: Some(custom_v2),
+                ai_policy: None,
+            },
+        )
+        .unwrap();
+    assert!(!v2.history.is_empty());
+    let snap = v2
+        .history
+        .iter()
+        .find(|h| h.notes == "initial server notes" && !h.attachments.is_empty())
+        .unwrap();
+    assert_eq!(snap.username, "admin");
+    assert_eq!(snap.password, "pw-v1");
+    assert_eq!(snap.tags, vec!["prod".to_string(), "tls".to_string()]);
+    assert_eq!(
+        snap.custom_fields.get("Region").map(String::as_str),
+        Some("ap-east-1")
+    );
+    assert_eq!(snap.attachments[0].name, "ca.crt");
+    let hist_idx = snap.index;
+
+    let hist_att = daemon
+        .get_entry_history_attachment(eid, hist_idx, "ca.crt")
+        .unwrap();
+    assert_eq!(hist_att.data, b"CERT-BYTES-V1");
+
+    let after_del_att = daemon.delete_entry_attachment(eid, "ca.crt").unwrap();
+    assert!(after_del_att.attachments.is_empty());
+
+    let restored = daemon.restore_entry_history(eid, hist_idx).unwrap();
+    assert_eq!(restored.title, "Cert Host");
+    assert_eq!(restored.username, "admin");
+    assert_eq!(restored.password, "pw-v1");
+    assert_eq!(restored.notes, "initial server notes");
+    assert_eq!(restored.attachments.len(), 1);
+    assert_eq!(restored.attachments[0].name, "ca.crt");
+
+    daemon.lock("test");
+    daemon
+        .unlock_with_options(Some("Master-Kdbx-2026!"), None, false, true)
+        .unwrap();
+    assert_eq!(
+        daemon.get_entry_attachment(eid, "ca.crt").unwrap().data,
+        b"CERT-BYTES-V1"
+    );
+    assert!(matches!(
+        daemon.put_entry_attachment(eid, "ro.txt".to_string(), b"x".to_vec()),
+        Err(DaemonError::ReadOnly)
+    ));
+    assert!(matches!(
+        daemon.delete_entry_attachment(eid, "ca.crt"),
+        Err(DaemonError::ReadOnly)
+    ));
+    assert!(matches!(
+        daemon.restore_entry_history(eid, 0),
+        Err(DaemonError::ReadOnly)
+    ));
 }

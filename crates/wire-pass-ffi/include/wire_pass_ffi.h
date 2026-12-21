@@ -1,6 +1,8 @@
 #ifndef WIRE_PASS_FFI_H
 #define WIRE_PASS_FFI_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,6 +24,12 @@ char *wire_pass_session_totp(const char *entry_uuid);
 char *wire_pass_session_find_by_origin(const char *origin);
 char *wire_pass_session_save_entry(const char *entry_json);
 char *wire_pass_session_delete_entry(const char *entry_uuid, int permanent);
+char *wire_pass_session_get_attachment(const char *entry_uuid, const char *name);
+char *wire_pass_session_put_attachment(const char *entry_uuid, const char *name, const char *data_b64);
+char *wire_pass_session_delete_attachment(const char *entry_uuid, const char *name);
+char *wire_pass_session_get_history_attachment(const char *entry_uuid, size_t history_index, const char *name);
+char *wire_pass_session_restore_history(const char *entry_uuid, size_t history_index);
+char *wire_pass_session_delete_history(const char *entry_uuid, size_t history_index);
 char *wire_pass_session_sync(const char *target_json, const char *last_etag);
 char *wire_pass_session_open_remote(const char *db_path, const char *target_json, const char *password, const char *keyfile_path);
 char *wire_pass_sync_test(const char *target_json);

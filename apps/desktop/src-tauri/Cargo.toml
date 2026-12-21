@@ -2,7 +2,7 @@
 
 [package]
 name = "wire-pass-desktop"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 
 [build-dependencies]
@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 dirs = "5"
 hex = "0.4"
 rand = "0.8"

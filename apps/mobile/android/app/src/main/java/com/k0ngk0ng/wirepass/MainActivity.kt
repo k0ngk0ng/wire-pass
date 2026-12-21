@@ -5,6 +5,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -27,6 +28,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
@@ -114,7 +116,30 @@ data class EntryRow(
     val url: String,
     val group: String,
     val hasTotp: Boolean,
+    val attachmentCount: Int,
     val matchSnippet: String
+)
+
+data class AttachmentMeta(
+    val name: String,
+    val sizeBytes: Long,
+    val mimeType: String,
+    val previewKind: String
+)
+
+data class HistorySnapshot(
+    val index: Int,
+    val title: String,
+    val username: String,
+    val password: String,
+    val url: String,
+    val notes: String,
+    val tags: List<String>,
+    val totpSecret: String,
+    val sshPrivateKeyPresent: Boolean,
+    val customFields: List<Pair<String, String>>,
+    val attachments: List<AttachmentMeta>,
+    val updatedAt: String
 )
 
 enum class ScreenMode {
@@ -134,6 +159,7 @@ class MainActivity : AppCompatActivity() {
     private val cyanColor = Color.parseColor("#06B6D4")
     private val okColor = Color.parseColor("#10B981")
     private val warnColor = Color.parseColor("#F59E0B")
+    private val dangerColor = Color.parseColor("#EF4444")
 
     private val worker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -165,6 +191,10 @@ class MainActivity : AppCompatActivity() {
     private var backgroundedAt = 0L
     private var lastCopiedHash: String? = null
     private var clearClipRunnable: Runnable? = null
+    private var currentDetailDialog: AlertDialog? = null
+    private var pendingExportBytes: ByteArray? = null
+    private var pendingImportEntryUuid: String? = null
+    private var pendingImportOnUpdated: ((JSONObject) -> Unit)? = null
 
     private lateinit var rootContainer: LinearLayout
 
@@ -196,6 +226,61 @@ class MainActivity : AppCompatActivity() {
                     db.keyName = displayNameOf(uri)
                     persistDatabases()
                     render()
+                }
+            }
+        }
+
+    private val exportAttachmentLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+            val bytes = pendingExportBytes
+            pendingExportBytes = null
+            if (uri != null && bytes != null) {
+                worker.execute {
+                    val result = runCatching {
+                        contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                            out.write(bytes)
+                        } ?: throw IllegalStateException(tr("无法写入文件", "Cannot write file"))
+                    }
+                    mainHandler.post {
+                        result.onSuccess {
+                            toast(tr("已保存附件", "Attachment saved"))
+                        }.onFailure { err ->
+                            toast(err.message ?: tr("保存失败", "Failed to save"))
+                        }
+                    }
+                }
+            }
+        }
+
+    private val importAttachmentLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val entryUuid = pendingImportEntryUuid
+            val onUpdated = pendingImportOnUpdated
+            pendingImportEntryUuid = null
+            pendingImportOnUpdated = null
+            if (uri != null && entryUuid != null && !isReadOnly) {
+                worker.execute {
+                    val ffiRes = runCatching {
+                        val name = displayNameOf(uri).ifBlank { "attachment" }
+                        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: throw IllegalStateException(tr("无法读取文件", "Cannot read file"))
+                        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        val data = WirePassFfi.unwrap(
+                            WirePassFfi.sessionPutAttachment(entryUuid, name, b64)
+                        ).getOrThrow()
+                        flushDb()
+                        data
+                    }
+                    mainHandler.post {
+                        ffiRes.onSuccess { data ->
+                            toast(tr("已导入附件", "Attachment imported"))
+                            loadCurrentFolder()
+                            if (searchQuery.isNotEmpty()) runSearch(searchQuery)
+                            (data as? JSONObject)?.let { onUpdated?.invoke(it) }
+                        }.onFailure { err ->
+                            toast(err.message ?: tr("导入失败", "Import failed"))
+                        }
+                    }
                 }
             }
         }
@@ -505,6 +590,33 @@ class MainActivity : AppCompatActivity() {
             minimumWidth = 0
             background = roundedBg(if (primary) accentColor else surface2Color, if (primary) accentColor else borderColor, 10)
             setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeSmallButton(
+        label: String,
+        primary: Boolean = false,
+        danger: Boolean = false,
+        onClick: () -> Unit
+    ): Button {
+        val fill = if (primary) accentColor else surface2Color
+        val stroke = when {
+            primary -> accentColor
+            danger -> dangerColor
+            else -> borderColor
+        }
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(if (danger) dangerColor else textColor)
+            textSize = 12f
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            background = roundedBg(fill, stroke, 8)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { onClick() }
         }
     }
@@ -1003,6 +1115,18 @@ class MainActivity : AppCompatActivity() {
             })
         }
         row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (item.attachmentCount > 0) {
+            row.addView(TextView(this).apply {
+                text = tr(
+                    "附件 ${item.attachmentCount}",
+                    if (item.attachmentCount == 1) "1 File" else "${item.attachmentCount} Files"
+                )
+                textSize = 11f
+                setTextColor(cyanColor)
+                background = roundedBg(surface2Color, cyanColor, 8)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+            }, lpWrap(0).apply { if (item.hasTotp) marginEnd = dp(6) })
+        }
         if (item.hasTotp) {
             row.addView(TextView(this).apply {
                 text = "2FA"
@@ -1028,6 +1152,7 @@ class MainActivity : AppCompatActivity() {
                     url = e.optString("url"),
                     group = e.optString("group"),
                     hasTotp = e.optBoolean("has_totp", false),
+                    attachmentCount = e.optInt("attachment_count", 0),
                     matchSnippet = e.optString("match_snippet", "")
                 )
             )
@@ -1273,6 +1398,11 @@ class MainActivity : AppCompatActivity() {
         searchResults = emptyList()
         searchQuery = ""
         folderStack.clear()
+        currentDetailDialog?.dismiss()
+        currentDetailDialog = null
+        pendingExportBytes = null
+        pendingImportEntryUuid = null
+        pendingImportOnUpdated = null
         runCatching { WirePassFfi.sessionLock() }
         wipeStagedFiles()
         clearClipboardIfOurs()
@@ -1293,17 +1423,166 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun JSONObject.optNonNullString(key: String): String {
+        return if (isNull(key)) "" else optString(key, "")
+    }
+
+    private fun parseStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i, "").trim()
+            if (v.isNotEmpty()) out.add(v)
+        }
+        return out
+    }
+
+    private fun parseCustomFields(obj: JSONObject?): List<Pair<String, String>> {
+        if (obj == null) return emptyList()
+        val keys = mutableListOf<String>()
+        val iter = obj.keys()
+        while (iter.hasNext()) {
+            keys.add(iter.next())
+        }
+        keys.sort()
+        return keys.map { k -> k to obj.optNonNullString(k) }
+    }
+
+    private fun parseAttachments(arr: JSONArray?): List<AttachmentMeta> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<AttachmentMeta>()
+        for (i in 0 until arr.length()) {
+            val a = arr.optJSONObject(i) ?: continue
+            out.add(
+                AttachmentMeta(
+                    name = a.optNonNullString("name"),
+                    sizeBytes = a.optLong("size_bytes", 0L),
+                    mimeType = a.optNonNullString("mime_type"),
+                    previewKind = a.optNonNullString("preview_kind")
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseHistorySnapshots(arr: JSONArray?): List<HistorySnapshot> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<HistorySnapshot>()
+        for (i in 0 until arr.length()) {
+            val h = arr.optJSONObject(i) ?: continue
+            out.add(
+                HistorySnapshot(
+                    index = h.optInt("index", i),
+                    title = h.optNonNullString("title"),
+                    username = h.optNonNullString("username"),
+                    password = h.optNonNullString("password"),
+                    url = h.optNonNullString("url"),
+                    notes = h.optNonNullString("notes"),
+                    tags = parseStringList(h.optJSONArray("tags")),
+                    totpSecret = h.optNonNullString("totp_secret"),
+                    sshPrivateKeyPresent = h.optBoolean("ssh_private_key_present", false),
+                    customFields = parseCustomFields(h.optJSONObject("custom_fields")),
+                    attachments = parseAttachments(h.optJSONArray("attachments")),
+                    updatedAt = h.optNonNullString("updated_at")
+                )
+            )
+        }
+        return out
+    }
+
+    private fun formatByteSize(bytes: Long): String {
+        return when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+            else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        }
+    }
+
+    private fun formatTimestamp(raw: String): String {
+        if (raw.isBlank()) return "-"
+        val clean = raw.replace('T', ' ')
+            .substringBefore('.')
+            .substringBefore('Z')
+            .substringBefore('+')
+        return clean.ifBlank { raw }
+    }
+
+    private fun makeSectionDivider(): View {
+        return View(this).apply {
+            setBackgroundColor(borderColor)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(14)
+                bottomMargin = dp(10)
+            }
+        }
+    }
+
+    private fun makeSectionTitle(title: String): TextView {
+        return TextView(this).apply {
+            text = title
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(mutedColor)
+        }
+    }
+
+    private fun buildAttachmentCard(
+        att: AttachmentMeta,
+        onView: () -> Unit,
+        onSave: () -> Unit,
+        onDelete: (() -> Unit)?
+    ): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(surface2Color, borderColor, 10)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        card.addView(TextView(this).apply {
+            text = att.name
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(textColor)
+        })
+        card.addView(TextView(this).apply {
+            text = formatByteSize(att.sizeBytes)
+            textSize = 12f
+            setTextColor(mutedColor)
+        }, lpMatchWrap(2))
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        btnRow.addView(makeSmallButton(tr("查看", "View")) { onView() })
+        btnRow.addView(makeSmallButton(tr("保存", "Save")) { onSave() }, lpWrap(6))
+        if (onDelete != null) {
+            btnRow.addView(makeSmallButton(tr("删除", "Delete"), danger = true) { onDelete() }, lpWrap(6))
+        }
+        card.addView(btnRow, lpMatchWrap(8))
+        return card
+    }
+
     private fun showEntryDetailDialog(detail: JSONObject) {
+        currentDetailDialog?.dismiss()
+        val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(8))
+            setPadding(dp(20), dp(14), dp(20), dp(10))
         }
-        val username = detail.optString("username")
-        val password = detail.optString("password")
-        val url = detail.optString("url")
-        val notes = detail.optString("notes")
-        val totp = detail.optString("totp")
+        val uuid = detail.optNonNullString("id")
+        val title = detail.optNonNullString("title")
+        val username = detail.optNonNullString("username")
+        val password = detail.optNonNullString("password")
+        val url = detail.optNonNullString("url")
+        val notes = detail.optNonNullString("notes")
+        val totp = detail.optNonNullString("totp")
         val remaining = detail.optInt("totp_remaining_secs", 0)
+        val tags = parseStringList(detail.optJSONArray("tags"))
+        val sshKeyPresent = detail.optBoolean("ssh_private_key_present", false)
+        val customFields = parseCustomFields(detail.optJSONObject("custom_fields"))
+        val attachments = parseAttachments(detail.optJSONArray("attachments"))
+        val history = parseHistorySnapshots(detail.optJSONArray("history"))
         var revealed = false
 
         if (username.isNotEmpty()) {
@@ -1348,6 +1627,22 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(8), 0, dp(2))
             })
         }
+        if (tags.isNotEmpty()) {
+            layout.addView(TextView(this).apply {
+                text = tr("标签：${tags.joinToString(", ")}", "Tags: ${tags.joinToString(", ")}")
+                textSize = 12f
+                setTextColor(cyanColor)
+                setPadding(0, dp(6), 0, dp(2))
+            })
+        }
+        if (sshKeyPresent) {
+            layout.addView(TextView(this).apply {
+                text = tr("SSH 私钥：已存储", "SSH Key: Present")
+                textSize = 12f
+                setTextColor(okColor)
+                setPadding(0, dp(6), 0, dp(2))
+            })
+        }
 
         if (password.isNotEmpty() || username.isNotEmpty()) {
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1368,16 +1663,582 @@ class MainActivity : AppCompatActivity() {
             layout.addView(actions, lpMatchWrap(14))
         }
 
-        val uuid = detail.optString("id")
+        if (customFields.isNotEmpty()) {
+            layout.addView(makeSectionDivider())
+            layout.addView(makeSectionTitle(tr("自定义字段", "Custom Fields")), lpMatchWrap())
+            for ((k, v) in customFields) {
+                val fieldRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg(surface2Color, borderColor, 8)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    setOnClickListener {
+                        if (v.isNotEmpty()) copySensitive("WirePass", v)
+                    }
+                }
+                fieldRow.addView(TextView(this).apply {
+                    text = k
+                    textSize = 11f
+                    setTextColor(mutedColor)
+                })
+                fieldRow.addView(TextView(this).apply {
+                    text = v.ifEmpty { "-" }
+                    textSize = 13f
+                    setTextColor(textColor)
+                    typeface = Typeface.MONOSPACE
+                }, lpMatchWrap(2))
+                layout.addView(fieldRow, lpMatchWrap(6))
+            }
+        }
+
+        layout.addView(makeSectionDivider())
+        val attHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val attTitle = if (attachments.isEmpty()) {
+            tr("附件", "Attachments")
+        } else {
+            tr("附件 · ${attachments.size}", "Attachments · ${attachments.size}")
+        }
+        attHeader.addView(
+            makeSectionTitle(attTitle),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        if (!isReadOnly) {
+            attHeader.addView(makeSmallButton(tr("导入文件", "Import"), primary = true) {
+                pendingImportEntryUuid = uuid
+                pendingImportOnUpdated = { updated -> showEntryDetailDialog(updated) }
+                importAttachmentLauncher.launch(arrayOf("*/*"))
+            })
+        }
+        layout.addView(attHeader, lpMatchWrap())
+
+        if (attachments.isEmpty()) {
+            layout.addView(TextView(this).apply {
+                text = tr("暂无附件", "No attachments")
+                textSize = 12f
+                setTextColor(mutedColor)
+            }, lpMatchWrap(6))
+        } else {
+            for (att in attachments) {
+                layout.addView(
+                    buildAttachmentCard(
+                        att = att,
+                        onView = { fetchAndViewAttachment(uuid, null, att) },
+                        onSave = { fetchAndExportAttachment(uuid, null, att) },
+                        onDelete = if (!isReadOnly) {
+                            { confirmDeleteAttachment(uuid, att.name) }
+                        } else {
+                            null
+                        }
+                    ),
+                    lpMatchWrap(8)
+                )
+            }
+        }
+
+        layout.addView(makeSectionDivider())
+        val histTitle = if (history.isEmpty()) {
+            tr("历史版本", "History")
+        } else {
+            tr("历史版本 · ${history.size}", "History · ${history.size}")
+        }
+        layout.addView(makeSectionTitle(histTitle), lpMatchWrap())
+
+        if (history.isEmpty()) {
+            layout.addView(TextView(this).apply {
+                text = tr("暂无历史版本", "No history versions")
+                textSize = 12f
+                setTextColor(mutedColor)
+            }, lpMatchWrap(6))
+        } else {
+            for (snap in history.sortedByDescending { it.index }) {
+                val snapRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBg(surface2Color, borderColor, 10)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener { showHistorySnapshotDialog(uuid, snap) }
+                }
+                val snapCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                snapCol.addView(TextView(this).apply {
+                    text = formatTimestamp(snap.updatedAt)
+                    textSize = 12f
+                    setTextColor(cyanColor)
+                })
+                snapCol.addView(TextView(this).apply {
+                    text = snap.title.ifEmpty { tr("无标题", "Untitled") }
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(textColor)
+                }, lpMatchWrap(2))
+                if (snap.username.isNotEmpty()) {
+                    snapCol.addView(TextView(this).apply {
+                        text = snap.username
+                        textSize = 12f
+                        setTextColor(mutedColor)
+                    }, lpMatchWrap(2))
+                }
+                snapRow.addView(snapCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                if (snap.attachments.isNotEmpty()) {
+                    snapRow.addView(TextView(this).apply {
+                        text = tr(
+                            "附件 ${snap.attachments.size}",
+                            if (snap.attachments.size == 1) "1 File" else "${snap.attachments.size} Files"
+                        )
+                        textSize = 11f
+                        setTextColor(cyanColor)
+                        background = roundedBg(surfaceColor, cyanColor, 8)
+                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                    }, lpWrap(6))
+                }
+                snapRow.addView(TextView(this).apply {
+                    text = "›"
+                    textSize = 18f
+                    setTextColor(mutedColor)
+                }, lpWrap(8))
+                layout.addView(snapRow, lpMatchWrap(8))
+            }
+        }
+
+        scroll.addView(layout)
         val builder = AlertDialog.Builder(this)
-            .setTitle(detail.optString("title"))
-            .setView(layout)
+            .setTitle(title)
+            .setView(scroll)
             .setNegativeButton(tr("关闭", "Close"), null)
         if (!isReadOnly) {
             builder.setPositiveButton(tr("编辑", "Edit")) { _, _ -> showEntryEditor(detail) }
             builder.setNeutralButton(tr("删除", "Delete")) { _, _ -> deleteEntry(uuid) }
         }
+        val dialog = builder.create()
+        currentDetailDialog = dialog
+        dialog.setOnDismissListener {
+            if (currentDetailDialog === dialog) currentDetailDialog = null
+        }
+        dialog.show()
+    }
+
+    private fun fetchAttachmentBytes(
+        entryUuid: String,
+        historyIndex: Int?,
+        name: String,
+        onLoaded: (JSONObject, ByteArray) -> Unit
+    ) {
+        worker.execute {
+            val raw = if (historyIndex == null) {
+                WirePassFfi.sessionGetAttachment(entryUuid, name)
+            } else {
+                WirePassFfi.sessionGetHistoryAttachment(entryUuid, historyIndex, name)
+            }
+            val decoded = WirePassFfi.unwrap(raw).mapCatching { data ->
+                val obj = data as JSONObject
+                val b64 = obj.optNonNullString("data_b64")
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                obj to bytes
+            }
+            mainHandler.post {
+                decoded.onSuccess { (obj, bytes) ->
+                    onLoaded(obj, bytes)
+                }.onFailure { err ->
+                    toast(err.message ?: tr("读取附件失败", "Failed to load attachment"))
+                }
+            }
+        }
+    }
+
+    private fun fetchAndViewAttachment(entryUuid: String, historyIndex: Int?, meta: AttachmentMeta) {
+        fetchAttachmentBytes(entryUuid, historyIndex, meta.name) { obj, bytes ->
+            showAttachmentPreviewDialog(
+                name = obj.optNonNullString("name").ifEmpty { meta.name },
+                sizeBytes = obj.optLong("size_bytes", meta.sizeBytes),
+                mimeType = obj.optNonNullString("mime_type").ifEmpty { meta.mimeType },
+                previewKind = obj.optNonNullString("preview_kind").ifEmpty { meta.previewKind },
+                bytes = bytes
+            )
+        }
+    }
+
+    private fun fetchAndExportAttachment(entryUuid: String, historyIndex: Int?, meta: AttachmentMeta) {
+        fetchAttachmentBytes(entryUuid, historyIndex, meta.name) { obj, bytes ->
+            val fileName = obj.optNonNullString("name").ifEmpty { meta.name }
+            launchAttachmentExport(fileName, bytes)
+        }
+    }
+
+    private fun launchAttachmentExport(fileName: String, bytes: ByteArray) {
+        pendingExportBytes = bytes
+        exportAttachmentLauncher.launch(fileName.ifBlank { "attachment" })
+    }
+
+    private fun showAttachmentPreviewDialog(
+        name: String,
+        sizeBytes: Long,
+        mimeType: String,
+        previewKind: String,
+        bytes: ByteArray
+    ) {
+        val scroll = ScrollView(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+        val metaLabel = if (mimeType.isNotEmpty()) {
+            "${formatByteSize(sizeBytes)} · $mimeType"
+        } else {
+            formatByteSize(sizeBytes)
+        }
+        layout.addView(TextView(this).apply {
+            text = metaLabel
+            textSize = 12f
+            setTextColor(mutedColor)
+        }, lpMatchWrap())
+
+        when (previewKind) {
+            "image" -> {
+                val bitmap = runCatching {
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }.getOrNull()
+                if (bitmap != null) {
+                    val img = ImageView(this).apply {
+                        adjustViewBounds = true
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        maxHeight = dp(380)
+                        setImageBitmap(bitmap)
+                        background = roundedBg(surface2Color, borderColor, 8)
+                        setPadding(dp(6), dp(6), dp(6), dp(6))
+                    }
+                    layout.addView(img, lpMatchWrap(12))
+                } else {
+                    layout.addView(TextView(this).apply {
+                        text = tr("无法直接预览此图片格式，请使用保存导出。", "Cannot preview this image format directly. Use Save to export.")
+                        textSize = 13f
+                        setTextColor(mutedColor)
+                    }, lpMatchWrap(12))
+                }
+            }
+            "text" -> {
+                val content = String(bytes, StandardCharsets.UTF_8)
+                layout.addView(makeSmallButton(tr("复制文本", "Copy Text"), primary = true) {
+                    copySensitive("WirePass", content)
+                }, lpWrap(0).apply { topMargin = dp(10) })
+                layout.addView(TextView(this).apply {
+                    text = content
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(textColor)
+                    setTextIsSelectable(true)
+                    background = roundedBg(surface2Color, borderColor, 8)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                }, lpMatchWrap(10))
+            }
+            else -> {
+                layout.addView(TextView(this).apply {
+                    text = tr("此文件类型不支持预览，请使用保存导出。", "Preview is not available for this file type. Use Save to export.")
+                    textSize = 13f
+                    setTextColor(mutedColor)
+                }, lpMatchWrap(12))
+            }
+        }
+
+        scroll.addView(layout)
+        AlertDialog.Builder(this)
+            .setTitle(name)
+            .setView(scroll)
+            .setNegativeButton(tr("关闭", "Close"), null)
+            .setPositiveButton(tr("保存", "Save")) { _, _ -> launchAttachmentExport(name, bytes) }
+            .show()
+    }
+
+    private fun confirmDeleteAttachment(entryUuid: String, name: String) {
+        if (isReadOnly) return
+        AlertDialog.Builder(this)
+            .setTitle(tr("删除附件", "Delete Attachment"))
+            .setMessage(tr("确定删除附件 $name？", "Delete attachment $name?"))
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setPositiveButton(tr("删除", "Delete")) { _, _ ->
+                worker.execute {
+                    val res = WirePassFfi.unwrap(WirePassFfi.sessionDeleteAttachment(entryUuid, name))
+                    if (res.isSuccess) flushDb()
+                    mainHandler.post {
+                        res.onSuccess { data ->
+                            toast(tr("已删除附件", "Attachment deleted"))
+                            loadCurrentFolder()
+                            if (searchQuery.isNotEmpty()) runSearch(searchQuery)
+                            (data as? JSONObject)?.let { showEntryDetailDialog(it) }
+                        }.onFailure { err ->
+                            toast(err.message ?: tr("删除失败", "Failed to delete"))
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showHistorySnapshotDialog(entryUuid: String, snap: HistorySnapshot) {
+        val scroll = ScrollView(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+
+        fun addLabeledField(label: String, value: String, mono: Boolean = false, copyAction: (() -> Unit)? = null) {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+            }
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topRow.addView(TextView(this).apply {
+                text = label
+                textSize = 11f
+                setTextColor(mutedColor)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (copyAction != null) {
+                topRow.addView(makeSmallButton(tr("复制", "Copy")) { copyAction() })
+            }
+            box.addView(topRow, lpMatchWrap())
+            box.addView(TextView(this).apply {
+                text = value.ifEmpty { "-" }
+                textSize = 14f
+                setTextColor(textColor)
+                if (mono) typeface = Typeface.MONOSPACE
+            }, lpMatchWrap(2))
+            layout.addView(box, lpMatchWrap())
+        }
+
+        addLabeledField(tr("修改时间", "Modified"), formatTimestamp(snap.updatedAt))
+        addLabeledField(tr("标题", "Title"), snap.title)
+        addLabeledField(
+            tr("账号", "Username"),
+            snap.username,
+            copyAction = if (snap.username.isNotEmpty()) {
+                { copyPlain("WirePass", snap.username) }
+            } else {
+                null
+            }
+        )
+
+        val passBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        passBox.addView(TextView(this).apply {
+            text = tr("密码", "Password")
+            textSize = 11f
+            setTextColor(mutedColor)
+        })
+        if (snap.password.isEmpty()) {
+            passBox.addView(TextView(this).apply {
+                text = "-"
+                textSize = 14f
+                setTextColor(textColor)
+            }, lpMatchWrap(2))
+        } else {
+            var pwRevealed = false
+            val pwMasked = maskPassword(snap.password)
+            val pwText = TextView(this).apply {
+                text = pwMasked
+                textSize = 14f
+                typeface = Typeface.MONOSPACE
+                setTextColor(textColor)
+            }
+            passBox.addView(pwText, lpMatchWrap(2))
+            val pwActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val toggleBtn = makeSmallButton(tr("显示", "Reveal")) {}
+            toggleBtn.setOnClickListener {
+                pwRevealed = !pwRevealed
+                pwText.text = if (pwRevealed) snap.password else pwMasked
+                toggleBtn.text = if (pwRevealed) tr("隐藏", "Hide") else tr("显示", "Reveal")
+            }
+            pwText.setOnClickListener { toggleBtn.performClick() }
+            pwActions.addView(toggleBtn)
+            pwActions.addView(
+                makeSmallButton(tr("复制密码", "Copy Password"), primary = true) {
+                    copySensitive("WirePass", snap.password)
+                },
+                lpWrap(6)
+            )
+            passBox.addView(pwActions, lpMatchWrap(6))
+        }
+        layout.addView(passBox, lpMatchWrap())
+
+        addLabeledField(tr("网址", "URL"), snap.url)
+        addLabeledField(tr("备注", "Notes"), snap.notes)
+        addLabeledField(tr("标签", "Tags"), snap.tags.joinToString(", "))
+
+        val totpBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        totpBox.addView(TextView(this).apply {
+            text = tr("动态验证码密钥", "TOTP Secret")
+            textSize = 11f
+            setTextColor(mutedColor)
+        })
+        if (snap.totpSecret.isEmpty()) {
+            totpBox.addView(TextView(this).apply {
+                text = "-"
+                textSize = 14f
+                setTextColor(textColor)
+            }, lpMatchWrap(2))
+        } else {
+            var totpRevealed = false
+            val totpMasked = maskPassword(snap.totpSecret)
+            val totpText = TextView(this).apply {
+                text = totpMasked
+                textSize = 13f
+                typeface = Typeface.MONOSPACE
+                setTextColor(textColor)
+            }
+            totpBox.addView(totpText, lpMatchWrap(2))
+            val totpActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val revealTotpBtn = makeSmallButton(tr("显示", "Reveal")) {}
+            revealTotpBtn.setOnClickListener {
+                totpRevealed = !totpRevealed
+                totpText.text = if (totpRevealed) snap.totpSecret else totpMasked
+                revealTotpBtn.text = if (totpRevealed) tr("隐藏", "Hide") else tr("显示", "Reveal")
+            }
+            totpText.setOnClickListener { revealTotpBtn.performClick() }
+            totpActions.addView(revealTotpBtn)
+            totpActions.addView(
+                makeSmallButton(tr("复制", "Copy")) { copySensitive("WirePass", snap.totpSecret) },
+                lpWrap(6)
+            )
+            totpBox.addView(totpActions, lpMatchWrap(6))
+        }
+        layout.addView(totpBox, lpMatchWrap())
+
+        addLabeledField(
+            tr("SSH 私钥", "SSH Key"),
+            if (snap.sshPrivateKeyPresent) tr("已存储", "Present") else tr("无", "None")
+        )
+
+        layout.addView(makeSectionDivider())
+        layout.addView(makeSectionTitle(tr("自定义字段", "Custom Fields")), lpMatchWrap())
+        if (snap.customFields.isEmpty()) {
+            layout.addView(TextView(this).apply {
+                text = tr("无", "None")
+                textSize = 12f
+                setTextColor(mutedColor)
+            }, lpMatchWrap(6))
+        } else {
+            for ((k, v) in snap.customFields) {
+                val fieldRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg(surface2Color, borderColor, 8)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    setOnClickListener {
+                        if (v.isNotEmpty()) copySensitive("WirePass", v)
+                    }
+                }
+                fieldRow.addView(TextView(this).apply {
+                    text = k
+                    textSize = 11f
+                    setTextColor(mutedColor)
+                })
+                fieldRow.addView(TextView(this).apply {
+                    text = v.ifEmpty { "-" }
+                    textSize = 13f
+                    setTextColor(textColor)
+                    typeface = Typeface.MONOSPACE
+                }, lpMatchWrap(2))
+                layout.addView(fieldRow, lpMatchWrap(6))
+            }
+        }
+
+        layout.addView(makeSectionDivider())
+        val histAttTitle = if (snap.attachments.isEmpty()) {
+            tr("附件", "Attachments")
+        } else {
+            tr("附件 · ${snap.attachments.size}", "Attachments · ${snap.attachments.size}")
+        }
+        layout.addView(makeSectionTitle(histAttTitle), lpMatchWrap())
+        if (snap.attachments.isEmpty()) {
+            layout.addView(TextView(this).apply {
+                text = tr("无", "None")
+                textSize = 12f
+                setTextColor(mutedColor)
+            }, lpMatchWrap(6))
+        } else {
+            for (att in snap.attachments) {
+                layout.addView(
+                    buildAttachmentCard(
+                        att = att,
+                        onView = { fetchAndViewAttachment(entryUuid, snap.index, att) },
+                        onSave = { fetchAndExportAttachment(entryUuid, snap.index, att) },
+                        onDelete = null
+                    ),
+                    lpMatchWrap(8)
+                )
+            }
+        }
+
+        scroll.addView(layout)
+        val builder = AlertDialog.Builder(this)
+            .setTitle(tr("历史版本", "History Snapshot"))
+            .setView(scroll)
+            .setNegativeButton(tr("关闭", "Close"), null)
+        if (!isReadOnly) {
+            builder.setPositiveButton(tr("恢复此版本", "Restore")) { _, _ ->
+                confirmRestoreHistory(entryUuid, snap.index)
+            }
+            builder.setNeutralButton(tr("删除", "Delete")) { _, _ ->
+                confirmDeleteHistory(entryUuid, snap.index)
+            }
+        }
         builder.show()
+    }
+
+    private fun confirmRestoreHistory(entryUuid: String, historyIndex: Int) {
+        if (isReadOnly) return
+        AlertDialog.Builder(this)
+            .setTitle(tr("恢复此版本", "Restore"))
+            .setMessage(tr("将条目恢复到此历史版本，当前版本会先保存为新的历史记录。", "Restore this snapshot. The current version will be saved to history first."))
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setPositiveButton(tr("恢复此版本", "Restore")) { _, _ ->
+                worker.execute {
+                    val res = WirePassFfi.unwrap(WirePassFfi.sessionRestoreHistory(entryUuid, historyIndex))
+                    if (res.isSuccess) flushDb()
+                    mainHandler.post {
+                        res.onSuccess { data ->
+                            toast(tr("已恢复历史版本", "Version restored"))
+                            loadCurrentFolder()
+                            if (searchQuery.isNotEmpty()) runSearch(searchQuery)
+                            (data as? JSONObject)?.let { showEntryDetailDialog(it) }
+                        }.onFailure { err ->
+                            toast(err.message ?: tr("恢复失败", "Restore failed"))
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDeleteHistory(entryUuid: String, historyIndex: Int) {
+        if (isReadOnly) return
+        AlertDialog.Builder(this)
+            .setTitle(tr("删除历史版本", "Delete History"))
+            .setMessage(tr("确定删除此历史版本？", "Delete this history snapshot?"))
+            .setNegativeButton(tr("取消", "Cancel"), null)
+            .setPositiveButton(tr("删除", "Delete")) { _, _ ->
+                worker.execute {
+                    val res = WirePassFfi.unwrap(WirePassFfi.sessionDeleteHistory(entryUuid, historyIndex))
+                    if (res.isSuccess) flushDb()
+                    mainHandler.post {
+                        res.onSuccess { data ->
+                            toast(tr("已删除历史版本", "History deleted"))
+                            loadCurrentFolder()
+                            if (searchQuery.isNotEmpty()) runSearch(searchQuery)
+                            (data as? JSONObject)?.let { showEntryDetailDialog(it) }
+                        }.onFailure { err ->
+                            toast(err.message ?: tr("删除失败", "Failed to delete"))
+                        }
+                    }
+                }
+            }
+            .show()
     }
 
     private fun showEntryEditor(existing: JSONObject?) {

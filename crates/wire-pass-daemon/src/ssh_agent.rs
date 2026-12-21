@@ -3,10 +3,13 @@ use crate::state::DaemonCore;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use wire_pass_core::kdbx_model::{KdbxBinary, KdbxEntry};
 use zeroize::Zeroizing;
+
+pub const KEEAGENT_SETTINGS_ATTACHMENT: &str = "KeeAgent.settings";
 
 pub const SSH_AGENT_FAILURE: u8 = 5;
 pub const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
@@ -155,23 +158,52 @@ fn looks_like_pem_private_key(bytes: &[u8]) -> bool {
     trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----")
 }
 
-struct EntrySshPolicy {
-    allowed: bool,
-    add_on_open: bool,
-    confirm: bool,
-    attachment_name: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntrySshPolicy {
+    pub allowed: bool,
+    pub add_on_open: bool,
+    pub remove_on_close: bool,
+    pub confirm: bool,
+    pub attachment_name: Option<String>,
 }
 
-fn parse_entry_ssh_policy(entry: &KdbxEntry) -> EntrySshPolicy {
+pub fn parse_entry_ssh_policy(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+) -> EntrySshPolicy {
+    let attachment_xml = entry
+        .binary_refs
+        .get(KEEAGENT_SETTINGS_ATTACHMENT)
+        .and_then(|idx| binaries.get(idx))
+        .and_then(|b| std::str::from_utf8(&b.data).ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let custom_kpxc = entry
+        .custom_data
+        .get("KPXC_SSH_AGENT_SETTINGS")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let custom_keeagent = entry
+        .custom_data
+        .get("KeeAgent.Settings")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let has_explicit_config =
+        attachment_xml.is_some() || custom_kpxc.is_some() || custom_keeagent.is_some();
+    let has_direct_field = entry.ssh_private_key().is_some();
+
     let mut policy = EntrySshPolicy {
-        allowed: true,
-        add_on_open: true,
+        allowed: !has_explicit_config && has_direct_field,
+        add_on_open: !has_explicit_config && has_direct_field,
+        remove_on_close: true,
         confirm: entry.ai_policy().require_biometric,
         attachment_name: None,
     };
-    if let Some(raw) = entry.custom_data.get("KPXC_SSH_AGENT_SETTINGS") {
-        let trimmed = raw.trim();
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+
+    if let Some(raw) = custom_kpxc {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Some(v) = val
                 .get("AllowUseOfSshKey")
                 .or_else(|| val.get("allowUseOfSshKey"))
@@ -185,6 +217,13 @@ fn parse_entry_ssh_policy(entry: &KdbxEntry) -> EntrySshPolicy {
                 .and_then(|v| v.as_bool())
             {
                 policy.add_on_open = v;
+            }
+            if let Some(v) = val
+                .get("RemoveAtDatabaseClose")
+                .or_else(|| val.get("removeAtDatabaseClose"))
+                .and_then(|v| v.as_bool())
+            {
+                policy.remove_on_close = v;
             }
             if let Some(v) = val
                 .get("UseConfirmConstraintWhenAdding")
@@ -204,13 +243,45 @@ fn parse_entry_ssh_policy(entry: &KdbxEntry) -> EntrySshPolicy {
                 policy.attachment_name = Some(name.to_string());
             }
         } else {
-            apply_xml_ssh_flags(trimmed, &mut policy);
+            apply_xml_ssh_flags(raw, &mut policy);
         }
     }
-    if let Some(raw) = entry.custom_data.get("KeeAgent.Settings") {
+    if let Some(raw) = custom_keeagent {
+        apply_xml_ssh_flags(raw, &mut policy);
+    }
+    if let Some(raw) = attachment_xml {
         apply_xml_ssh_flags(raw, &mut policy);
     }
     policy
+}
+
+fn xml_escape_text(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn serialize_keeagent_settings_xml(policy: &EntrySshPolicy) -> Vec<u8> {
+    let att_tag = match policy
+        .attachment_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => format!("<AttachmentName>{}</AttachmentName>", xml_escape_text(name)),
+        None => "<AttachmentName/>".to_string(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<EntrySettings xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <AllowUseOfSshKey>{}</AllowUseOfSshKey>\n  <AddAtDatabaseOpen>{}</AddAtDatabaseOpen>\n  <RemoveAtDatabaseClose>{}</RemoveAtDatabaseClose>\n  <UseConfirmConstraintWhenAdding>{}</UseConfirmConstraintWhenAdding>\n  <UseLifetimeConstraintWhenAdding>false</UseLifetimeConstraintWhenAdding>\n  <LifetimeConstraintDuration>0</LifetimeConstraintDuration>\n  <Location>\n    <SelectedType>attachment</SelectedType>\n    {att_tag}\n    <SaveAttachmentToTempFile>false</SaveAttachmentToTempFile>\n    <FileName/>\n  </Location>\n</EntrySettings>\n",
+        if policy.allowed { "true" } else { "false" },
+        if policy.add_on_open { "true" } else { "false" },
+        if policy.remove_on_close { "true" } else { "false" },
+        if policy.confirm { "true" } else { "false" }
+    )
+    .into_bytes()
 }
 
 fn xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -223,15 +294,16 @@ fn xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 
 fn apply_xml_ssh_flags(xml: &str, policy: &mut EntrySshPolicy) {
     if let Some(v) = xml_tag_value(xml, "AllowUseOfSshKey") {
-        policy.allowed = !v.eq_ignore_ascii_case("false");
+        policy.allowed = v.eq_ignore_ascii_case("true");
     }
     if let Some(v) = xml_tag_value(xml, "AddAtDatabaseOpen") {
-        policy.add_on_open = !v.eq_ignore_ascii_case("false");
+        policy.add_on_open = v.eq_ignore_ascii_case("true");
+    }
+    if let Some(v) = xml_tag_value(xml, "RemoveAtDatabaseClose") {
+        policy.remove_on_close = !v.eq_ignore_ascii_case("false");
     }
     if let Some(v) = xml_tag_value(xml, "UseConfirmConstraintWhenAdding") {
-        if v.eq_ignore_ascii_case("true") {
-            policy.confirm = true;
-        }
+        policy.confirm = policy.confirm || v.eq_ignore_ascii_case("true");
     }
     if let Some(name) = xml_tag_value(xml, "AttachmentName") {
         if !name.is_empty() {
@@ -240,25 +312,54 @@ fn apply_xml_ssh_flags(xml: &str, policy: &mut EntrySshPolicy) {
     }
 }
 
+pub fn entry_ssh_candidate_attachments(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+) -> Vec<String> {
+    entry
+        .binary_refs
+        .iter()
+        .filter(|(name, idx)| {
+            !name.eq_ignore_ascii_case(KEEAGENT_SETTINGS_ATTACHMENT)
+                && binaries
+                    .get(idx)
+                    .is_some_and(|b| looks_like_pem_private_key(&b.data))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 pub fn entry_has_ssh_key(entry: &KdbxEntry, binaries: &BTreeMap<usize, KdbxBinary>) -> bool {
     if entry.ssh_private_key().is_some() {
         return true;
     }
-    entry.binary_refs.values().any(|idx| {
-        binaries
-            .get(idx)
-            .is_some_and(|b| looks_like_pem_private_key(&b.data))
-    })
+    !entry_ssh_candidate_attachments(entry, binaries).is_empty()
 }
 
 pub fn extract_entry_ssh_keys(
     entry: &KdbxEntry,
     binaries: &BTreeMap<usize, KdbxBinary>,
 ) -> Vec<ExtractedSshKey> {
-    let policy = parse_entry_ssh_policy(entry);
+    let policy = parse_entry_ssh_policy(entry, binaries);
     if !policy.allowed || !policy.add_on_open {
         return Vec::new();
     }
+    extract_entry_ssh_keys_with_policy(entry, binaries, &policy)
+}
+
+pub fn extract_entry_ssh_keys_for_load(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+) -> Vec<ExtractedSshKey> {
+    let policy = parse_entry_ssh_policy(entry, binaries);
+    extract_entry_ssh_keys_with_policy(entry, binaries, &policy)
+}
+
+fn extract_entry_ssh_keys_with_policy(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+    policy: &EntrySshPolicy,
+) -> Vec<ExtractedSshKey> {
     let mut out = Vec::new();
     let label = entry.title().to_string();
     let passphrase = Zeroizing::new(entry.password().to_string());
@@ -290,6 +391,9 @@ pub fn extract_entry_ssh_keys(
     }
 
     for (att_name, bin_idx) in &entry.binary_refs {
+        if att_name.eq_ignore_ascii_case(KEEAGENT_SETTINGS_ATTACHMENT) {
+            continue;
+        }
         if let Some(expected) = &policy.attachment_name {
             if att_name != expected {
                 continue;

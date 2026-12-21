@@ -5,13 +5,15 @@ use crate::error::DaemonError;
 use crate::hitl::{ApprovalDecision, ApprovalRequest, HitlApprover};
 use crate::quick_unlock::{QuickUnlockSlotInfo, QuickUnlockStore};
 use crate::ssh_agent::{
-    add_keys_to_system_agent, entry_has_ssh_key, extract_entry_ssh_keys,
-    remove_blobs_from_system_agent, resolve_system_ssh_agent_socket, ExtractedSshKey,
+    add_keys_to_system_agent, entry_has_ssh_key, entry_ssh_candidate_attachments,
+    extract_entry_ssh_keys_for_load, parse_entry_ssh_policy, remove_blobs_from_system_agent,
+    resolve_system_ssh_agent_socket, serialize_keeagent_settings_xml, EntrySshPolicy,
+    ExtractedSshKey, KEEAGENT_SETTINGS_ATTACHMENT,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ed25519_dalek::{Signer, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +25,8 @@ use wire_pass_bio::platform::{
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx::{file_sha256, open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{
-    AiEntryPolicy, CompositeKey, KdbxBinary, KdbxDatabase, KdbxEntry, KdbxGroup, MergeReport,
+    guess_attachment_mime_and_preview, AiEntryPolicy, CompositeKey, KdbxBinary, KdbxDatabase,
+    KdbxEntry, KdbxGroup, MergeReport,
 };
 use wire_pass_core::keyfile::load_keyfile;
 use wire_pass_core::schema::{CompartmentId, EntryKind, SecurityTier};
@@ -106,6 +109,41 @@ pub struct GroupNodeDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentMetaDto {
+    pub name: String,
+    pub size_bytes: usize,
+    pub mime_type: String,
+    pub preview_kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachmentContentDto {
+    pub name: String,
+    pub size_bytes: usize,
+    pub mime_type: String,
+    pub preview_kind: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntrySshPolicyInput {
+    pub allowed: bool,
+    pub add_on_open: bool,
+    pub remove_on_close: bool,
+    pub confirm: bool,
+    pub attachment_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadedSshEntryDto {
+    pub uuid: Uuid,
+    pub title: String,
+    pub group_path: String,
+    pub auto_load: bool,
+    pub attachment_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntrySummaryDto {
     pub uuid: Uuid,
     pub group_uuid: Uuid,
@@ -117,6 +155,9 @@ pub struct EntrySummaryDto {
     pub tags: Vec<String>,
     pub has_totp: bool,
     pub has_ssh_key: bool,
+    pub ssh_auto_load: bool,
+    pub ssh_loaded: bool,
+    pub attachment_count: usize,
     pub ai_policy: AiEntryPolicy,
     pub updated_at: DateTime<Utc>,
     pub history_count: usize,
@@ -127,10 +168,18 @@ pub struct EntrySummaryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryItemDto {
+    pub index: usize,
     pub title: String,
     pub username: String,
     pub password: String,
     pub url: String,
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub totp_secret: Option<String>,
+    pub ssh_private_key_present: bool,
+    pub custom_fields: BTreeMap<String, String>,
+    pub attachments: Vec<AttachmentMetaDto>,
+    pub ai_policy: AiEntryPolicy,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -150,6 +199,10 @@ pub struct EntryDetailDto {
     pub totp_code: Option<String>,
     pub totp_remaining_secs: Option<u64>,
     pub ssh_private_key_present: bool,
+    pub ssh_policy: EntrySshPolicy,
+    pub ssh_loaded: bool,
+    pub ssh_candidate_attachments: Vec<String>,
+    pub attachments: Vec<AttachmentMetaDto>,
     pub custom_fields: BTreeMap<String, String>,
     pub ai_policy: AiEntryPolicy,
     pub created_at: DateTime<Utc>,
@@ -224,6 +277,8 @@ pub struct DaemonCore {
     last_backup_report: Option<BackupRunReport>,
     loaded_system_ssh_blobs: Vec<Vec<u8>>,
     active_system_ssh_socket: Option<PathBuf>,
+    session_ssh_loaded_entries: BTreeSet<Uuid>,
+    session_ssh_unloaded_entries: BTreeSet<Uuid>,
 }
 
 impl Drop for DaemonCore {
@@ -275,6 +330,8 @@ impl DaemonCore {
             last_backup_report: None,
             loaded_system_ssh_blobs: Vec::new(),
             active_system_ssh_socket: None,
+            session_ssh_loaded_entries: BTreeSet::new(),
+            session_ssh_unloaded_entries: BTreeSet::new(),
         })
     }
 
@@ -487,6 +544,8 @@ impl DaemonCore {
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
+        self.session_ssh_loaded_entries.clear();
+        self.session_ssh_unloaded_entries.clear();
         self.sync_system_ssh_agent_keys();
         self.audit.record(
             "user",
@@ -556,6 +615,8 @@ impl DaemonCore {
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
+        self.session_ssh_loaded_entries.clear();
+        self.session_ssh_unloaded_entries.clear();
         self.sync_system_ssh_agent_keys();
         self.audit
             .record("biometric", "unlock_quick", slot_id, "ok");
@@ -576,6 +637,8 @@ impl DaemonCore {
         self.last_file_hash = Some(hash);
         self.last_activity = Some(Instant::now());
         self.rate_limiter.reset();
+        self.session_ssh_loaded_entries.clear();
+        self.session_ssh_unloaded_entries.clear();
         self.sync_system_ssh_agent_keys();
         self.audit
             .record("biometric", "unlock_quick", slot_id, "ok");
@@ -596,12 +659,37 @@ impl DaemonCore {
         self.active_composite = None;
         self.last_activity = None;
         self.leases.clear();
+        self.session_ssh_loaded_entries.clear();
+        self.session_ssh_unloaded_entries.clear();
         clear_clipboard_if_ours();
         self.audit.record("daemon", "lock", reason, "ok");
     }
 
     pub fn clear_ssh_agent_keys(&mut self) {
+        if let Some(db) = self.open_db.as_ref() {
+            for (entry, _, _) in db.all_entries(false) {
+                if entry_has_ssh_key(entry, &db.binaries) {
+                    self.session_ssh_unloaded_entries.insert(entry.uuid);
+                }
+            }
+        }
+        self.session_ssh_loaded_entries.clear();
         self.clear_system_ssh_agent_keys();
+    }
+
+    fn is_entry_ssh_active(
+        &self,
+        entry: &KdbxEntry,
+        binaries: &BTreeMap<usize, KdbxBinary>,
+    ) -> bool {
+        if self.session_ssh_unloaded_entries.contains(&entry.uuid) {
+            return false;
+        }
+        if self.session_ssh_loaded_entries.contains(&entry.uuid) {
+            return entry_has_ssh_key(entry, binaries);
+        }
+        let policy = parse_entry_ssh_policy(entry, binaries);
+        policy.allowed && policy.add_on_open && entry_has_ssh_key(entry, binaries)
     }
 
     fn collect_unlocked_ssh_keys(&self) -> Vec<ExtractedSshKey> {
@@ -610,9 +698,31 @@ impl DaemonCore {
         };
         let mut keys = Vec::new();
         for (entry, _, _) in db.all_entries(false) {
-            keys.extend(extract_entry_ssh_keys(entry, &db.binaries));
+            if self.is_entry_ssh_active(entry, &db.binaries) {
+                keys.extend(extract_entry_ssh_keys_for_load(entry, &db.binaries));
+            }
         }
         keys
+    }
+
+    pub fn list_loaded_ssh_entries(&self) -> Vec<LoadedSshEntryDto> {
+        let Some(db) = self.open_db.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (entry, _, path) in db.all_entries(false) {
+            if self.is_entry_ssh_active(entry, &db.binaries) {
+                let policy = parse_entry_ssh_policy(entry, &db.binaries);
+                out.push(LoadedSshEntryDto {
+                    uuid: entry.uuid,
+                    title: entry.title().to_string(),
+                    group_path: path,
+                    auto_load: policy.allowed && policy.add_on_open,
+                    attachment_name: policy.attachment_name,
+                });
+            }
+        }
+        out
     }
 
     fn sync_system_ssh_agent_keys(&mut self) {
@@ -906,8 +1016,15 @@ impl DaemonCore {
                 None => true,
             })
             .map(|(entry, gid, path)| {
-                let mut dto =
-                    to_entry_summary(entry, &db.binaries, gid, &path, bin_uuid == Some(gid));
+                let ssh_loaded = self.is_entry_ssh_active(entry, &db.binaries);
+                let mut dto = to_entry_summary(
+                    entry,
+                    &db.binaries,
+                    gid,
+                    &path,
+                    bin_uuid == Some(gid),
+                    ssh_loaded,
+                );
                 if let Some(term) = q {
                     dto.match_snippet = entry.search_snippet(term);
                 }
@@ -924,11 +1041,258 @@ impl DaemonCore {
             .root
             .find_entry(uuid)
             .ok_or_else(|| DaemonError::NotFound(uuid.to_string()))?;
-        let dto = to_entry_detail(entry, &db.binaries, gid, &path);
+        let ssh_loaded = self.is_entry_ssh_active(entry, &db.binaries);
+        let dto = to_entry_detail(entry, &db.binaries, gid, &path, ssh_loaded);
         self.touch_activity();
         self.audit
             .record("admin", "entry_read", &dto.reference, "ok");
         Ok(dto)
+    }
+
+    pub fn get_entry_attachment(
+        &mut self,
+        uuid: Uuid,
+        name: &str,
+    ) -> Result<AttachmentContentDto, DaemonError> {
+        self.check_idle_timeout();
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let bin = db
+            .get_entry_attachment(uuid, name)
+            .ok_or_else(|| DaemonError::NotFound(format!("attachment not found: {name}")))?;
+        let (mime, preview) = guess_attachment_mime_and_preview(name, &bin.data);
+        let dto = AttachmentContentDto {
+            name: name.to_string(),
+            size_bytes: bin.data.len(),
+            mime_type: mime.to_string(),
+            preview_kind: preview.to_string(),
+            data: bin.data.to_vec(),
+        };
+        self.touch_activity();
+        self.audit.record("admin", "attachment_read", name, "ok");
+        Ok(dto)
+    }
+
+    pub fn get_entry_history_attachment(
+        &mut self,
+        uuid: Uuid,
+        history_index: usize,
+        name: &str,
+    ) -> Result<AttachmentContentDto, DaemonError> {
+        self.check_idle_timeout();
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let bin = db
+            .get_entry_history_attachment(uuid, history_index, name)
+            .ok_or_else(|| {
+                DaemonError::NotFound(format!("history attachment not found: {name}"))
+            })?;
+        let (mime, preview) = guess_attachment_mime_and_preview(name, &bin.data);
+        let dto = AttachmentContentDto {
+            name: name.to_string(),
+            size_bytes: bin.data.len(),
+            mime_type: mime.to_string(),
+            preview_kind: preview.to_string(),
+            data: bin.data.to_vec(),
+        };
+        self.touch_activity();
+        self.audit
+            .record("admin", "history_attachment_read", name, "ok");
+        Ok(dto)
+    }
+
+    pub fn put_entry_attachment(
+        &mut self,
+        uuid: Uuid,
+        name: String,
+        data: Vec<u8>,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        self.ensure_writable()?;
+        let clean_name = name.trim().to_string();
+        if clean_name.is_empty()
+            || clean_name.contains('/')
+            || clean_name.contains('\\')
+            || clean_name.eq_ignore_ascii_case(KEEAGENT_SETTINGS_ATTACHMENT)
+        {
+            return Err(DaemonError::InvalidRequest(
+                "invalid attachment name".to_string(),
+            ));
+        }
+        if data.len() > 50 * 1024 * 1024 {
+            return Err(DaemonError::InvalidRequest(
+                "attachment exceeds 50 MiB limit".to_string(),
+            ));
+        }
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            if !db.set_entry_attachment(uuid, clean_name.clone(), data) {
+                return Err(DaemonError::NotFound(uuid.to_string()));
+            }
+        }
+        self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit
+            .record("admin", "attachment_add", &clean_name, "ok");
+        self.get_entry_detail(uuid)
+    }
+
+    pub fn delete_entry_attachment(
+        &mut self,
+        uuid: Uuid,
+        name: &str,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        self.ensure_writable()?;
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            if !db.remove_entry_attachment(uuid, name) {
+                return Err(DaemonError::NotFound(format!(
+                    "attachment not found: {name}"
+                )));
+            }
+        }
+        self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit.record("admin", "attachment_delete", name, "ok");
+        self.get_entry_detail(uuid)
+    }
+
+    pub fn restore_entry_history(
+        &mut self,
+        uuid: Uuid,
+        history_index: usize,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        self.ensure_writable()?;
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            if !db.restore_entry_history(uuid, history_index) {
+                return Err(DaemonError::NotFound(format!(
+                    "history snapshot {history_index} not found"
+                )));
+            }
+        }
+        self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit.record(
+            "admin",
+            "history_restore",
+            &format!("{uuid}#{history_index}"),
+            "ok",
+        );
+        self.get_entry_detail(uuid)
+    }
+
+    pub fn delete_entry_history(
+        &mut self,
+        uuid: Uuid,
+        history_index: usize,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        self.ensure_writable()?;
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            if !db.delete_entry_history(uuid, history_index) {
+                return Err(DaemonError::NotFound(format!(
+                    "history snapshot {history_index} not found"
+                )));
+            }
+        }
+        self.persist_with_merge()?;
+        self.touch_activity();
+        self.audit.record(
+            "admin",
+            "history_delete",
+            &format!("{uuid}#{history_index}"),
+            "ok",
+        );
+        self.get_entry_detail(uuid)
+    }
+
+    pub fn set_entry_ssh_policy(
+        &mut self,
+        uuid: Uuid,
+        input: EntrySshPolicyInput,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        self.ensure_writable()?;
+        let policy = EntrySshPolicy {
+            allowed: input.allowed,
+            add_on_open: input.allowed && input.add_on_open,
+            remove_on_close: input.remove_on_close,
+            confirm: input.confirm,
+            attachment_name: input
+                .attachment_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+        let xml = serialize_keeagent_settings_xml(&policy);
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            if let Some(entry) = db.root.find_entry_mut(uuid) {
+                entry.custom_data.remove("KPXC_SSH_AGENT_SETTINGS");
+                entry.custom_data.remove("KeeAgent.Settings");
+            } else {
+                return Err(DaemonError::NotFound(uuid.to_string()));
+            }
+            let _ = db.set_entry_attachment_silent(
+                uuid,
+                KEEAGENT_SETTINGS_ATTACHMENT.to_string(),
+                xml,
+                false,
+            );
+        }
+        self.session_ssh_loaded_entries.remove(&uuid);
+        self.session_ssh_unloaded_entries.remove(&uuid);
+        self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit
+            .record("admin", "ssh_policy_update", &uuid.to_string(), "ok");
+        self.get_entry_detail(uuid)
+    }
+
+    pub fn load_entry_ssh_key(&mut self, uuid: Uuid) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        let has_key = {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            let (entry, _, _) = db
+                .root
+                .find_entry(uuid)
+                .ok_or_else(|| DaemonError::NotFound(uuid.to_string()))?;
+            entry_has_ssh_key(entry, &db.binaries)
+        };
+        if !has_key {
+            return Err(DaemonError::InvalidRequest(
+                "entry has no SSH private key".to_string(),
+            ));
+        }
+        self.session_ssh_unloaded_entries.remove(&uuid);
+        self.session_ssh_loaded_entries.insert(uuid);
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit
+            .record("user", "ssh_entry_load", &uuid.to_string(), "ok");
+        self.get_entry_detail(uuid)
+    }
+
+    pub fn unload_entry_ssh_key(&mut self, uuid: Uuid) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            if db.root.find_entry(uuid).is_none() {
+                return Err(DaemonError::NotFound(uuid.to_string()));
+            }
+        }
+        self.session_ssh_loaded_entries.remove(&uuid);
+        self.session_ssh_unloaded_entries.insert(uuid);
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit
+            .record("user", "ssh_entry_unload", &uuid.to_string(), "ok");
+        self.get_entry_detail(uuid)
     }
 
     pub fn create_entry(
@@ -1545,13 +1909,42 @@ fn parse_tags(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn list_entry_attachments(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+) -> Vec<AttachmentMetaDto> {
+    entry
+        .binary_refs
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(KEEAGENT_SETTINGS_ATTACHMENT))
+        .filter_map(|(name, idx)| {
+            let bin = binaries.get(idx)?;
+            let (mime, preview) = guess_attachment_mime_and_preview(name, &bin.data);
+            Some(AttachmentMetaDto {
+                name: name.clone(),
+                size_bytes: bin.data.len(),
+                mime_type: mime.to_string(),
+                preview_kind: preview.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn to_entry_summary(
     entry: &KdbxEntry,
     binaries: &BTreeMap<usize, KdbxBinary>,
     group_uuid: Uuid,
     group_path: &str,
     in_recycle_bin: bool,
+    ssh_loaded: bool,
 ) -> EntrySummaryDto {
+    let policy = parse_entry_ssh_policy(entry, binaries);
+    let has_ssh = entry_has_ssh_key(entry, binaries);
+    let attachment_count = entry
+        .binary_refs
+        .keys()
+        .filter(|name| !name.eq_ignore_ascii_case(KEEAGENT_SETTINGS_ATTACHMENT))
+        .count();
     EntrySummaryDto {
         uuid: entry.uuid,
         group_uuid,
@@ -1562,7 +1955,10 @@ fn to_entry_summary(
         url: entry.url().to_string(),
         tags: parse_tags(&entry.tags),
         has_totp: entry.totp_secret().is_some(),
-        has_ssh_key: entry_has_ssh_key(entry, binaries),
+        has_ssh_key: has_ssh,
+        ssh_auto_load: has_ssh && policy.allowed && policy.add_on_open,
+        ssh_loaded,
+        attachment_count,
         ai_policy: entry.ai_policy(),
         updated_at: entry.times.last_modification_time,
         history_count: entry.history.len(),
@@ -1571,23 +1967,7 @@ fn to_entry_summary(
     }
 }
 
-fn to_entry_detail(
-    entry: &KdbxEntry,
-    binaries: &BTreeMap<usize, KdbxBinary>,
-    group_uuid: Uuid,
-    group_path: &str,
-) -> EntryDetailDto {
-    let totp_secret = entry.totp_secret();
-    let (totp_code, totp_remaining_secs) = match &totp_secret {
-        Some(sec) => {
-            let now = Utc::now().timestamp().max(0) as u64;
-            match generate_totp(sec, now, 6, 30, TotpAlgorithm::Sha1) {
-                Ok(code) => (Some(code), Some(30 - (now % 30))),
-                Err(_) => (None, None),
-            }
-        }
-        None => (None, None),
-    };
+fn extract_custom_fields(entry: &KdbxEntry) -> BTreeMap<String, String> {
     let reserved = [
         "Title",
         "UserName",
@@ -1603,20 +1983,50 @@ fn to_entry_detail(
         "WirePass.Security.RequireBio",
         "WirePass.SSH.PrivateKey",
     ];
-    let custom_fields = entry
+    entry
         .strings
         .iter()
         .filter(|(k, _)| !reserved.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.value.to_string()))
-        .collect();
+        .collect()
+}
+
+fn to_entry_detail(
+    entry: &KdbxEntry,
+    binaries: &BTreeMap<usize, KdbxBinary>,
+    group_uuid: Uuid,
+    group_path: &str,
+    ssh_loaded: bool,
+) -> EntryDetailDto {
+    let totp_secret = entry.totp_secret();
+    let (totp_code, totp_remaining_secs) = match &totp_secret {
+        Some(sec) => {
+            let now = Utc::now().timestamp().max(0) as u64;
+            match generate_totp(sec, now, 6, 30, TotpAlgorithm::Sha1) {
+                Ok(code) => (Some(code), Some(30 - (now % 30))),
+                Err(_) => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+    let custom_fields = extract_custom_fields(entry);
     let history = entry
         .history
         .iter()
-        .map(|h| HistoryItemDto {
+        .enumerate()
+        .map(|(index, h)| HistoryItemDto {
+            index,
             title: h.title().to_string(),
             username: h.username().to_string(),
             password: h.password().to_string(),
             url: h.url().to_string(),
+            notes: h.notes().to_string(),
+            tags: parse_tags(&h.tags),
+            totp_secret: h.totp_secret(),
+            ssh_private_key_present: entry_has_ssh_key(h, binaries),
+            custom_fields: extract_custom_fields(h),
+            attachments: list_entry_attachments(h, binaries),
+            ai_policy: h.ai_policy(),
             updated_at: h.times.last_modification_time,
         })
         .collect();
@@ -1636,6 +2046,10 @@ fn to_entry_detail(
         totp_code,
         totp_remaining_secs,
         ssh_private_key_present: entry_has_ssh_key(entry, binaries),
+        ssh_policy: parse_entry_ssh_policy(entry, binaries),
+        ssh_loaded,
+        ssh_candidate_attachments: entry_ssh_candidate_attachments(entry, binaries),
+        attachments: list_entry_attachments(entry, binaries),
         custom_fields,
         ai_policy: entry.ai_policy(),
         created_at: entry.times.creation_time,

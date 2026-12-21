@@ -409,6 +409,12 @@ impl KdbxEntry {
             hay.push_str(&v.value.to_lowercase());
             hay.push(' ');
         }
+        for att_name in self.binary_refs.keys() {
+            if !att_name.eq_ignore_ascii_case("KeeAgent.settings") {
+                hay.push_str(&att_name.to_lowercase());
+                hay.push(' ');
+            }
+        }
         tokens.iter().all(|tok| hay.contains(tok.as_str()))
     }
 
@@ -444,6 +450,13 @@ impl KdbxEntry {
             let val = v.value.trim();
             if k.to_lowercase().contains(needle) || val.to_lowercase().contains(needle) {
                 return Some(truncate_chars(&format!("{k}: {val}"), 80));
+            }
+        }
+        for att_name in self.binary_refs.keys() {
+            if !att_name.eq_ignore_ascii_case("KeeAgent.settings")
+                && att_name.to_lowercase().contains(needle)
+            {
+                return Some(truncate_chars(att_name, 80));
             }
         }
         None
@@ -824,6 +837,178 @@ impl KdbxDatabase {
         Ok(())
     }
 
+    pub fn add_binary_dedup(&mut self, data: Vec<u8>, memory_protected: bool) -> usize {
+        if let Some((&existing_id, _)) = self
+            .binaries
+            .iter()
+            .find(|(_, b)| b.data.as_slice() == data.as_slice())
+        {
+            return existing_id;
+        }
+        let next_id = self.binaries.keys().next_back().map(|k| k + 1).unwrap_or(0);
+        self.binaries.insert(
+            next_id,
+            KdbxBinary {
+                data: Zeroizing::new(data),
+                memory_protected,
+            },
+        );
+        next_id
+    }
+
+    pub fn prune_unused_binaries(&mut self) {
+        let mut used = BTreeSet::new();
+        collect_used_binary_refs(&self.root, &mut used);
+        self.binaries.retain(|id, _| used.contains(id));
+    }
+
+    pub fn get_entry_attachment(&self, entry_id: Uuid, name: &str) -> Option<&KdbxBinary> {
+        let (entry, _, _) = self.root.find_entry(entry_id)?;
+        let bin_id = entry.binary_refs.get(name)?;
+        self.binaries.get(bin_id)
+    }
+
+    pub fn get_entry_history_attachment(
+        &self,
+        entry_id: Uuid,
+        history_index: usize,
+        name: &str,
+    ) -> Option<&KdbxBinary> {
+        let (entry, _, _) = self.root.find_entry(entry_id)?;
+        let snap = entry.history.get(history_index)?;
+        let bin_id = snap.binary_refs.get(name)?;
+        self.binaries.get(bin_id)
+    }
+
+    pub fn set_entry_attachment(&mut self, entry_id: Uuid, name: String, data: Vec<u8>) -> bool {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() || self.root.find_entry(entry_id).is_none() {
+            return false;
+        }
+        let bin_id = self.add_binary_dedup(data, true);
+        let max_hist = self.meta.history_max_items;
+        if let Some(entry) = self.root.find_entry_mut(entry_id) {
+            entry.push_history_snapshot(max_hist);
+            entry.binary_refs.insert(trimmed, bin_id);
+            entry.times.last_modification_time = Utc::now();
+            self.prune_unused_binaries();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entry_attachment_silent(
+        &mut self,
+        entry_id: Uuid,
+        name: String,
+        data: Vec<u8>,
+        memory_protected: bool,
+    ) -> bool {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() || self.root.find_entry(entry_id).is_none() {
+            return false;
+        }
+        let bin_id = self.add_binary_dedup(data, memory_protected);
+        if let Some(entry) = self.root.find_entry_mut(entry_id) {
+            entry.binary_refs.insert(trimmed, bin_id);
+            entry.times.last_modification_time = Utc::now();
+            self.prune_unused_binaries();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_entry_attachment(&mut self, entry_id: Uuid, name: &str) -> bool {
+        let max_hist = self.meta.history_max_items;
+        let removed = if let Some(entry) = self.root.find_entry_mut(entry_id) {
+            if entry.binary_refs.contains_key(name) {
+                entry.push_history_snapshot(max_hist);
+                entry.binary_refs.remove(name);
+                entry.times.last_modification_time = Utc::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            self.prune_unused_binaries();
+        }
+        removed
+    }
+
+    pub fn remove_entry_attachment_silent(&mut self, entry_id: Uuid, name: &str) -> bool {
+        let removed = if let Some(entry) = self.root.find_entry_mut(entry_id) {
+            if entry.binary_refs.remove(name).is_some() {
+                entry.times.last_modification_time = Utc::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            self.prune_unused_binaries();
+        }
+        removed
+    }
+
+    pub fn restore_entry_history(&mut self, entry_id: Uuid, history_index: usize) -> bool {
+        let max_hist = self.meta.history_max_items;
+        let restored = if let Some(entry) = self.root.find_entry_mut(entry_id) {
+            let Some(snap) = entry.history.get(history_index).cloned() else {
+                return false;
+            };
+            entry.push_history_snapshot(max_hist);
+            entry.icon_id = snap.icon_id;
+            entry.tags = snap.tags;
+            entry.foreground_color = snap.foreground_color;
+            entry.background_color = snap.background_color;
+            entry.override_url = snap.override_url;
+            entry.strings = snap.strings;
+            entry.binary_refs = snap.binary_refs;
+            entry.custom_data = snap.custom_data;
+            entry.custom_data_mtime = snap.custom_data_mtime;
+            entry.extra_xml = snap.extra_xml;
+            entry.times.last_modification_time = Utc::now();
+            true
+        } else {
+            false
+        };
+        if restored {
+            self.prune_unused_binaries();
+        }
+        restored
+    }
+
+    pub fn delete_entry_history(&mut self, entry_id: Uuid, history_index: usize) -> bool {
+        let removed = if let Some(entry) = self.root.find_entry_mut(entry_id) {
+            if history_index < entry.history.len() {
+                entry.history.remove(history_index);
+                entry.times.last_modification_time = Utc::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if removed {
+            self.prune_unused_binaries();
+        }
+        removed
+    }
+
+    fn import_remote_entry(&mut self, remote: &KdbxDatabase, entry: &KdbxEntry) -> KdbxEntry {
+        let mut cloned = entry.clone();
+        remap_entry_binaries(self, &remote.binaries, &mut cloned);
+        cloned
+    }
+
     pub fn merge_from(&mut self, remote: &KdbxDatabase) -> MergeReport {
         let mut report = MergeReport::default();
         let mut deleted_map: BTreeMap<Uuid, DateTime<Utc>> = self
@@ -847,37 +1032,47 @@ impl KdbxDatabase {
                     continue;
                 }
             }
-            if let Some(local_entry) = self.root.find_entry_mut(r_entry.uuid) {
-                if r_entry.times.last_modification_time > local_entry.times.last_modification_time {
-                    local_entry.push_history_snapshot(self.meta.history_max_items);
-                    let hist = local_entry.history.clone();
-                    *local_entry = r_entry.clone();
-                    for h in hist {
-                        if !local_entry.history.iter().any(|x| {
-                            x.times.last_modification_time == h.times.last_modification_time
-                        }) {
-                            local_entry.history.push(h);
+            let local_needs_update = self.root.find_entry(r_entry.uuid).map(|(le, _, _)| {
+                r_entry.times.last_modification_time > le.times.last_modification_time
+            });
+            match local_needs_update {
+                Some(true) => {
+                    let imported = self.import_remote_entry(remote, r_entry);
+                    let max_hist = self.meta.history_max_items;
+                    if let Some(local_entry) = self.root.find_entry_mut(r_entry.uuid) {
+                        local_entry.push_history_snapshot(max_hist);
+                        let hist = local_entry.history.clone();
+                        *local_entry = imported;
+                        for h in hist {
+                            if !local_entry.history.iter().any(|x| {
+                                x.times.last_modification_time == h.times.last_modification_time
+                            }) {
+                                local_entry.history.push(h);
+                            }
                         }
+                        report.entries_updated += 1;
                     }
-                    report.entries_updated += 1;
                 }
-            } else {
-                let target_name = r_path
-                    .split('/')
-                    .next_back()
-                    .filter(|s| !s.is_empty() && *s != self.root.name)
-                    .unwrap_or("");
-                let target_gid = if target_name.is_empty() {
-                    self.root.uuid
-                } else {
-                    if self.root.find_group_by_name_mut(target_name).is_none() {
-                        report.groups_added += 1;
+                Some(false) => {}
+                None => {
+                    let imported = self.import_remote_entry(remote, r_entry);
+                    let target_name = r_path
+                        .split('/')
+                        .next_back()
+                        .filter(|s| !s.is_empty() && *s != self.root.name)
+                        .unwrap_or("");
+                    let target_gid = if target_name.is_empty() {
+                        self.root.uuid
+                    } else {
+                        if self.root.find_group_by_name_mut(target_name).is_none() {
+                            report.groups_added += 1;
+                        }
+                        self.ensure_group_by_name(target_name)
+                    };
+                    if let Some(group) = self.root.find_group_mut(target_gid) {
+                        group.entries.push(imported);
+                        report.entries_added += 1;
                     }
-                    self.ensure_group_by_name(target_name)
-                };
-                if let Some(group) = self.root.find_group_mut(target_gid) {
-                    group.entries.push(r_entry.clone());
-                    report.entries_added += 1;
                 }
             }
         }
@@ -906,7 +1101,82 @@ impl KdbxDatabase {
             })
             .collect();
 
+        self.prune_unused_binaries();
         report
+    }
+}
+
+pub fn guess_attachment_mime_and_preview(name: &str, data: &[u8]) -> (&'static str, &'static str) {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .filter(|e| name.contains('.') && !e.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => return ("image/png", "image"),
+        "jpg" | "jpeg" => return ("image/jpeg", "image"),
+        "gif" => return ("image/gif", "image"),
+        "webp" => return ("image/webp", "image"),
+        "svg" => return ("image/svg+xml", "image"),
+        "bmp" => return ("image/bmp", "image"),
+        "ico" => return ("image/x-icon", "image"),
+        "pdf" => return ("application/pdf", "pdf"),
+        "json" => return ("application/json", "text"),
+        "xml" | "plist" | "keyx" | "settings" => return ("application/xml", "text"),
+        "yaml" | "yml" => return ("text/yaml", "text"),
+        "md" | "markdown" => return ("text/markdown", "text"),
+        "csv" => return ("text/csv", "text"),
+        "html" | "htm" => return ("text/html", "text"),
+        "txt" | "log" | "ini" | "cfg" | "conf" | "toml" | "env" | "sh" | "bash" | "zsh" | "pem"
+        | "key" | "crt" | "cer" | "csr" | "pub" | "ppk" | "ovpn" | "asc" | "gpg" | "sql" | "py"
+        | "js" | "ts" | "rs" | "go" | "java" | "kt" | "swift" | "c" | "h" => {
+            return ("text/plain", "text");
+        }
+        "zip" => return ("application/zip", "none"),
+        "gz" | "tgz" => return ("application/gzip", "none"),
+        "tar" => return ("application/x-tar", "none"),
+        "p12" | "pfx" => return ("application/x-pkcs12", "none"),
+        "der" => return ("application/pkix-cert", "none"),
+        _ => {}
+    }
+    if data.len() <= 512 * 1024 && !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        ("text/plain", "text")
+    } else {
+        ("application/octet-stream", "none")
+    }
+}
+
+fn collect_used_binary_refs(group: &KdbxGroup, used: &mut BTreeSet<usize>) {
+    for entry in &group.entries {
+        for &id in entry.binary_refs.values() {
+            used.insert(id);
+        }
+        for snap in &entry.history {
+            for &id in snap.binary_refs.values() {
+                used.insert(id);
+            }
+        }
+    }
+    for child in &group.groups {
+        collect_used_binary_refs(child, used);
+    }
+}
+
+fn remap_entry_binaries(
+    target_db: &mut KdbxDatabase,
+    remote_binaries: &BTreeMap<usize, KdbxBinary>,
+    entry: &mut KdbxEntry,
+) {
+    let old_refs = std::mem::take(&mut entry.binary_refs);
+    for (name, old_id) in old_refs {
+        if let Some(bin) = remote_binaries.get(&old_id) {
+            let new_id = target_db.add_binary_dedup(bin.data.to_vec(), bin.memory_protected);
+            entry.binary_refs.insert(name, new_id);
+        }
+    }
+    for snap in &mut entry.history {
+        remap_entry_binaries(target_db, remote_binaries, snap);
     }
 }
 

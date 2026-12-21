@@ -1409,6 +1409,207 @@ try {
       retentionPrunedSafely: true
     };
   });
+
+  await scenario('Attachments CRUD, full history inspect/restore & opt-in SSH Agent policy', async () => {
+    const createResp = await fetch(`${daemonUrl}/v1/entries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        group_name: '日常网站',
+        title: 'Cert Ops V1',
+        username: 'ops-v1',
+        password: 'pw-v1-secret',
+        notes: 'v1 full notes text',
+        tags: ['cert', 'v1'],
+        custom_fields: { Cluster: 'prod-a' }
+      })
+    });
+    assert.equal(createResp.status, 200);
+    const created = await createResp.json();
+    const eid = created.uuid;
+
+    const srcFile = path.join(tmpDir, 'ca-cert.pem');
+    const srcContent = Buffer.from('-----BEGIN CERTIFICATE-----\nWIREPASS-E2E\n-----END CERTIFICATE-----\n');
+    fs.writeFileSync(srcFile, srcContent);
+
+    const added = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'attachment',
+      'add',
+      eid,
+      srcFile
+    ]);
+    assert.equal(added.attachments.length, 1);
+    assert.equal(added.attachments[0].name, 'ca-cert.pem');
+
+    const attList = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'attachment',
+      'list',
+      eid
+    ]);
+    assert.equal(attList.length, 1);
+
+    const savedOut = path.join(tmpDir, 'exported-ca.pem');
+    const saveRes = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'attachment',
+      'save',
+      eid,
+      'ca-cert.pem',
+      '--out',
+      savedOut
+    ]);
+    assert.equal(saveRes.bytes, srcContent.length);
+    assert.equal(Buffer.compare(fs.readFileSync(savedOut), srcContent), 0);
+
+    const updResp = await fetch(`${daemonUrl}/v1/entries/${eid}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        title: 'Cert Ops V2',
+        username: 'ops-v2',
+        password: 'pw-v2-secret',
+        notes: 'v2 updated notes',
+        tags: ['v2'],
+        custom_fields: { Cluster: 'prod-b' }
+      })
+    });
+    assert.equal(updResp.status, 200);
+
+    const rmRes = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'attachment',
+      'remove',
+      eid,
+      'ca-cert.pem'
+    ]);
+    assert.equal(rmRes.attachments.length, 0);
+
+    const histList = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'history',
+      'list',
+      eid
+    ]);
+    const snap = histList.find(
+      (h) => h.title === 'Cert Ops V1' && h.notes === 'v1 full notes text' && h.attachments.length === 1
+    );
+    assert.ok(snap, 'History must retain complete fields and attachments');
+    assert.equal(snap.username, 'ops-v1');
+    assert.equal(snap.custom_fields.Cluster, 'prod-a');
+
+    const histAttResp = await fetch(
+      `${daemonUrl}/v1/entries/${eid}/history/${snap.index}/attachment?name=${encodeURIComponent('ca-cert.pem')}`,
+      { headers: { Authorization: `Bearer ${bearerToken}` } }
+    );
+    assert.equal(histAttResp.status, 200);
+    const histAttJson = await histAttResp.json();
+    assert.equal(Buffer.compare(Buffer.from(histAttJson.data_b64, 'base64'), srcContent), 0);
+
+    const restored = await runCli([
+      '--daemon',
+      daemonUrl,
+      '--token-file',
+      tokenFile,
+      'history',
+      'restore',
+      eid,
+      String(snap.index)
+    ]);
+    assert.equal(restored.title, 'Cert Ops V1');
+    assert.equal(restored.username, 'ops-v1');
+    assert.equal(restored.notes, 'v1 full notes text');
+    assert.equal(restored.custom_fields.Cluster, 'prod-a');
+    assert.equal(restored.attachments.length, 1);
+    assert.equal(restored.attachments[0].name, 'ca-cert.pem');
+
+    if (process.platform !== 'win32') {
+      const optKeyPath = path.join(tmpDir, 'optin_ed25519');
+      await execFileAsync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'optin-ssh', '-f', optKeyPath]);
+      const optEntryResp = await fetch(`${daemonUrl}/v1/entries`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`
+        },
+        body: JSON.stringify({ group_name: '日常网站', title: 'OptIn SSH Key' })
+      });
+      const optEntry = await optEntryResp.json();
+      const optAdded = await runCli([
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'attachment',
+        'add',
+        optEntry.uuid,
+        optKeyPath
+      ]);
+      assert.equal(optAdded.ssh_private_key_present, true);
+      assert.equal(optAdded.ssh_policy.allowed, false);
+      assert.equal(optAdded.ssh_loaded, false);
+
+      const loadedManual = await runCli([
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'ssh',
+        'load',
+        optEntry.uuid
+      ]);
+      assert.equal(loadedManual.ssh_loaded, true);
+
+      const loadedList = await runCli([
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'ssh',
+        'list'
+      ]);
+      assert.ok(loadedList.some((item) => item.uuid === optEntry.uuid));
+
+      const unloaded = await runCli([
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'ssh',
+        'unload',
+        optEntry.uuid
+      ]);
+      assert.equal(unloaded.ssh_loaded, false);
+    }
+
+    return {
+      attachmentsVerified: true,
+      fullHistoryInspectAndRestoreVerified: true,
+      optInSshAgentVerified: true
+    };
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -1434,7 +1635,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.5 E2E Verification Report',
+  '# WirePass v0.2.6 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

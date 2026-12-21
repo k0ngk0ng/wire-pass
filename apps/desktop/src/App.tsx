@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 're
 import {
   AgentLease,
   AiEntryPolicy,
+  AttachmentDataDto,
   AuditEvent,
   BackupStatusDto,
   BackupTargetConfig,
@@ -12,8 +13,11 @@ import {
   DetectedBiometricDevice,
   EntryDetailDto,
   EntryMutationInput,
+  EntrySshPolicy,
   EntrySummaryDto,
   GroupNodeDto,
+  HistoryItemDto,
+  LoadedSshEntryDto,
   SyncStatusDto,
   SyncTarget,
   UpdateCheckResult
@@ -26,20 +30,25 @@ import {
   ChevronRightIcon,
   CompassIcon,
   CopyIcon,
+  DownloadIcon,
   EyeIcon,
   EyeOffIcon,
   FingerprintIcon,
   FolderIcon,
+  HistoryIcon,
   KeyIcon,
   LayersIcon,
   ListIcon,
   LockIcon,
+  PaperclipIcon,
   PlusIcon,
   RefreshIcon,
+  RotateCcwIcon,
   SearchIcon,
   SettingsIcon,
   ShieldIcon,
   TrashIcon,
+  UploadIcon,
   XIcon
 } from './icons';
 import { I18nProvider, useI18n } from './i18n';
@@ -132,6 +141,14 @@ const EMPTY_FORM: EntryFormState = {
   sshPrivateKey: ''
 };
 
+interface PickedAttachmentFile {
+  name: string;
+  size_bytes: number;
+  data_b64: string;
+}
+
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
 const ACTION_LABELS: Record<string, [string, string]> = {
   unlock: ['主密码解锁', 'Master Password Unlock'],
   unlock_quick: ['生物识别快速解锁', 'Biometric Quick Unlock'],
@@ -141,6 +158,12 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   entry_update: ['编辑条目', 'Update Entry'],
   entry_read: ['查看条目', 'Read Entry'],
   entry_delete: ['删除条目', 'Delete Entry'],
+  attachment_read: ['查看附件', 'Read Attachment'],
+  attachment_add: ['导入附件', 'Import Attachment'],
+  attachment_delete: ['删除附件', 'Delete Attachment'],
+  history_attachment_read: ['查看历史附件', 'Read History Attachment'],
+  history_restore: ['恢复历史版本', 'Restore History Version'],
+  history_delete: ['删除历史版本', 'Delete History Snapshot'],
   database_merge: ['合并同步', 'Merge & Sync'],
   browser_fill: ['浏览器填充', 'Browser Autofill'],
   browser_totp: ['浏览器验证码', 'Browser TOTP'],
@@ -153,6 +176,9 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   config_update: ['更新安全设置', 'Update Security Settings'],
   ssh_agent_load: ['加载 SSH 密钥', 'Load SSH Keys'],
   ssh_agent_clear: ['清理 SSH 密钥', 'Clear SSH Keys'],
+  ssh_policy_update: ['更新 SSH 策略', 'Update SSH Policy'],
+  ssh_entry_load: ['加载条目 SSH 密钥', 'Load Entry SSH Key'],
+  ssh_entry_unload: ['卸载条目 SSH 密钥', 'Unload Entry SSH Key'],
   ssh_sign: ['SSH 代理签名', 'SSH Agent Sign'],
   multi_backup_config: ['更新多云备份', 'Update Multi-Cloud Backup'],
   multi_backup_run: ['执行多云备份', 'Run Multi-Cloud Backup']
@@ -228,6 +254,38 @@ function formatTotpCode(code: string): string {
 function maskPassword(password: string): string {
   const len = Array.from(password).length;
   return len > 0 ? '•'.repeat(len) : '';
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = window.atob(b64.trim());
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return window.btoa(binary);
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
 function formatGroupPath(raw: string): string {
@@ -374,8 +432,24 @@ function AppContent({
   const [selectedUuid, setSelectedUuid] = useState<string | null>(null);
   const [detail, setDetail] = useState<EntryDetailDto | null>(null);
   const [showPassword, setShowPassword] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
   const [liveTotp, setLiveTotp] = useState<{ code: string; remaining: number } | null>(null);
+
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const [attachmentDragOver, setAttachmentDragOver] = useState(false);
+  const [attachmentPreview, setAttachmentPreview] = useState<AttachmentDataDto | null>(null);
+  const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState<string | null>(null);
+  const [attachmentPreviewText, setAttachmentPreviewText] = useState<string | null>(null);
+
+  const [selectedHistory, setSelectedHistory] = useState<HistoryItemDto | null>(null);
+  const [showHistoryPassword, setShowHistoryPassword] = useState(false);
+  const [showHistoryTotp, setShowHistoryTotp] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+
+  const [sshBusy, setSshBusy] = useState(false);
+  const [loadedSshOpen, setLoadedSshOpen] = useState(false);
+  const [loadedSshLoading, setLoadedSshLoading] = useState(false);
+  const [loadedSshEntries, setLoadedSshEntries] = useState<LoadedSshEntryDto[]>([]);
 
   const [nav, setNav] = useState<NavView>('all');
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
@@ -506,6 +580,10 @@ function AppContent({
         setSelectedUuid(null);
         setDetail(null);
         setLiveTotp(null);
+        setSelectedHistory(null);
+        setAttachmentPreview(null);
+        setLoadedSshOpen(false);
+        setLoadedSshEntries([]);
         setEditorMode('view');
         setAddingGroup(false);
         const audit = await client.auditEvents().catch(() => []);
@@ -656,14 +734,46 @@ function AppContent({
   }, [token, refresh]);
 
   useEffect(() => {
+    setShowPassword(false);
+    setSelectedHistory(null);
+    setAttachmentPreview(null);
+    setAttachmentDragOver(false);
+  }, [selectedUuid]);
+
+  useEffect(() => {
+    if (!attachmentPreview) {
+      setAttachmentPreviewUrl(null);
+      setAttachmentPreviewText(null);
+      return;
+    }
+    const bytes = base64ToBytes(attachmentPreview.data_b64);
+    if (attachmentPreview.preview_kind === 'text') {
+      setAttachmentPreviewUrl(null);
+      setAttachmentPreviewText(decodeUtf8(bytes));
+      return;
+    }
+    if (attachmentPreview.preview_kind === 'image' || attachmentPreview.preview_kind === 'pdf') {
+      setAttachmentPreviewText(null);
+      const blob = new Blob([bytes], {
+        type: attachmentPreview.mime_type || 'application/octet-stream'
+      });
+      const url = URL.createObjectURL(blob);
+      setAttachmentPreviewUrl(url);
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    }
+    setAttachmentPreviewUrl(null);
+    setAttachmentPreviewText(null);
+  }, [attachmentPreview]);
+
+  useEffect(() => {
     if (!selectedUuid || !status || status.locked) {
       setDetail(null);
       setLiveTotp(null);
       return;
     }
     let active = true;
-    setShowPassword(false);
-    setShowHistory(false);
     void client
       .getEntry(selectedUuid)
       .then((d) => {
@@ -934,7 +1044,13 @@ function AppContent({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (lockMenuOpen) {
+        if (attachmentPreview) {
+          setAttachmentPreview(null);
+        } else if (selectedHistory) {
+          setSelectedHistory(null);
+        } else if (loadedSshOpen) {
+          setLoadedSshOpen(false);
+        } else if (lockMenuOpen) {
           setLockMenuOpen(false);
         } else if (quickPickOpen) {
           setQuickPickOpen(false);
@@ -967,7 +1083,18 @@ function AppContent({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settings, status, lockMenuOpen, quickPickOpen, editorMode, openCreateForm, handleLock]);
+  }, [
+    settings,
+    status,
+    attachmentPreview,
+    selectedHistory,
+    loadedSshOpen,
+    lockMenuOpen,
+    quickPickOpen,
+    editorMode,
+    openCreateForm,
+    handleLock
+  ]);
 
   useEffect(() => {
     const onSummon = () => {
@@ -1166,6 +1293,338 @@ function AppContent({
     } catch (err) {
       setError(err instanceof Error ? err.message : t('删除失败', 'Failed to delete entry'));
     }
+  }
+
+  async function saveAttachmentData(data: AttachmentDataDto) {
+    try {
+      if (tauriInvoke) {
+        const dest = await tauriInvoke<string | null>('save_attachment_file', {
+          suggestedName: data.name,
+          dataB64: data.data_b64
+        });
+        if (dest) {
+          notify(t('已保存附件', 'Attachment saved'));
+        }
+        return;
+      }
+      const bytes = base64ToBytes(data.data_b64);
+      const blob = new Blob([bytes], {
+        type: data.mime_type || 'application/octet-stream'
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = data.name;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify(t('已保存附件', 'Attachment saved'));
+    } catch (err) {
+      setError(
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : t('保存附件失败', 'Failed to save attachment')
+      );
+    }
+  }
+
+  async function handleImportAttachmentFiles(files: FileList | File[]) {
+    if (!detail || isReadOnly) {
+      return;
+    }
+    const list = Array.from(files);
+    if (list.length === 0) {
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      let latest = detail;
+      for (const file of list) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          throw new Error(t('附件文件超过 50 MB 上限', 'Attachment exceeds 50 MB limit'));
+        }
+        const buf = await file.arrayBuffer();
+        const b64 = bytesToBase64(new Uint8Array(buf));
+        latest = await client.putAttachment(detail.uuid, file.name, b64);
+      }
+      setDetail(latest);
+      await refresh();
+      notify(
+        list.length > 1
+          ? t(`已导入 ${list.length} 个附件`, `Imported ${list.length} attachments`)
+          : t('已导入附件', 'Attachment imported')
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('导入附件失败', 'Failed to import attachment'));
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  async function handlePickAttachment() {
+    if (!detail || isReadOnly) {
+      return;
+    }
+    if (!tauriInvoke) {
+      attachmentInputRef.current?.click();
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      const picked = await tauriInvoke<PickedAttachmentFile | null>('pick_attachment_file');
+      if (!picked) {
+        return;
+      }
+      const updated = await client.putAttachment(detail.uuid, picked.name, picked.data_b64);
+      setDetail(updated);
+      await refresh();
+      notify(t('已导入附件', 'Attachment imported'));
+    } catch (err) {
+      setError(
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : t('导入附件失败', 'Failed to import attachment')
+      );
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  async function handleViewAttachment(name: string) {
+    if (!detail) {
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      const data = await client.getAttachment(detail.uuid, name);
+      setAttachmentPreview(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('读取附件失败', 'Failed to read attachment'));
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  async function handleSaveAttachment(name: string) {
+    if (!detail) {
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      const data = await client.getAttachment(detail.uuid, name);
+      await saveAttachmentData(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('读取附件失败', 'Failed to read attachment'));
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  async function handleDeleteAttachment(name: string) {
+    if (!detail || isReadOnly) {
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      const updated = await client.deleteAttachment(detail.uuid, name);
+      setDetail(updated);
+      if (attachmentPreview?.name === name) {
+        setAttachmentPreview(null);
+      }
+      await refresh();
+      notify(t('已删除附件', 'Attachment deleted'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('删除附件失败', 'Failed to delete attachment'));
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  function handleOpenHistory(snap: HistoryItemDto) {
+    setShowHistoryPassword(false);
+    setShowHistoryTotp(false);
+    setSelectedHistory(snap);
+  }
+
+  async function handleViewHistoryAttachment(index: number, name: string) {
+    if (!detail) {
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      const data = await client.getHistoryAttachment(detail.uuid, index, name);
+      setAttachmentPreview(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('读取历史附件失败', 'Failed to read history attachment'));
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  async function handleSaveHistoryAttachment(index: number, name: string) {
+    if (!detail) {
+      return;
+    }
+    setAttachmentBusy(true);
+    setError(null);
+    try {
+      const data = await client.getHistoryAttachment(detail.uuid, index, name);
+      await saveAttachmentData(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('保存历史附件失败', 'Failed to save history attachment'));
+    } finally {
+      setAttachmentBusy(false);
+    }
+  }
+
+  async function handleRestoreHistory(index: number) {
+    if (!detail || isReadOnly) {
+      return;
+    }
+    setHistoryBusy(true);
+    setError(null);
+    try {
+      const updated = await client.restoreHistory(detail.uuid, index);
+      setDetail(updated);
+      if (updated.totp_code && updated.totp_remaining_secs !== null) {
+        setLiveTotp({ code: updated.totp_code, remaining: updated.totp_remaining_secs });
+      } else {
+        setLiveTotp(null);
+      }
+      setSelectedHistory(null);
+      await refresh();
+      notify(t('已恢复该历史版本', 'History version restored'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('恢复历史版本失败', 'Failed to restore history version'));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function handleDeleteHistory(index: number) {
+    if (!detail || isReadOnly) {
+      return;
+    }
+    setHistoryBusy(true);
+    setError(null);
+    try {
+      const updated = await client.deleteHistory(detail.uuid, index);
+      setDetail(updated);
+      setSelectedHistory(null);
+      await refresh();
+      notify(t('已删除历史记录', 'History snapshot deleted'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('删除历史记录失败', 'Failed to delete history snapshot'));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function handleToggleEntrySshLoad() {
+    if (!detail) {
+      return;
+    }
+    setSshBusy(true);
+    setError(null);
+    try {
+      const updated = detail.ssh_loaded
+        ? await client.unloadEntrySshKey(detail.uuid)
+        : await client.loadEntrySshKey(detail.uuid);
+      setDetail(updated);
+      await refresh();
+      notify(
+        updated.ssh_loaded
+          ? t('已加载 SSH 密钥', 'SSH key loaded')
+          : t('已卸载 SSH 密钥', 'SSH key unloaded')
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('切换 SSH 密钥状态失败', 'Failed to update SSH key state'));
+    } finally {
+      setSshBusy(false);
+    }
+  }
+
+  async function handleUpdateSshPolicy(nextPolicy: EntrySshPolicy) {
+    if (!detail || isReadOnly) {
+      return;
+    }
+    setSshBusy(true);
+    setError(null);
+    try {
+      const updated = await client.setEntrySshPolicy(detail.uuid, nextPolicy);
+      setDetail(updated);
+      await refresh();
+      notify(t('SSH 策略已更新', 'SSH policy updated'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('更新 SSH 策略失败', 'Failed to update SSH policy'));
+    } finally {
+      setSshBusy(false);
+    }
+  }
+
+  async function handleOpenLoadedSshModal() {
+    if (!status || status.locked) {
+      return;
+    }
+    setLoadedSshOpen(true);
+    setLoadedSshLoading(true);
+    setError(null);
+    try {
+      const list = await client.listLoadedSshEntries();
+      setLoadedSshEntries(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('读取已加载 SSH 密钥失败', 'Failed to list loaded SSH keys'));
+    } finally {
+      setLoadedSshLoading(false);
+    }
+  }
+
+  async function handleUnloadLoadedSsh(uuid: string) {
+    setSshBusy(true);
+    setError(null);
+    try {
+      const updated = await client.unloadEntrySshKey(uuid);
+      if (detail?.uuid === uuid) {
+        setDetail(updated);
+      }
+      const nextList = await client.listLoadedSshEntries().catch(() => []);
+      setLoadedSshEntries(nextList);
+      await refresh();
+      notify(t('已卸载 SSH 密钥', 'SSH key unloaded'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('卸载 SSH 密钥失败', 'Failed to unload SSH key'));
+    } finally {
+      setSshBusy(false);
+    }
+  }
+
+  async function handleClearAllLoadedSsh() {
+    setSshBusy(true);
+    try {
+      await handleClearSshKeys();
+      setLoadedSshEntries([]);
+      setLoadedSshOpen(false);
+    } finally {
+      setSshBusy(false);
+    }
+  }
+
+  function handleJumpToEntry(uuid: string) {
+    setNav('all');
+    setSelectedUuid(uuid);
+    setEditorMode('view');
+    setLoadedSshOpen(false);
   }
 
   async function handleCreateGroup() {
@@ -2323,9 +2782,25 @@ function AppContent({
                               <span className="entry-snippet">{item.match_snippet}</span>
                             )}
                           </span>
+                          {item.attachment_count > 0 && (
+                            <span
+                              className="dot-tag comp-neutral"
+                              aria-label={t(
+                                `${item.attachment_count} 个附件`,
+                                `${item.attachment_count} attachments`
+                              )}
+                            >
+                              <PaperclipIcon size={10} />
+                              <span>{item.attachment_count}</span>
+                            </span>
+                          )}
                           {item.has_totp && <span className="dot-tag comp-daily">2FA</span>}
                           {isAi && <span className="dot-tag comp-agent">AI</span>}
-                          {item.has_ssh_key && <span className="dot-tag comp-critical">SSH</span>}
+                          {item.has_ssh_key && (
+                            <span className={`dot-tag ${item.ssh_loaded ? 'comp-daily' : 'comp-critical'}`}>
+                              SSH
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -2809,16 +3284,6 @@ function AppContent({
                       </button>
                     </div>
 
-                    {detail.ssh_private_key_present && (
-                      <div className="field-row">
-                        <span className="kv-k">{t('SSH 密钥', 'SSH Key')}</span>
-                        <span className="field-val">
-                          <span className="badge warn">{t('已配置代理签名', 'Agent signing enabled')}</span>
-                        </span>
-                        <span />
-                      </div>
-                    )}
-
                     {detail.notes && (
                       <div className="field-row">
                         <span className="kv-k">{t('备注', 'Notes')}</span>
@@ -2827,6 +3292,144 @@ function AppContent({
                       </div>
                     )}
                   </div>
+
+                  {detail.ssh_private_key_present && (
+                    <div className="panel">
+                      <div className="section-head">
+                        <div className="title-with-icon">
+                          <KeyIcon size={15} />
+                          <h3>{t('SSH Agent', 'SSH Agent')}</h3>
+                          <span className={`badge ${detail.ssh_loaded ? 'ok' : ''}`}>
+                            {detail.ssh_loaded ? t('已加载', 'Loaded') : t('未加载', 'Not Loaded')}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className={`btn ${detail.ssh_loaded ? 'danger-ghost' : 'primary'} compact-btn`}
+                          disabled={sshBusy}
+                          onClick={() => void handleToggleEntrySshLoad()}
+                        >
+                          {detail.ssh_loaded ? t('卸载', 'Unload Key') : t('立即加载', 'Load Key')}
+                        </button>
+                      </div>
+                      <div className="setting-list">
+                        <div className="setting-row">
+                          <span className="setting-title">
+                            {t('允许用于 SSH Agent', 'Enable SSH Agent')}
+                          </span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={detail.ssh_policy.allowed}
+                            aria-label={t('允许用于 SSH Agent', 'Enable SSH Agent')}
+                            disabled={isReadOnly || sshBusy}
+                            className={`toggle-switch ${detail.ssh_policy.allowed ? 'on' : ''}`}
+                            onClick={() =>
+                              void handleUpdateSshPolicy({
+                                ...detail.ssh_policy,
+                                allowed: !detail.ssh_policy.allowed
+                              })
+                            }
+                          >
+                            <span className="toggle-knob" />
+                          </button>
+                        </div>
+                        {detail.ssh_policy.allowed && (
+                          <>
+                            <div className="setting-row">
+                              <span className="setting-title">
+                                {t('解锁时自动加载', 'Load on Unlock')}
+                              </span>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={detail.ssh_policy.add_on_open}
+                                aria-label={t('解锁时自动加载', 'Load on Unlock')}
+                                disabled={isReadOnly || sshBusy}
+                                className={`toggle-switch ${detail.ssh_policy.add_on_open ? 'on' : ''}`}
+                                onClick={() =>
+                                  void handleUpdateSshPolicy({
+                                    ...detail.ssh_policy,
+                                    add_on_open: !detail.ssh_policy.add_on_open
+                                  })
+                                }
+                              >
+                                <span className="toggle-knob" />
+                              </button>
+                            </div>
+                            <div className="setting-row">
+                              <span className="setting-title">
+                                {t('锁定时移除', 'Remove on Lock')}
+                              </span>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={detail.ssh_policy.remove_on_close}
+                                aria-label={t('锁定时移除', 'Remove on Lock')}
+                                disabled={isReadOnly || sshBusy}
+                                className={`toggle-switch ${detail.ssh_policy.remove_on_close ? 'on' : ''}`}
+                                onClick={() =>
+                                  void handleUpdateSshPolicy({
+                                    ...detail.ssh_policy,
+                                    remove_on_close: !detail.ssh_policy.remove_on_close
+                                  })
+                                }
+                              >
+                                <span className="toggle-knob" />
+                              </button>
+                            </div>
+                            <div className="setting-row">
+                              <span className="setting-title">
+                                {t('签名时确认', 'Confirm Before Use')}
+                              </span>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={detail.ssh_policy.confirm}
+                                aria-label={t('签名时确认', 'Confirm Before Use')}
+                                disabled={isReadOnly || sshBusy}
+                                className={`toggle-switch ${detail.ssh_policy.confirm ? 'on' : ''}`}
+                                onClick={() =>
+                                  void handleUpdateSshPolicy({
+                                    ...detail.ssh_policy,
+                                    confirm: !detail.ssh_policy.confirm
+                                  })
+                                }
+                              >
+                                <span className="toggle-knob" />
+                              </button>
+                            </div>
+                            {detail.ssh_candidate_attachments.length > 0 && (
+                              <div className="setting-row">
+                                <label className="setting-title" htmlFor="ssh-att-select">
+                                  {t('密钥附件', 'Key Attachment')}
+                                </label>
+                                <select
+                                  id="ssh-att-select"
+                                  className="input compact-select mono"
+                                  disabled={isReadOnly || sshBusy}
+                                  value={detail.ssh_policy.attachment_name ?? ''}
+                                  onChange={(e) =>
+                                    void handleUpdateSshPolicy({
+                                      ...detail.ssh_policy,
+                                      attachment_name: e.target.value || null
+                                    })
+                                  }
+                                >
+                                  <option value="">{t('全部', 'All')}</option>
+                                  {detail.ssh_candidate_attachments.map((attName) => (
+                                    <option key={attName} value={attName}>
+                                      {attName}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {(detail.ai_policy.allow_run || detail.ai_policy.allow_proxy) && (
                     <div className="panel">
@@ -2875,48 +3478,187 @@ function AppContent({
                     </div>
                   )}
 
-                  {detail.history.length > 0 && (
-                    <div className="panel">
-                      <div className="section-head">
-                        <h3>
-                          {t(`历史版本 · ${detail.history.length}`, `History · ${detail.history.length}`)}
-                        </h3>
+                  <div
+                    className={`panel attachment-panel ${attachmentDragOver ? 'drag-over' : ''}`}
+                    onDragOver={(e) => {
+                      if (isReadOnly) {
+                        return;
+                      }
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!attachmentDragOver) {
+                        setAttachmentDragOver(true);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setAttachmentDragOver(false);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setAttachmentDragOver(false);
+                      if (isReadOnly || !e.dataTransfer?.files?.length) {
+                        return;
+                      }
+                      void handleImportAttachmentFiles(e.dataTransfer.files);
+                    }}
+                  >
+                    <div className="section-head">
+                      <div className="title-with-icon">
+                        <PaperclipIcon size={15} />
+                        <h3>{t('附件', 'Attachments')}</h3>
+                        <span className="badge">{detail.attachments.length}</span>
+                      </div>
+                      {!isReadOnly && (
+                        <>
+                          {!isTauri && (
+                            <input
+                              ref={attachmentInputRef}
+                              type="file"
+                              multiple
+                              className="sr-only"
+                              onChange={(e) => {
+                                if (e.target.files?.length) {
+                                  void handleImportAttachmentFiles(e.target.files);
+                                  e.target.value = '';
+                                }
+                              }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            disabled={attachmentBusy}
+                            onClick={() => void handlePickAttachment()}
+                          >
+                            <UploadIcon size={13} />
+                            <span>{t('导入文件', 'Import File')}</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    {detail.attachments.length === 0 ? (
+                      !isReadOnly ? (
                         <button
                           type="button"
-                          className="btn ghost compact-btn"
-                          onClick={() => setShowHistory((v) => !v)}
+                          className="attachment-drop-empty clickable"
+                          disabled={attachmentBusy}
+                          onClick={() => void handlePickAttachment()}
                         >
-                          {showHistory ? t('收起', 'Hide') : t('查看', 'Show')}
+                          <UploadIcon size={14} />
+                          <span>{t('拖入文件或点击导入', 'Drop files here or click Import')}</span>
                         </button>
-                      </div>
-                      {showHistory && (
-                        <div className="history-list">
-                          {[...detail.history].reverse().map((h, idx) => (
-                            <div key={`${h.updated_at}-${idx}`} className="device-card">
+                      ) : (
+                        <div className="attachment-drop-empty">
+                          <span>{t('暂无附件', 'No attachments')}</span>
+                        </div>
+                      )
+                    ) : (
+                      <div className="card-list">
+                        {detail.attachments.map((att) => (
+                          <div key={att.name} className="attachment-row">
+                            <div className="attachment-meta">
+                              <PaperclipIcon size={13} className="muted-ico" />
                               <div className="entry-text">
-                                <span className="entry-title">{h.title}</span>
-                                <span className="entry-sub mono">
-                                  {formatDateTime(h.updated_at, locale)} · {h.username || '—'}
-                                </span>
+                                <span className="entry-title">{att.name}</span>
+                                <span className="entry-sub mono">{formatBytes(att.size_bytes)}</span>
                               </div>
+                            </div>
+                            <div className="attachment-actions">
                               <button
                                 type="button"
                                 className="btn ghost compact-btn"
-                                onClick={() =>
-                                  void handleCopy(
-                                    h.password,
-                                    t('已复制历史密码', 'Previous password copied'),
-                                    true
-                                  )
-                                }
+                                disabled={attachmentBusy}
+                                onClick={() => void handleViewAttachment(att.name)}
                               >
-                                <CopyIcon size={13} />
-                                <span>{t('复制旧密码', 'Copy Old Password')}</span>
+                                <EyeIcon size={13} />
+                                <span>{t('查看', 'View')}</span>
                               </button>
+                              <button
+                                type="button"
+                                className="btn ghost compact-btn"
+                                disabled={attachmentBusy}
+                                onClick={() => void handleSaveAttachment(att.name)}
+                              >
+                                <DownloadIcon size={13} />
+                                <span>{t('保存', 'Save')}</span>
+                              </button>
+                              {!isReadOnly && (
+                                <button
+                                  type="button"
+                                  className="btn danger-ghost compact-btn"
+                                  aria-label={t(`删除附件 ${att.name}`, `Delete attachment ${att.name}`)}
+                                  disabled={attachmentBusy}
+                                  onClick={() => void handleDeleteAttachment(att.name)}
+                                >
+                                  <TrashIcon size={13} />
+                                </button>
+                              )}
                             </div>
-                          ))}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {detail.history.length > 0 && (
+                    <div className="panel">
+                      <div className="section-head">
+                        <div className="title-with-icon">
+                          <HistoryIcon size={15} />
+                          <h3>{t('历史版本', 'History')}</h3>
+                          <span className="badge">{detail.history.length}</span>
                         </div>
-                      )}
+                      </div>
+                      <div className="history-list">
+                        {[...detail.history].reverse().map((snap) => {
+                          const userChanged = snap.username !== detail.username;
+                          return (
+                            <div
+                              key={`${snap.index}-${snap.updated_at}`}
+                              className="history-row"
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => handleOpenHistory(snap)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  handleOpenHistory(snap);
+                                }
+                              }}
+                            >
+                              <div className="entry-text">
+                                <span className="entry-title">{snap.title || '—'}</span>
+                                <span className="entry-sub mono">
+                                  {formatDateTime(snap.updated_at, locale)}
+                                  {userChanged && snap.username ? ` · ${snap.username}` : ''}
+                                </span>
+                              </div>
+                              <div className="history-meta-pills">
+                                {snap.attachments.length > 0 && (
+                                  <span className="dot-tag comp-neutral">
+                                    <PaperclipIcon size={10} />
+                                    <span>{snap.attachments.length}</span>
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn ghost compact-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenHistory(snap);
+                                  }}
+                                >
+                                  <EyeIcon size={13} />
+                                  <span>{t('查看', 'View')}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
 
@@ -2935,6 +3677,500 @@ function AppContent({
           </div>
         )}
       </main>
+
+      {selectedHistory && detail && (
+        <div
+          className="modal-backdrop centered"
+          role="dialog"
+          aria-label={t('历史版本快照', 'History snapshot')}
+          onClick={() => setSelectedHistory(null)}
+        >
+          <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <HistoryIcon size={16} />
+                <h3>{selectedHistory.title || t('历史版本', 'History Snapshot')}</h3>
+                <span className="badge mono">{formatDateTime(selectedHistory.updated_at, locale)}</span>
+              </div>
+              <button
+                type="button"
+                className="btn ghost icon-only"
+                aria-label={t('关闭', 'Close')}
+                onClick={() => setSelectedHistory(null)}
+              >
+                <XIcon size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field-card">
+                <div className="field-row">
+                  <span className="kv-k">{t('标题', 'Title')}</span>
+                  <span className="field-val">{selectedHistory.title || '—'}</span>
+                  <span />
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('账号', 'Username')}</span>
+                  <span className="field-val mono">{selectedHistory.username || '—'}</span>
+                  {selectedHistory.username ? (
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      aria-label={t('复制账号', 'Copy username')}
+                      onClick={() =>
+                        void handleCopy(selectedHistory.username, t('已复制账号', 'Username copied'))
+                      }
+                    >
+                      <CopyIcon size={13} />
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('密码', 'Password')}</span>
+                  <span className="field-val mono">
+                    {selectedHistory.password ? (
+                      <span className="secret-pill">
+                        {showHistoryPassword
+                          ? selectedHistory.password
+                          : maskPassword(selectedHistory.password)}
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </span>
+                  {selectedHistory.password ? (
+                    <div className="pill-row">
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        aria-label={
+                          showHistoryPassword
+                            ? t('隐藏密码', 'Hide password')
+                            : t('显示密码', 'Show password')
+                        }
+                        onClick={() => setShowHistoryPassword((v) => !v)}
+                      >
+                        {showHistoryPassword ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        aria-label={t('复制密码', 'Copy password')}
+                        onClick={() =>
+                          void handleCopy(
+                            selectedHistory.password,
+                            t('已复制历史密码', 'Previous password copied'),
+                            true
+                          )
+                        }
+                      >
+                        <CopyIcon size={13} />
+                      </button>
+                    </div>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('网址', 'URL')}</span>
+                  <span className="field-val mono">{selectedHistory.url || '—'}</span>
+                  {selectedHistory.url ? (
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      aria-label={t('复制网址', 'Copy URL')}
+                      onClick={() =>
+                        void handleCopy(selectedHistory.url, t('已复制网址', 'URL copied'))
+                      }
+                    >
+                      <CopyIcon size={13} />
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('标签', 'Tags')}</span>
+                  <div className="pill-row">
+                    {selectedHistory.tags.length > 0
+                      ? selectedHistory.tags.map((tag) => (
+                          <span key={tag} className="badge">
+                            {tag}
+                          </span>
+                        ))
+                      : '—'}
+                  </div>
+                  <span />
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('TOTP 密钥', 'TOTP Secret')}</span>
+                  <span className="field-val mono">
+                    {selectedHistory.totp_secret ? (
+                      <span className="secret-pill">
+                        {showHistoryTotp
+                          ? selectedHistory.totp_secret
+                          : maskPassword(selectedHistory.totp_secret)}
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </span>
+                  {selectedHistory.totp_secret ? (
+                    <div className="pill-row">
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        aria-label={
+                          showHistoryTotp
+                            ? t('隐藏 TOTP 密钥', 'Hide TOTP secret')
+                            : t('显示 TOTP 密钥', 'Show TOTP secret')
+                        }
+                        onClick={() => setShowHistoryTotp((v) => !v)}
+                      >
+                        {showHistoryTotp ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        aria-label={t('复制 TOTP 密钥', 'Copy TOTP secret')}
+                        onClick={() =>
+                          void handleCopy(
+                            selectedHistory.totp_secret ?? '',
+                            t('已复制 TOTP 密钥', 'TOTP secret copied'),
+                            true
+                          )
+                        }
+                      >
+                        <CopyIcon size={13} />
+                      </button>
+                    </div>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('SSH 密钥', 'SSH Key')}</span>
+                  <span className="field-val">
+                    <span className={`badge ${selectedHistory.ssh_private_key_present ? 'ok' : ''}`}>
+                      {selectedHistory.ssh_private_key_present
+                        ? t('包含私钥', 'Private Key Present')
+                        : t('无', 'None')}
+                    </span>
+                  </span>
+                  <span />
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('AI 授权', 'AI Policy')}</span>
+                  <div className="pill-row">
+                    {selectedHistory.ai_policy.allow_run || selectedHistory.ai_policy.allow_proxy ? (
+                      <>
+                        {selectedHistory.ai_policy.allow_run && (
+                          <span className="badge comp-agent">
+                            {t('允许 wirepass run', 'Allow wirepass run')}
+                          </span>
+                        )}
+                        {selectedHistory.ai_policy.allow_proxy && (
+                          <span className="badge comp-agent">
+                            {t('允许 wirepass proxy', 'Allow wirepass proxy')}
+                          </span>
+                        )}
+                        {selectedHistory.ai_policy.require_biometric && (
+                          <span className="badge warn">
+                            {t('需生物识别确认', 'Biometrics required')}
+                          </span>
+                        )}
+                        {selectedHistory.ai_policy.allowed_hosts.map((h) => (
+                          <span key={h} className="badge mono">
+                            {h}
+                          </span>
+                        ))}
+                        {selectedHistory.ai_policy.inject_header && (
+                          <span className="badge mono">{selectedHistory.ai_policy.inject_header}</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="badge">{t('未启用', 'Disabled')}</span>
+                    )}
+                  </div>
+                  <span />
+                </div>
+                <div className="field-row">
+                  <span className="kv-k">{t('备注', 'Notes')}</span>
+                  <span className="field-val snapshot-notes">{selectedHistory.notes || '—'}</span>
+                  <span />
+                </div>
+              </div>
+
+              {Object.keys(selectedHistory.custom_fields).length > 0 && (
+                <div className="field-card">
+                  {Object.entries(selectedHistory.custom_fields).map(([k, v]) => (
+                    <div key={k} className="field-row">
+                      <span className="kv-k">{k}</span>
+                      <span className="field-val mono">{v}</span>
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        onClick={() => void handleCopy(v, t(`已复制 ${k}`, `Copied ${k}`), true)}
+                      >
+                        <CopyIcon size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {selectedHistory.attachments.length > 0 && (
+                <div className="panel">
+                  <div className="title-with-icon">
+                    <PaperclipIcon size={14} />
+                    <h3>{t('历史附件', 'Snapshot Attachments')}</h3>
+                    <span className="badge">{selectedHistory.attachments.length}</span>
+                  </div>
+                  <div className="card-list">
+                    {selectedHistory.attachments.map((att) => (
+                      <div key={att.name} className="attachment-row">
+                        <div className="attachment-meta">
+                          <PaperclipIcon size={13} className="muted-ico" />
+                          <div className="entry-text">
+                            <span className="entry-title">{att.name}</span>
+                            <span className="entry-sub mono">{formatBytes(att.size_bytes)}</span>
+                          </div>
+                        </div>
+                        <div className="attachment-actions">
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            disabled={attachmentBusy}
+                            onClick={() =>
+                              void handleViewHistoryAttachment(selectedHistory.index, att.name)
+                            }
+                          >
+                            <EyeIcon size={13} />
+                            <span>{t('查看', 'View')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            disabled={attachmentBusy}
+                            onClick={() =>
+                              void handleSaveHistoryAttachment(selectedHistory.index, att.name)
+                            }
+                          >
+                            <DownloadIcon size={13} />
+                            <span>{t('保存', 'Save')}</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            {!isReadOnly && (
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn danger-ghost"
+                  disabled={historyBusy}
+                  onClick={() => void handleDeleteHistory(selectedHistory.index)}
+                >
+                  <TrashIcon size={14} />
+                  <span>{t('删除记录', 'Delete Snapshot')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={historyBusy}
+                  onClick={() => void handleRestoreHistory(selectedHistory.index)}
+                >
+                  <RotateCcwIcon size={14} />
+                  <span>{t('恢复此版本', 'Restore Version')}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {loadedSshOpen && (
+        <div
+          className="modal-backdrop centered"
+          role="dialog"
+          aria-label={t('已加载 SSH 密钥', 'Loaded SSH Keys')}
+          onClick={() => setLoadedSshOpen(false)}
+        >
+          <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <KeyIcon size={16} />
+                <h3>{t('已加载 SSH 密钥', 'Loaded SSH Keys')}</h3>
+                <span className="badge ok">{loadedSshEntries.length}</span>
+              </div>
+              <button
+                type="button"
+                className="btn ghost icon-only"
+                aria-label={t('关闭', 'Close')}
+                onClick={() => setLoadedSshOpen(false)}
+              >
+                <XIcon size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {loadedSshLoading ? (
+                <div className="empty-box">{t('正在加载…', 'Loading…')}</div>
+              ) : loadedSshEntries.length === 0 ? (
+                <div className="empty-box">
+                  {t('当前没有已加载的 SSH 密钥', 'No SSH keys loaded')}
+                </div>
+              ) : (
+                <div className="card-list">
+                  {loadedSshEntries.map((item) => (
+                    <div key={item.uuid} className="device-card">
+                      <div className="entry-text">
+                        <span className="entry-title">{item.title}</span>
+                        <span className="entry-sub mono">
+                          {formatGroupPath(item.group_path)}
+                          {item.attachment_name ? ` · ${item.attachment_name}` : ''}
+                        </span>
+                      </div>
+                      <div className="attachment-actions">
+                        <span className={`badge ${item.auto_load ? 'ok' : ''}`}>
+                          {item.auto_load ? t('自动', 'Auto') : t('手动', 'Manual')}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn ghost compact-btn"
+                          onClick={() => handleJumpToEntry(item.uuid)}
+                        >
+                          {t('定位', 'Open')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger-ghost compact-btn"
+                          disabled={sshBusy}
+                          onClick={() => void handleUnloadLoadedSsh(item.uuid)}
+                        >
+                          {t('卸载', 'Unload')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            {loadedSshEntries.length > 0 && (
+              <div className="modal-footer end">
+                <button
+                  type="button"
+                  className="btn danger-ghost"
+                  disabled={sshBusy}
+                  onClick={() => void handleClearAllLoadedSsh()}
+                >
+                  <TrashIcon size={14} />
+                  <span>{t('全部清理', 'Clear All')}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {attachmentPreview && (
+        <div
+          className="modal-backdrop centered top-layer"
+          role="dialog"
+          aria-label={t('附件预览', 'Attachment preview')}
+          onClick={() => setAttachmentPreview(null)}
+        >
+          <div className="modal-card preview-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <PaperclipIcon size={15} />
+                <h3>{attachmentPreview.name}</h3>
+                <span className="badge mono">{formatBytes(attachmentPreview.size_bytes)}</span>
+              </div>
+              <div className="attachment-actions">
+                {attachmentPreview.preview_kind === 'text' && attachmentPreviewText !== null && (
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    onClick={() =>
+                      void handleCopy(
+                        attachmentPreviewText,
+                        t('已复制附件内容', 'Attachment content copied'),
+                        true
+                      )
+                    }
+                  >
+                    <CopyIcon size={13} />
+                    <span>{t('复制', 'Copy')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn primary compact-btn"
+                  onClick={() => void saveAttachmentData(attachmentPreview)}
+                >
+                  <DownloadIcon size={13} />
+                  <span>{t('保存', 'Save')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost icon-only"
+                  aria-label={t('关闭预览', 'Close preview')}
+                  onClick={() => setAttachmentPreview(null)}
+                >
+                  <XIcon size={14} />
+                </button>
+              </div>
+            </div>
+            <div className="modal-body">
+              <div className="preview-stage">
+                {attachmentPreview.preview_kind === 'image' && attachmentPreviewUrl && (
+                  <img
+                    src={attachmentPreviewUrl}
+                    alt={attachmentPreview.name}
+                    className="preview-image"
+                  />
+                )}
+                {attachmentPreview.preview_kind === 'pdf' && attachmentPreviewUrl && (
+                  <iframe
+                    src={attachmentPreviewUrl}
+                    title={attachmentPreview.name}
+                    className="preview-pdf"
+                  />
+                )}
+                {attachmentPreview.preview_kind === 'text' && (
+                  <pre className="preview-text mono">{attachmentPreviewText ?? ''}</pre>
+                )}
+                {attachmentPreview.preview_kind === 'none' && (
+                  <div className="preview-fallback">
+                    <PaperclipIcon size={28} className="muted-ico" />
+                    <span className="preview-fallback-name">{attachmentPreview.name}</span>
+                    <div className="preview-fallback-meta">
+                      <span className="badge mono">
+                        {formatBytes(attachmentPreview.size_bytes)}
+                      </span>
+                      <span className="badge mono">
+                        {attachmentPreview.mime_type || 'application/octet-stream'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => void saveAttachmentData(attachmentPreview)}
+                    >
+                      <DownloadIcon size={14} />
+                      <span>{t('保存文件', 'Save File')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {quickPickOpen && (
         <div
@@ -3012,7 +4248,18 @@ function AppContent({
           <>
             <span className="status-sep" />
             <span className="status-ssh">
-              <span className="status-pill">SSH {status.ssh_loaded_keys}</span>
+              {!status.locked ? (
+                <button
+                  type="button"
+                  className="status-pill status-pill-btn"
+                  aria-label={t('查看已加载 SSH 密钥', 'View loaded SSH keys')}
+                  onClick={() => void handleOpenLoadedSshModal()}
+                >
+                  SSH {status.ssh_loaded_keys}
+                </button>
+              ) : (
+                <span className="status-pill">SSH {status.ssh_loaded_keys}</span>
+              )}
               <button
                 type="button"
                 className="clip-clear-btn"

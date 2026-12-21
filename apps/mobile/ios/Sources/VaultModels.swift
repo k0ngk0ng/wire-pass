@@ -92,6 +92,43 @@ struct BrowseResult: Decodable, Hashable {
     let entries: [KdbxEntrySummary]
 }
 
+struct AttachmentMeta: Decodable, Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let size_bytes: Int
+    let mime_type: String
+    let preview_kind: String
+}
+
+struct AttachmentData: Decodable, Identifiable {
+    var id: String { name }
+    let name: String
+    let size_bytes: Int
+    let mime_type: String
+    let preview_kind: String
+    let data_b64: String
+
+    var rawBytes: Data? {
+        Data(base64Encoded: data_b64)
+    }
+}
+
+struct HistorySnapshot: Decodable, Identifiable {
+    var id: Int { index }
+    let index: Int
+    let title: String
+    let username: String
+    let password: String
+    let url: String
+    let notes: String
+    let tags: [String]?
+    let totp_secret: String?
+    let ssh_private_key_present: Bool?
+    let custom_fields: [String: String]?
+    let attachments: [AttachmentMeta]?
+    let updated_at: String
+}
+
 struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
     let id: String
     let title: String
@@ -101,6 +138,7 @@ struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
     let reference: String?
     let has_totp: Bool
     let has_ssh_key: Bool?
+    let attachment_count: Int?
     let match_snippet: String?
 }
 
@@ -113,10 +151,14 @@ struct KdbxEntrySecret: Decodable, Identifiable {
     let password: String
     let url: String
     let notes: String
+    let tags: [String]?
     let totp_secret: String?
     let totp: String?
     let totp_remaining_secs: Int?
     let ssh_private_key_present: Bool?
+    let custom_fields: [String: String]?
+    let attachments: [AttachmentMeta]?
+    let history: [HistorySnapshot]?
     let history_count: Int?
 }
 
