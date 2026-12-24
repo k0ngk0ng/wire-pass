@@ -650,3 +650,48 @@ fn attachments_and_full_history_inspect_and_restore_respect_read_only() {
         Err(DaemonError::ReadOnly)
     ));
 }
+
+#[test]
+fn r503_bind_and_unlock_uses_on_chip_notepad_secret_and_rejects_mismatch() {
+    use wire_pass_bio::usb_serial_moc::{MockMocTransport, R503DeviceInfo};
+
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let mock_ok = MockMocTransport::matching(2, 150);
+    let info = daemon
+        .bind_r503_with_transport(
+            "/dev/cu.usbserial-r503-test",
+            57_600,
+            "GROW R503 Desk",
+            50,
+            &mock_ok,
+        )
+        .unwrap();
+    assert_eq!(info.slot.provider, "grow_r503");
+    assert!(info.slot.hardware_bound);
+    let _: R503DeviceInfo = info.device;
+
+    daemon.lock("test");
+    assert!(daemon.status().locked);
+
+    let mock_bad = MockMocTransport::no_match();
+    assert!(daemon
+        .unlock_r503_with_transport(&info.slot.slot_id, 50, false, &mock_bad)
+        .is_err());
+    assert!(daemon.status().locked);
+
+    let mock_other_device = MockMocTransport::matching(2, 150);
+    assert!(daemon
+        .unlock_r503_with_transport(&info.slot.slot_id, 50, false, &mock_other_device)
+        .is_err());
+    assert!(daemon.status().locked);
+
+    daemon
+        .unlock_r503_with_transport(&info.slot.slot_id, 50, true, &mock_ok)
+        .unwrap();
+    assert!(!daemon.status().locked);
+    assert!(daemon.status().read_only);
+}

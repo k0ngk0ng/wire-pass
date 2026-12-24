@@ -1610,6 +1610,40 @@ try {
       optInSshAgentVerified: true
     };
   });
+
+  await scenario('GROW R503 daemon HTTP API validation & serial error handling', async () => {
+    const emptyPortResp = await fetch(`${daemonUrl}/v1/bio/r503/probe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({ port_path: '' })
+    });
+    assert.equal(emptyPortResp.status, 400);
+
+    const missingPortResp = await fetch(`${daemonUrl}/v1/bio/r503/probe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({ port_path: '/dev/cu.wirepass-nonexistent-r503', baud_rate: 57600 })
+    });
+    assert.equal(missingPortResp.status, 502);
+
+    const unknownSlotResp = await fetch(`${daemonUrl}/v1/bio/r503/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({ slot_id: 'r503-unregistered-slot' })
+    });
+    assert.equal(unknownSlotResp.status, 400);
+
+    return { emptyPortRejected: 400, missingSerialHandled: 502, unknownSlotRejected: 400 };
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -1635,7 +1669,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.6 E2E Verification Report',
+  '# WirePass v0.2.7 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

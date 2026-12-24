@@ -157,6 +157,62 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum BioCommand {
     List,
+    R503 {
+        #[command(subcommand)]
+        action: R503Command,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum R503Command {
+    Probe {
+        port: String,
+        #[arg(long, default_value_t = 57600)]
+        baud: u32,
+    },
+    Led {
+        port: String,
+        #[arg(long, default_value_t = 57600)]
+        baud: u32,
+        #[arg(long, default_value = "breathing")]
+        mode: String,
+        #[arg(long, default_value = "blue")]
+        color: String,
+        #[arg(long, default_value_t = 128)]
+        speed: u8,
+        #[arg(long, default_value_t = 2)]
+        count: u8,
+    },
+    Enroll {
+        port: String,
+        #[arg(long, default_value_t = 57600)]
+        baud: u32,
+        #[arg(long, default_value_t = 0)]
+        slot: u16,
+    },
+    Delete {
+        port: String,
+        #[arg(long, default_value_t = 57600)]
+        baud: u32,
+        #[arg(long)]
+        slot: u16,
+    },
+    Bind {
+        port: String,
+        #[arg(long, default_value_t = 57600)]
+        baud: u32,
+        #[arg(long, default_value = "GROW R503")]
+        label: String,
+    },
+    Unlock {
+        slot_id: String,
+        #[arg(long)]
+        port: Option<String>,
+        #[arg(long)]
+        baud: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        read_only: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -801,20 +857,107 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Commands::Bio { action } => match action {
-            BioCommand::List => {
-                let devices = discover_all_biometric_devices();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "platform": std::env::consts::OS,
-                        "devices": devices
-                    }))
-                    .map_err(|e| e.to_string())?
-                );
-                Ok(())
+        Commands::Bio { action } => {
+            match action {
+                BioCommand::List => {
+                    let devices = discover_all_biometric_devices();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "platform": std::env::consts::OS,
+                            "devices": devices
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                BioCommand::R503 { action } => {
+                    let token = read_token(cli.token_file.as_ref())?;
+                    let res =
+                        match action {
+                            R503Command::Probe { port, baud } => {
+                                daemon_post(
+                                    &daemon_url,
+                                    &token,
+                                    "/v1/bio/r503/probe",
+                                    json!({ "port_path": port, "baud_rate": baud }),
+                                )
+                                .await?
+                            }
+                            R503Command::Led {
+                                port,
+                                baud,
+                                mode,
+                                color,
+                                speed,
+                                count,
+                            } => {
+                                daemon_post(
+                                    &daemon_url,
+                                    &token,
+                                    "/v1/bio/r503/led",
+                                    json!({
+                                        "port_path": port,
+                                        "baud_rate": baud,
+                                        "mode": mode,
+                                        "color": color,
+                                        "speed": speed,
+                                        "count": count
+                                    }),
+                                )
+                                .await?
+                            }
+                            R503Command::Enroll { port, baud, slot } => daemon_post(
+                                &daemon_url,
+                                &token,
+                                "/v1/bio/r503/enroll-finger",
+                                json!({ "port_path": port, "baud_rate": baud, "slot_id": slot }),
+                            )
+                            .await?,
+                            R503Command::Delete { port, baud, slot } => daemon_post(
+                                &daemon_url,
+                                &token,
+                                "/v1/bio/r503/delete-finger",
+                                json!({ "port_path": port, "baud_rate": baud, "slot_id": slot }),
+                            )
+                            .await?,
+                            R503Command::Bind { port, baud, label } => {
+                                daemon_post(
+                                    &daemon_url,
+                                    &token,
+                                    "/v1/bio/r503/bind",
+                                    json!({ "port_path": port, "baud_rate": baud, "label": label }),
+                                )
+                                .await?
+                            }
+                            R503Command::Unlock {
+                                slot_id,
+                                port,
+                                baud,
+                                read_only,
+                            } => {
+                                daemon_post(
+                                    &daemon_url,
+                                    &token,
+                                    "/v1/bio/r503/unlock",
+                                    json!({
+                                        "slot_id": slot_id,
+                                        "port_path": port,
+                                        "baud_rate": baud,
+                                        "read_only": read_only
+                                    }),
+                                )
+                                .await?
+                            }
+                        };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
             }
-        },
+        }
         Commands::Skill => {
             print!("{BUILTIN_SKILL_MD}");
             Ok(())

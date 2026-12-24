@@ -336,3 +336,248 @@ fn policy_enforces_trust_boundary_for_critical_compartment() {
         )
         .is_ok());
 }
+
+#[test]
+fn grow_r503_official_protocol_wire_format_led_notepad_enroll_search_and_delete() {
+    use std::collections::{BTreeSet, VecDeque};
+    use std::io::{Read, Write};
+    use wire_pass_bio::usb_db::{classify_usb_device, DeviceDriverKind};
+    use wire_pass_bio::usb_serial_moc::{
+        build_aura_led_payload, build_moc_packet, deduplicate_serial_port_names, parse_moc_packet,
+        parse_r503_sys_para, AuraLedColor, AuraLedMode, R503Channel, MOC_ACK_NO_FINGER,
+        MOC_ACK_NO_MATCH, MOC_ACK_OK, MOC_DEFAULT_ADDR, MOC_PID_ACK, MOC_PID_COMMAND,
+    };
+
+    assert_eq!(
+        classify_usb_device(0x0403, 0x6001).unwrap().driver,
+        DeviceDriverKind::UsbSerialMatchOnChip
+    );
+    assert_eq!(
+        classify_usb_device(0x067b, 0x2303).unwrap().driver,
+        DeviceDriverKind::UsbSerialMatchOnChip
+    );
+    assert_eq!(
+        classify_usb_device(0x1a86, 0x55d4).unwrap().driver,
+        DeviceDriverKind::UsbSerialMatchOnChip
+    );
+
+    let deduped = deduplicate_serial_port_names(vec![
+        "/dev/tty.usbserial-10".to_string(),
+        "/dev/cu.usbserial-10".to_string(),
+        "/dev/ttyUSB0".to_string(),
+    ]);
+    assert_eq!(
+        deduped,
+        vec![
+            "/dev/cu.usbserial-10".to_string(),
+            "/dev/ttyUSB0".to_string()
+        ]
+    );
+
+    let led_payload = build_aura_led_payload(AuraLedMode::AlwaysOn, 0x80, AuraLedColor::Blue, 0x00);
+    assert_eq!(led_payload, [0x35, 0x03, 0x80, 0x02, 0x00]);
+    let led_pkt = build_moc_packet(MOC_DEFAULT_ADDR, MOC_PID_COMMAND, &led_payload).unwrap();
+    assert_eq!(
+        led_pkt,
+        vec![
+            0xEF, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x07, 0x35, 0x03, 0x80, 0x02, 0x00,
+            0x00, 0xC2
+        ]
+    );
+
+    let sample_sys_para = [
+        0x00, 0x00, 0x00, 0x09, 0x00, 0xC8, 0x00, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x02, 0x00,
+        0x06,
+    ];
+    let parsed_para = parse_r503_sys_para(&sample_sys_para).unwrap();
+    assert_eq!(parsed_para.system_id, 0x0009);
+    assert_eq!(parsed_para.library_size, 200);
+    assert_eq!(parsed_para.security_level, 3);
+    assert_eq!(parsed_para.device_address, 0xFFFF_FFFF);
+    assert_eq!(parsed_para.packet_size_bytes, 128);
+    assert_eq!(parsed_para.baud_rate, 57_600);
+
+    struct FakeR503Wire {
+        tx_buf: Vec<u8>,
+        rx_buf: VecDeque<u8>,
+        gen_img_script: VecDeque<u8>,
+        templates: BTreeSet<u16>,
+        notepad: [[u8; 32]; 16],
+        led_calls: Vec<[u8; 4]>,
+        search_target: Option<(u16, u16)>,
+        password: [u8; 4],
+    }
+
+    impl FakeR503Wire {
+        fn push_ack(&mut self, payload: &[u8]) {
+            let pkt = build_moc_packet(MOC_DEFAULT_ADDR, MOC_PID_ACK, payload).unwrap();
+            self.rx_buf.extend(pkt);
+        }
+
+        fn process_command(&mut self, payload: &[u8]) {
+            match payload.first().copied() {
+                Some(0x13) if payload.len() == 5 => {
+                    if payload[1..5] == self.password {
+                        self.push_ack(&[MOC_ACK_OK]);
+                    } else {
+                        self.push_ack(&[0x13]);
+                    }
+                }
+                Some(0x0F) => {
+                    let mut resp = vec![MOC_ACK_OK];
+                    resp.extend_from_slice(&[
+                        0x00, 0x00, 0x00, 0x09, 0x00, 0xC8, 0x00, 0x03, 0xFF, 0xFF, 0xFF, 0xFF,
+                        0x00, 0x02, 0x00, 0x06,
+                    ]);
+                    self.push_ack(&resp);
+                }
+                Some(0x1D) => {
+                    let [hi, lo] = (self.templates.len() as u16).to_be_bytes();
+                    self.push_ack(&[MOC_ACK_OK, hi, lo]);
+                }
+                Some(0x36) => {
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x35) if payload.len() == 5 => {
+                    self.led_calls
+                        .push([payload[1], payload[2], payload[3], payload[4]]);
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x01) => {
+                    let code = self.gen_img_script.pop_front().unwrap_or(MOC_ACK_OK);
+                    self.push_ack(&[code]);
+                }
+                Some(0x02) if payload.len() == 2 => {
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x05) => {
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x06) if payload.len() == 4 => {
+                    let slot = u16::from_be_bytes([payload[2], payload[3]]);
+                    self.templates.insert(slot);
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x04) if payload.len() == 6 => {
+                    let count = u16::from_be_bytes([payload[4], payload[5]]);
+                    assert_eq!(count, 200);
+                    match self.search_target {
+                        Some((slot, score)) if self.templates.contains(&slot) => {
+                            let [sh, sl] = slot.to_be_bytes();
+                            let [ch, cl] = score.to_be_bytes();
+                            self.push_ack(&[MOC_ACK_OK, sh, sl, ch, cl]);
+                        }
+                        _ => self.push_ack(&[MOC_ACK_NO_MATCH, 0, 0, 0, 0]),
+                    }
+                }
+                Some(0x0C) if payload.len() == 5 => {
+                    let start = u16::from_be_bytes([payload[1], payload[2]]);
+                    let count = u16::from_be_bytes([payload[3], payload[4]]);
+                    for s in start..start.saturating_add(count) {
+                        self.templates.remove(&s);
+                    }
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x0D) => {
+                    self.templates.clear();
+                    self.push_ack(&[MOC_ACK_OK]);
+                }
+                Some(0x18) if payload.len() == 34 => {
+                    let page = usize::from(payload[1]);
+                    if page < 16 {
+                        self.notepad[page].copy_from_slice(&payload[2..34]);
+                        self.push_ack(&[MOC_ACK_OK]);
+                    } else {
+                        self.push_ack(&[0x18]);
+                    }
+                }
+                Some(0x19) if payload.len() == 2 => {
+                    let page = usize::from(payload[1]);
+                    if page < 16 {
+                        let mut resp = Vec::with_capacity(33);
+                        resp.push(MOC_ACK_OK);
+                        resp.extend_from_slice(&self.notepad[page]);
+                        self.push_ack(&resp);
+                    } else {
+                        self.push_ack(&[0x18]);
+                    }
+                }
+                _ => self.push_ack(&[0x01]),
+            }
+        }
+    }
+
+    impl Write for FakeR503Wire {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.tx_buf.extend_from_slice(buf);
+            if self.tx_buf.len() >= 9 {
+                let len = usize::from(u16::from_be_bytes([self.tx_buf[7], self.tx_buf[8]]));
+                if self.tx_buf.len() >= 9 + len {
+                    let pkt = parse_moc_packet(&self.tx_buf[..9 + len]).unwrap();
+                    self.tx_buf.drain(..9 + len);
+                    self.process_command(&pkt.payload);
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for FakeR503Wire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.rx_buf.len());
+            for b in buf.iter_mut().take(n) {
+                *b = self.rx_buf.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    let wire = FakeR503Wire {
+        tx_buf: Vec::new(),
+        rx_buf: VecDeque::new(),
+        gen_img_script: VecDeque::from(vec![
+            MOC_ACK_NO_FINGER,
+            MOC_ACK_OK,
+            MOC_ACK_OK,
+            MOC_ACK_NO_FINGER,
+            MOC_ACK_OK,
+            MOC_ACK_OK,
+        ]),
+        templates: BTreeSet::new(),
+        notepad: [[0u8; 32]; 16],
+        led_calls: Vec::new(),
+        search_target: Some((3, 165)),
+        password: [0, 0, 0, 0],
+    };
+
+    let mut ch = R503Channel::new(wire, MOC_DEFAULT_ADDR, [0, 0, 0, 0]);
+    let info = ch.probe("/dev/cu.usbserial-r503", 57_600).unwrap();
+    assert_eq!(info.library_size, 200);
+    assert_eq!(info.template_count, 0);
+    assert!(info.sensor_ok);
+
+    let secret = [0xABu8; 32];
+    ch.write_notepad(0, &secret).unwrap();
+    assert_eq!(ch.read_notepad(0).unwrap(), secret);
+
+    ch.enroll_template(3, 200).unwrap();
+    assert_eq!(ch.template_count().unwrap(), 1);
+    assert!(!ch.inner().led_calls.is_empty());
+
+    let matched = ch.capture_and_search(200).unwrap();
+    assert_eq!(matched.slot_id, 3);
+    assert_eq!(matched.confidence, 165);
+
+    ch.delete_template(3).unwrap();
+    assert_eq!(ch.template_count().unwrap(), 0);
+
+    let no_match = ch.capture_and_search(200);
+    assert!(no_match.is_err());
+
+    ch.empty_library().unwrap();
+    assert_eq!(ch.template_count().unwrap(), 0);
+}

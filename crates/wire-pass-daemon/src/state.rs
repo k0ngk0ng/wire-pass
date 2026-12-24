@@ -23,6 +23,11 @@ use wire_pass_bio::platform::{
     discover_all_biometric_devices, is_native_os_biometric_available, verify_native_os_biometric,
 };
 use wire_pass_bio::provider::DetectedBiometricDevice;
+use wire_pass_bio::usb_serial_moc::{
+    MocTransport, R503DeviceInfo, R503_NOTEPAD_MAGIC, R503_NOTEPAD_META_PAGE,
+    R503_NOTEPAD_SECRET_PAGE,
+};
+use wire_pass_core::crypto::KeyBytes;
 use wire_pass_core::kdbx::{file_sha256, open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{
     guess_attachment_mime_and_preview, AiEntryPolicy, CompositeKey, KdbxBinary, KdbxDatabase,
@@ -244,6 +249,64 @@ pub struct SyncStatusDto {
     pub cloud_folders: Vec<CloudFolderInfo>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct R503BindingMeta {
+    pub slot_id: String,
+    pub port_path: String,
+    pub baud_rate: u32,
+    pub min_confidence: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct R503BindResult {
+    pub slot: QuickUnlockSlotInfo,
+    pub device: R503DeviceInfo,
+    pub matched_slot: u16,
+    pub confidence: u16,
+}
+
+pub fn ensure_r503_notepad_secret(
+    transport: &dyn MocTransport,
+) -> Result<Zeroizing<[u8; 32]>, DaemonError> {
+    if let Ok(meta) = transport.read_notepad(R503_NOTEPAD_META_PAGE) {
+        if &meta[0..8] == R503_NOTEPAD_MAGIC {
+            let existing = transport.read_notepad(R503_NOTEPAD_SECRET_PAGE)?;
+            if existing.iter().any(|&b| b != 0) {
+                return Ok(Zeroizing::new(existing));
+            }
+        }
+    }
+    let key = KeyBytes::random();
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(key.as_bytes());
+    let mut meta = [0u8; 32];
+    meta[0..8].copy_from_slice(R503_NOTEPAD_MAGIC);
+    transport.write_notepad(R503_NOTEPAD_SECRET_PAGE, &secret)?;
+    transport.write_notepad(R503_NOTEPAD_META_PAGE, &meta)?;
+    Ok(Zeroizing::new(secret))
+}
+
+pub fn read_verified_r503_secret(
+    transport: &dyn MocTransport,
+    min_confidence: u16,
+) -> Result<(Zeroizing<[u8; 32]>, u16, u16), DaemonError> {
+    let matched = transport.capture_and_search()?;
+    if matched.confidence < min_confidence {
+        return Err(DaemonError::Unauthorized(format!(
+            "R503 confidence {} below threshold {}",
+            matched.confidence, min_confidence
+        )));
+    }
+    let meta = transport.read_notepad(R503_NOTEPAD_META_PAGE)?;
+    if &meta[0..8] != R503_NOTEPAD_MAGIC {
+        return Err(DaemonError::Unauthorized(
+            "R503 sensor is not initialized for WirePass".to_string(),
+        ));
+    }
+    let secret = transport.read_notepad(R503_NOTEPAD_SECRET_PAGE)?;
+    Ok((Zeroizing::new(secret), matched.slot_id, matched.confidence))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupStatusDto {
     pub targets: Vec<BackupTargetConfig>,
@@ -279,6 +342,7 @@ pub struct DaemonCore {
     active_system_ssh_socket: Option<PathBuf>,
     session_ssh_loaded_entries: BTreeSet<Uuid>,
     session_ssh_unloaded_entries: BTreeSet<Uuid>,
+    r503_bindings: BTreeMap<String, R503BindingMeta>,
 }
 
 impl Drop for DaemonCore {
@@ -332,6 +396,7 @@ impl DaemonCore {
             active_system_ssh_socket: None,
             session_ssh_loaded_entries: BTreeSet::new(),
             session_ssh_unloaded_entries: BTreeSet::new(),
+            r503_bindings: BTreeMap::new(),
         })
     }
 
@@ -578,6 +643,96 @@ impl DaemonCore {
         Ok(info)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_r503_bind(
+        &mut self,
+        port_path: &str,
+        baud_rate: u32,
+        label: &str,
+        min_confidence: u16,
+        device: R503DeviceInfo,
+        matched_slot: u16,
+        confidence: u16,
+        hardware_secret: &[u8; 32],
+    ) -> Result<R503BindResult, DaemonError> {
+        let slot_id = format!("r503:{port_path}");
+        let display_label = if label.trim().is_empty() {
+            "GROW R503".to_string()
+        } else {
+            label.trim().to_string()
+        };
+        let slot = self.enroll_quick_unlock_hardware(
+            &slot_id,
+            &display_label,
+            "grow_r503",
+            hardware_secret,
+        )?;
+        self.r503_bindings.insert(
+            slot_id.clone(),
+            R503BindingMeta {
+                slot_id,
+                port_path: port_path.to_string(),
+                baud_rate,
+                min_confidence,
+            },
+        );
+        self.audit.record("hardware", "r503_bind", port_path, "ok");
+        Ok(R503BindResult {
+            slot,
+            device,
+            matched_slot,
+            confidence,
+        })
+    }
+
+    pub fn get_r503_binding(&self, slot_id: &str) -> Option<R503BindingMeta> {
+        self.r503_bindings.get(slot_id).cloned()
+    }
+
+    pub fn bind_r503_with_transport(
+        &mut self,
+        port_path: &str,
+        baud_rate: u32,
+        label: &str,
+        min_confidence: u16,
+        transport: &dyn MocTransport,
+    ) -> Result<R503BindResult, DaemonError> {
+        if self.active_composite.is_none() {
+            return Err(DaemonError::VaultLocked);
+        }
+        let device = transport.probe()?;
+        let matched = transport.capture_and_search()?;
+        if matched.confidence < min_confidence {
+            return Err(DaemonError::Unauthorized(format!(
+                "R503 confidence {} below threshold {}",
+                matched.confidence, min_confidence
+            )));
+        }
+        let secret = ensure_r503_notepad_secret(transport)?;
+        self.complete_r503_bind(
+            port_path,
+            baud_rate,
+            label,
+            min_confidence,
+            device,
+            matched.slot_id,
+            matched.confidence,
+            &secret,
+        )
+    }
+
+    pub fn unlock_r503_with_transport(
+        &mut self,
+        slot_id: &str,
+        min_confidence: u16,
+        read_only: bool,
+        transport: &dyn MocTransport,
+    ) -> Result<(), DaemonError> {
+        let (secret, _finger_slot, _confidence) =
+            read_verified_r503_secret(transport, min_confidence)?;
+        self.unlock_quick_hardware(slot_id, &secret[..], read_only)
+    }
+
     pub fn has_os_biometric_slot(&self, slot_id: &str) -> bool {
         self.quick_unlock.has_os_biometric_slot(slot_id)
     }
@@ -772,6 +927,7 @@ impl DaemonCore {
 
     pub fn forget_quick_unlock(&mut self) {
         self.quick_unlock.clear();
+        self.r503_bindings.clear();
         self.audit
             .record("admin", "quick_unlock_clear", "all", "ok");
     }

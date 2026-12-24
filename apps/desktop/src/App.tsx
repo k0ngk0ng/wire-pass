@@ -18,6 +18,8 @@ import {
   GroupNodeDto,
   HistoryItemDto,
   LoadedSshEntryDto,
+  QuickUnlockSlotInfo,
+  R503DeviceInfo,
   SyncStatusDto,
   SyncTarget,
   UpdateCheckResult
@@ -173,6 +175,7 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   lease_revoke: ['吊销 AI 租约', 'Revoke AI Lease'],
   quick_enroll: ['启用快速解锁', 'Enable Quick Unlock'],
   quick_clear: ['清除快速解锁', 'Clear Quick Unlock'],
+  r503_bind: ['绑定 R503 指纹', 'Bind R503 Fingerprint'],
   config_update: ['更新安全设置', 'Update Security Settings'],
   ssh_agent_load: ['加载 SSH 密钥', 'Load SSH Keys'],
   ssh_agent_clear: ['清理 SSH 密钥', 'Clear SSH Keys'],
@@ -476,6 +479,12 @@ function AppContent({
   const [unlocking, setUnlocking] = useState(false);
 
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
+  const [r503Port, setR503Port] = useState('');
+  const [r503Baud, setR503Baud] = useState(57600);
+  const [r503Slot, setR503Slot] = useState(0);
+  const [r503Busy, setR503Busy] = useState(false);
+  const [r503Info, setR503Info] = useState<R503DeviceInfo | null>(null);
+  const [r503Msg, setR503Msg] = useState<string | null>(null);
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
@@ -490,6 +499,18 @@ function AppContent({
   const notify = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  useEffect(() => {
+    if (r503Port.trim()) {
+      return;
+    }
+    const detected = bioDevices.find(
+      (d) => d.driver === 'usb_serial_match_on_chip' && d.path.trim()
+    );
+    if (detected) {
+      setR503Port(detected.path);
+    }
+  }, [bioDevices, r503Port]);
 
   useEffect(() => {
     if (!toast) {
@@ -1205,11 +1226,16 @@ function AppContent({
     }
   }
 
-  async function handleQuickUnlock(slotId: string) {
+  async function handleQuickUnlock(slot: QuickUnlockSlotInfo) {
     setUnlocking(true);
     setError(null);
     try {
-      await client.quickUnlock(slotId, undefined, unlockReadOnly);
+      if (slot.provider === 'grow_r503') {
+        notify(t('请将手指放到 R503 传感器上…', 'Place finger on R503 sensor…'));
+        await client.unlockR503(slot.slot_id, unlockReadOnly);
+      } else {
+        await client.quickUnlock(slot.slot_id, undefined, unlockReadOnly);
+      }
       await refresh();
       notify(
         unlockReadOnly
@@ -1224,6 +1250,129 @@ function AppContent({
       );
     } finally {
       setUnlocking(false);
+    }
+  }
+
+  async function handleProbeR503() {
+    const port = r503Port.trim();
+    if (!port) {
+      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      return;
+    }
+    setR503Busy(true);
+    setR503Msg(null);
+    try {
+      const info = await client.probeR503(port, r503Baud);
+      setR503Info(info);
+      setR503Baud(info.baud_rate);
+      setR503Msg(
+        t(
+          `已连接 · 模板 ${info.template_count}/${info.library_size} · ${info.baud_rate} bps`,
+          `Connected · Templates ${info.template_count}/${info.library_size} · ${info.baud_rate} bps`
+        )
+      );
+    } catch (err) {
+      setR503Info(null);
+      setR503Msg(err instanceof Error ? err.message : t('R503 检测失败', 'R503 probe failed'));
+    } finally {
+      setR503Busy(false);
+    }
+  }
+
+  async function handleTestR503Led() {
+    const port = r503Port.trim();
+    if (!port) {
+      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      return;
+    }
+    setR503Busy(true);
+    setR503Msg(null);
+    try {
+      await client.testR503Led(port, r503Baud, 'breathing', 'cyan', 0x60, 2);
+      setR503Msg(t('已触发 R503 环形灯', 'R503 Aura LED ring triggered'));
+    } catch (err) {
+      setR503Msg(err instanceof Error ? err.message : t('灯环测试失败', 'Aura LED test failed'));
+    } finally {
+      setR503Busy(false);
+    }
+  }
+
+  async function handleEnrollR503Finger() {
+    const port = r503Port.trim();
+    if (!port) {
+      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      return;
+    }
+    setR503Busy(true);
+    setR503Msg(
+      t(
+        '请按压手指，抬起后再次按压以完成录入…',
+        'Press finger, lift, then press again to complete enrollment…'
+      )
+    );
+    try {
+      const info = await client.enrollR503Finger(port, r503Baud, r503Slot);
+      setR503Info(info);
+      setR503Msg(
+        t(
+          `指纹槽位 #${r503Slot} 已录入 · 总模板 ${info.template_count}/${info.library_size}`,
+          `Finger slot #${r503Slot} enrolled · Templates ${info.template_count}/${info.library_size}`
+        )
+      );
+    } catch (err) {
+      setR503Msg(err instanceof Error ? err.message : t('指纹录入失败', 'Finger enrollment failed'));
+    } finally {
+      setR503Busy(false);
+    }
+  }
+
+  async function handleDeleteR503Finger() {
+    const port = r503Port.trim();
+    if (!port) {
+      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      return;
+    }
+    setR503Busy(true);
+    setR503Msg(null);
+    try {
+      const info = await client.deleteR503Finger(port, r503Baud, r503Slot);
+      setR503Info(info);
+      setR503Msg(
+        t(
+          `已删除槽位 #${r503Slot} · 总模板 ${info.template_count}/${info.library_size}`,
+          `Deleted slot #${r503Slot} · Templates ${info.template_count}/${info.library_size}`
+        )
+      );
+    } catch (err) {
+      setR503Msg(err instanceof Error ? err.message : t('删除指纹失败', 'Delete finger failed'));
+    } finally {
+      setR503Busy(false);
+    }
+  }
+
+  async function handleBindR503() {
+    const port = r503Port.trim();
+    if (!port) {
+      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      return;
+    }
+    setR503Busy(true);
+    setR503Msg(t('请将已录入的手指放到 R503 传感器上验证绑定…', 'Place an enrolled finger on R503 to bind…'));
+    try {
+      const res = await client.bindR503(port, r503Baud, 'GROW R503');
+      setR503Info(res.device);
+      await refresh();
+      setR503Msg(
+        t(
+          `绑定完成 · 命中模板 #${res.matched_slot} · 置信度 ${res.confidence}`,
+          `Bound · Matched slot #${res.matched_slot} · Score ${res.confidence}`
+        )
+      );
+      notify(t('已绑定 R503 快速解锁', 'R503 quick unlock bound'));
+    } catch (err) {
+      setR503Msg(err instanceof Error ? err.message : t('绑定 R503 失败', 'R503 binding failed'));
+    } finally {
+      setR503Busy(false);
     }
   }
 
@@ -2442,6 +2591,149 @@ function AppContent({
             <div className="panel">
               <div className="section-head">
                 <div className="title-with-icon">
+                  <FingerprintIcon size={16} />
+                  <h2>{t('GROW R503 串口指纹', 'GROW R503 Serial Fingerprint')}</h2>
+                </div>
+                {r503Info && (
+                  <span className={`badge ${r503Info.sensor_ok ? 'ok' : 'danger'}`}>
+                    {r503Info.template_count}/{r503Info.library_size}
+                  </span>
+                )}
+              </div>
+
+              <div className="form-grid">
+                {bioDevices.some((d) => d.driver === 'usb_serial_match_on_chip') && (
+                  <div className="field-group">
+                    <span className="field-label">{t('已发现串口', 'Detected Ports')}</span>
+                    <div className="chip-row">
+                      {bioDevices
+                        .filter((d) => d.driver === 'usb_serial_match_on_chip')
+                        .map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            className={`btn compact-btn ${r503Port === d.path ? 'primary' : 'ghost'}`}
+                            onClick={() => setR503Port(d.path)}
+                          >
+                            <span className="mono">{d.path}</span>
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="r503-port-input">
+                    {t('串口路径', 'Serial Port')}
+                  </label>
+                  <input
+                    id="r503-port-input"
+                    className="input mono"
+                    type="text"
+                    placeholder="/dev/cu.usbserial-0001 / COM3"
+                    value={r503Port}
+                    onChange={(e) => setR503Port(e.target.value)}
+                  />
+                </div>
+
+                <div className="input-row">
+                  <div className="field-group" style={{ flex: 1 }}>
+                    <label className="field-label" htmlFor="r503-baud-select">
+                      {t('波特率', 'Baud Rate')}
+                    </label>
+                    <select
+                      id="r503-baud-select"
+                      className="input mono"
+                      value={r503Baud}
+                      onChange={(e) => setR503Baud(Number(e.target.value))}
+                    >
+                      <option value={57600}>57600</option>
+                      <option value={115200}>115200</option>
+                      <option value={9600}>9600</option>
+                    </select>
+                  </div>
+
+                  <div className="field-group" style={{ width: '110px' }}>
+                    <label className="field-label" htmlFor="r503-slot-input">
+                      {t('指纹槽位', 'Finger Slot')}
+                    </label>
+                    <input
+                      id="r503-slot-input"
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      max={r503Info ? Math.max(0, r503Info.library_size - 1) : 199}
+                      value={r503Slot}
+                      onChange={(e) => setR503Slot(Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </div>
+                </div>
+
+                <div className="chip-row">
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={r503Busy}
+                    onClick={() => void handleProbeR503()}
+                  >
+                    {t('检测连接', 'Probe')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={r503Busy}
+                    onClick={() => void handleTestR503Led()}
+                  >
+                    {t('测试灯环', 'Test LED')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={r503Busy}
+                    onClick={() => void handleEnrollR503Finger()}
+                  >
+                    {t('录入指纹', 'Enroll Finger')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn danger-ghost compact-btn"
+                    disabled={r503Busy}
+                    onClick={() => void handleDeleteR503Finger()}
+                  >
+                    {t('删除槽位', 'Delete Slot')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary compact-btn"
+                    disabled={r503Busy || !status || status.locked}
+                    onClick={() => void handleBindR503()}
+                  >
+                    {t('绑定快速解锁', 'Bind Quick Unlock')}
+                  </button>
+                </div>
+
+                {r503Info && (
+                  <div className="device-card">
+                    <div className="entry-text">
+                      <span className="entry-title mono">{r503Info.port_path}</span>
+                      <span className="entry-sub mono">
+                        {r503Info.baud_rate} bps · Sec {r503Info.security_level} · Pkt{' '}
+                        {r503Info.packet_size_bytes}B
+                      </span>
+                    </div>
+                    <span className={`badge ${r503Info.sensor_ok ? 'ok' : 'danger'}`}>
+                      {r503Info.sensor_ok ? t('传感器正常', 'Sensor OK') : t('传感器异常', 'Sensor Error')}
+                    </span>
+                  </div>
+                )}
+
+                {r503Msg && <div className="empty-box">{r503Msg}</div>}
+              </div>
+            </div>
+
+            <div className="panel">
+              <div className="section-head">
+                <div className="title-with-icon">
                   <BotIcon size={16} />
                   <h2>{t('活跃 AI CLI 租约', 'Active AI CLI Leases')}</h2>
                 </div>
@@ -2542,7 +2834,7 @@ function AppContent({
                       type="button"
                       className="btn primary full"
                       disabled={unlocking}
-                      onClick={() => void handleQuickUnlock(slot.slot_id)}
+                      onClick={() => void handleQuickUnlock(slot)}
                     >
                       <FingerprintIcon size={16} />
                       <span>

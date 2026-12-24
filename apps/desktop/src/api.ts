@@ -165,6 +165,34 @@ export interface DetectedBiometricDevice {
   supports_on_chip_enroll: boolean;
 }
 
+export type AuraLedMode =
+  | 'breathing'
+  | 'flashing'
+  | 'always_on'
+  | 'always_off'
+  | 'fade_in'
+  | 'fade_out';
+
+export type AuraLedColor = 'red' | 'blue' | 'purple' | 'green' | 'yellow' | 'cyan' | 'white';
+
+export interface R503DeviceInfo {
+  port_path: string;
+  baud_rate: number;
+  system_id: number;
+  library_size: number;
+  template_count: number;
+  security_level: number;
+  packet_size_bytes: number;
+  sensor_ok: boolean;
+}
+
+export interface R503BindResult {
+  slot: QuickUnlockSlotInfo;
+  device: R503DeviceInfo;
+  matched_slot: number;
+  confidence: number;
+}
+
 export interface AgentLease {
   lease_id: string;
   caller: string;
@@ -646,6 +674,95 @@ export class DaemonClient {
 
   biometricDevices(): Promise<DetectedBiometricDevice[]> {
     return this.request<DetectedBiometricDevice[]>('/v1/bio/devices');
+  }
+
+  probeR503(portPath: string, baudRate?: number): Promise<R503DeviceInfo> {
+    return this.request<R503DeviceInfo>('/v1/bio/r503/probe', {
+      method: 'POST',
+      body: JSON.stringify({
+        port_path: portPath,
+        baud_rate: baudRate ?? null
+      })
+    });
+  }
+
+  testR503Led(
+    portPath: string,
+    baudRate: number | undefined,
+    mode: AuraLedMode,
+    color: AuraLedColor,
+    speed = 0x80,
+    count = 2
+  ): Promise<void> {
+    return this.request<void>('/v1/bio/r503/led', {
+      method: 'POST',
+      body: JSON.stringify({
+        port_path: portPath,
+        baud_rate: baudRate ?? null,
+        mode,
+        color,
+        speed,
+        count
+      })
+    });
+  }
+
+  enrollR503Finger(
+    portPath: string,
+    baudRate: number | undefined,
+    slotId: number
+  ): Promise<R503DeviceInfo> {
+    return this.request<R503DeviceInfo>('/v1/bio/r503/enroll-finger', {
+      method: 'POST',
+      body: JSON.stringify({
+        port_path: portPath,
+        baud_rate: baudRate ?? null,
+        slot_id: slotId
+      })
+    });
+  }
+
+  deleteR503Finger(
+    portPath: string,
+    baudRate: number | undefined,
+    slotId: number
+  ): Promise<R503DeviceInfo> {
+    return this.request<R503DeviceInfo>('/v1/bio/r503/delete-finger', {
+      method: 'POST',
+      body: JSON.stringify({
+        port_path: portPath,
+        baud_rate: baudRate ?? null,
+        slot_id: slotId
+      })
+    });
+  }
+
+  bindR503(portPath: string, baudRate?: number, label?: string): Promise<R503BindResult> {
+    return this.request<R503BindResult>('/v1/bio/r503/bind', {
+      method: 'POST',
+      body: JSON.stringify({
+        port_path: portPath,
+        baud_rate: baudRate ?? null,
+        label: label ?? null
+      })
+    });
+  }
+
+  unlockR503(
+    slotId: string,
+    readOnly = false,
+    portPath?: string,
+    baudRate?: number
+  ): Promise<DaemonStatus> {
+    return this.request<DaemonStatus>('/v1/bio/r503/unlock', {
+      method: 'POST',
+      body: JSON.stringify({
+        slot_id: slotId,
+        port_path: portPath ?? null,
+        baud_rate: baudRate ?? null,
+        read_only: readOnly
+      })
+    });
   }
 
   cliLeases(): Promise<AgentLease[]> {
