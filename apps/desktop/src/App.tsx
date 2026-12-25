@@ -6,6 +6,7 @@ import {
   AuditEvent,
   BackupStatusDto,
   BackupTargetConfig,
+  BrowserExtensionInstallResult,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
   DaemonClient,
@@ -1900,6 +1901,53 @@ function AppContent({
     }
   }
 
+  async function handleInstallBrowserExtension(
+    browserId: string,
+    extId?: string
+  ): Promise<BrowserExtensionInstallResult | null> {
+    if (!tauriInvoke) {
+      return null;
+    }
+    try {
+      const res = await tauriInvoke<BrowserExtensionInstallResult>('install_browser_extension', {
+        browser: browserId,
+        extensionId: extId ?? null
+      });
+      setBrowsers(res.browsers);
+      notify(t('已导出扩展目录并开启通信桥接', 'Extension folder exported and native bridge enabled'));
+      return res;
+    } catch (err) {
+      setError(typeof err === 'string' ? err : t('导出浏览器扩展失败', 'Failed to prepare browser extension'));
+      return null;
+    }
+  }
+
+  async function handleOpenFolder(folderPath: string) {
+    if (!tauriInvoke) {
+      return;
+    }
+    try {
+      await tauriInvoke('open_folder_in_file_manager', { path: folderPath });
+    } catch (err) {
+      setError(typeof err === 'string' ? err : t('无法打开目录', 'Failed to open folder'));
+    }
+  }
+
+  async function handleOpenBrowserExtensionsPage(browserId: string) {
+    if (!tauriInvoke) {
+      return;
+    }
+    try {
+      await tauriInvoke('open_browser_extensions_page', { browser: browserId });
+    } catch (err) {
+      setError(
+        typeof err === 'string'
+          ? err
+          : t('无法自动打开扩展页，请复制地址在浏览器打开', 'Could not launch browser extensions page')
+      );
+    }
+  }
+
   async function handleToggleBrowser(browserId: string, enabled: boolean, extId?: string) {
     if (!tauriInvoke) {
       setBrowsers((prev) => prev.map((b) => (b.id === browserId ? { ...b, enabled } : b)));
@@ -2485,6 +2533,9 @@ function AppContent({
               }
             }}
             onToggleBrowser={handleToggleBrowser}
+            onInstallBrowserExtension={handleInstallBrowserExtension}
+            onOpenFolder={handleOpenFolder}
+            onOpenBrowserExtensionsPage={handleOpenBrowserExtensionsPage}
             onInstallCli={handleInstallCli}
             onUninstallCli={handleUninstallCli}
             onInstallSkill={handleInstallSkill}

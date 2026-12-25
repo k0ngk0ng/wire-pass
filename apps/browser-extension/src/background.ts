@@ -18,12 +18,12 @@ interface BackgroundMessages {
 
 const BG_MESSAGES: Record<ExtensionLocale, BackgroundMessages> = {
   en: {
-    nativeHostError: 'Native host error',
+    nativeHostError: 'WirePass desktop is not running or browser integration is not enabled',
     unsupportedOrigin: 'No active web origin',
     unsupportedAction: 'Unsupported action'
   },
   zh: {
-    nativeHostError: '桌面端本地通信错误',
+    nativeHostError: '未连接到 WirePass 桌面端，请确认应用已启动并开启浏览器集成',
     unsupportedOrigin: '当前标签页无可用网页来源',
     unsupportedAction: '不支持的操作'
   }
@@ -41,8 +41,17 @@ interface DaemonMessage {
   [key: string]: unknown;
 }
 
-interface PopupRequest {
-  type: 'status' | 'pair' | 'query_active' | 'fill_active' | 'totp_active' | 'lock';
+interface ExtensionRequest {
+  type:
+    | 'status'
+    | 'pair'
+    | 'query_active'
+    | 'fill_active'
+    | 'totp_active'
+    | 'lock'
+    | 'inline_query'
+    | 'inline_fill'
+    | 'inline_totp';
   entryId?: string;
 }
 
@@ -53,7 +62,7 @@ function sendNative(payload: DaemonMessage): Promise<Record<string, unknown>> {
         resolve({
           status: 'error',
           code: 'native_host_unavailable',
-          message: chrome.runtime.lastError.message ?? getBgMessages().nativeHostError
+          message: getBgMessages().nativeHostError
         });
         return;
       }
@@ -91,7 +100,73 @@ async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
   return tabs[0] ?? null;
 }
 
-async function handlePopupRequest(req: PopupRequest): Promise<Record<string, unknown>> {
+async function handleInlineRequest(
+  req: ExtensionRequest,
+  sender: chrome.runtime.MessageSender
+): Promise<Record<string, unknown>> {
+  const senderUrl = sender.tab?.url;
+  const origin = senderUrl ? extractSafeOrigin(senderUrl) : null;
+  if (!sender.tab?.id || !origin) {
+    return {
+      status: 'error',
+      code: 'unsupported_origin',
+      message: getBgMessages().unsupportedOrigin
+    };
+  }
+
+  if (req.type === 'inline_query') {
+    await ensureSessionPaired();
+    const st = await sendNative({ op: 'status' });
+    if (st['status'] === 'error') {
+      return st;
+    }
+    if (st['state'] !== 'warm') {
+      return {
+        status: 'locked',
+        origin,
+        vault_state: 'locked',
+        candidates: []
+      };
+    }
+    const query = await sendNative(buildOriginQuery(origin) as unknown as DaemonMessage);
+    if (query['status'] === 'origin_matches') {
+      return {
+        ...query,
+        vault_state: 'warm'
+      };
+    }
+    return query;
+  }
+
+  if (req.type === 'inline_fill' && req.entryId) {
+    const gestureToken = crypto.randomUUID();
+    return sendNative(
+      buildFillRequest(origin, req.entryId, gestureToken) as unknown as DaemonMessage
+    );
+  }
+
+  if (req.type === 'inline_totp' && req.entryId) {
+    return sendNative(buildTotpRequest(origin, req.entryId) as unknown as DaemonMessage);
+  }
+
+  return {
+    status: 'error',
+    code: 'bad_request',
+    message: getBgMessages().unsupportedAction
+  };
+}
+
+async function handleRequest(
+  req: ExtensionRequest,
+  sender: chrome.runtime.MessageSender
+): Promise<Record<string, unknown>> {
+  if (
+    req.type === 'inline_query' ||
+    req.type === 'inline_fill' ||
+    req.type === 'inline_totp'
+  ) {
+    return handleInlineRequest(req, sender);
+  }
   if (req.type === 'status') {
     return sendNative({ op: 'status' });
   }
@@ -140,7 +215,7 @@ async function handlePopupRequest(req: PopupRequest): Promise<Record<string, unk
   };
 }
 
-chrome.runtime.onMessage.addListener((message: PopupRequest, _sender, sendResponse) => {
-  void handlePopupRequest(message).then(sendResponse);
+chrome.runtime.onMessage.addListener((message: ExtensionRequest, sender, sendResponse) => {
+  void handleRequest(message, sender).then(sendResponse);
   return true;
 });

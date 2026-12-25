@@ -1644,6 +1644,117 @@ try {
 
     return { emptyPortRejected: 400, missingSerialHandled: 502, unknownSlotRejected: 400 };
   });
+
+  await scenario('Browser extension inline autofill, deterministic ID & NMH trailing browser args', async () => {
+    const chromeExtDir = path.join(ROOT, 'apps', 'browser-extension', 'dist', 'chrome');
+    const chromeManifest = JSON.parse(
+      fs.readFileSync(path.join(chromeExtDir, 'manifest.json'), 'utf8')
+    );
+    assert.ok(typeof chromeManifest.key === 'string' && chromeManifest.key.length > 100);
+    assert.ok(fs.existsSync(path.join(chromeExtDir, 'icon-128.png')));
+
+    const nmhTrailingRes = await runProcessWithStdin(
+      CLI_BIN,
+      [
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'nmh',
+        'chrome-extension://ebfhgagjkfgagmlbeljhnemameiddeof/'
+      ],
+      encodeNativeMsg({ op: 'query_origin', origin: 'https://github.com' })
+    );
+    assert.equal(nmhTrailingRes.code, 0, nmhTrailingRes.stderr);
+    const trailingMsgs = decodeNativeMsgs(nmhTrailingRes.stdout);
+    assert.equal(trailingMsgs[0].status, 'origin_matches');
+    assert.equal(trailingMsgs[0].candidates[0].username, 'jason');
+    assert.equal(trailingMsgs[0].candidates[0].has_totp, true);
+
+    const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    let headlessVerified = false;
+    if (fs.existsSync(chromePath)) {
+      const contentJs = fs.readFileSync(path.join(chromeExtDir, 'content.js'), 'utf8');
+      const testPort = await findFreePort();
+      const loginServer = http.createServer((req, res) => {
+        if (req.url === '/content.js') {
+          res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+          res.end(contentJs);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <form id="login">
+            <input id="u" name="username" type="text" style="width:220px;height:36px" />
+            <input id="p" name="password" type="password" style="width:220px;height:36px" />
+            <input id="o" name="otp" autocomplete="one-time-code" type="text" style="width:220px;height:36px" />
+          </form>
+          <div id="probe"></div>
+          <script>
+            let fillListener = null;
+            window.chrome = {
+              runtime: {
+                lastError: null,
+                sendMessage(_msg, cb) { cb && cb({ status: 'origin_matches', candidates: [] }); },
+                onMessage: { addListener(fn) { fillListener = fn; } }
+              }
+            };
+          </script>
+          <script src="/content.js"></script>
+          <script>
+            setTimeout(() => {
+              const host = document.getElementById('wirepass-autofill-host');
+              const closedOk = Boolean(host && host.shadowRoot === null);
+              if (fillListener) {
+                fillListener({
+                  type: 'wire_pass_apply_fill',
+                  origin: window.location.origin,
+                  username: 'jason@wirepass.dev',
+                  password: 'filled-secret-value',
+                  totp: '654321'
+                }, {}, () => {});
+              }
+              document.getElementById('probe').textContent = JSON.stringify({
+                closedOk,
+                u: document.getElementById('u').value,
+                p: document.getElementById('p').value,
+                o: document.getElementById('o').value
+              });
+            }, 250);
+          </script>
+        </body></html>`);
+      });
+      await new Promise((resolve) => loginServer.listen(testPort, '127.0.0.1', resolve));
+      try {
+        const { stdout: domOut } = await execFileAsync(
+          chromePath,
+          [
+            '--headless=new',
+            '--disable-gpu',
+            '--virtual-time-budget=1500',
+            '--dump-dom',
+            `http://127.0.0.1:${testPort}/login`
+          ],
+          { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
+        );
+        assert.ok(domOut.includes('wirepass-autofill-host'), 'inline Closed Shadow DOM host injected');
+        assert.ok(domOut.includes('"closedOk":true'), 'Shadow DOM must be closed to page JS');
+        assert.ok(domOut.includes('"u":"jason@wirepass.dev"'), 'username autofilled');
+        assert.ok(domOut.includes('"p":"filled-secret-value"'), 'password autofilled');
+        assert.ok(domOut.includes('"o":"654321"'), 'TOTP autofilled');
+        headlessVerified = true;
+      } finally {
+        loginServer.closeAllConnections?.();
+        loginServer.close();
+      }
+    }
+
+    return {
+      deterministicChromeKeyVerified: true,
+      nmhTrailingArgsVerified: true,
+      headlessInlineOverlayAndFillVerified: headlessVerified
+    };
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -1669,7 +1780,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.7 E2E Verification Report',
+  '# WirePass v0.2.8 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

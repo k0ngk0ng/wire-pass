@@ -77,6 +77,19 @@ fn kdbx_unlock_quick_unlock_and_browser_circuit_breaker() {
     daemon.unlock_quick("yubikey-1", Some(&hw_secret)).unwrap();
     assert!(!daemon.status().locked);
 
+    let query_ok = daemon.handle_browser_request(BrowserRequest::QueryOrigin {
+        origin: "https://github.com".to_string(),
+    });
+    match query_ok {
+        BrowserResponse::OriginMatches { candidates, .. } => {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].title, "GitHub");
+            assert_eq!(candidates[0].username, "jason");
+            assert!(candidates[0].has_totp);
+        }
+        other => panic!("expected OriginMatches, got {other:?}"),
+    }
+
     let fill_bad = daemon.handle_browser_request(BrowserRequest::FillEntry {
         origin: "https://evil.example".to_string(),
         entry_id: created.uuid,

@@ -31,16 +31,21 @@ for (const target of TARGETS) {
   fs.mkdirSync(outDir, { recursive: true });
 
   await esbuild.build({
-    entryPoints: [
-      path.join(SRC, 'background.ts'),
-      path.join(SRC, 'content.ts'),
-      path.join(SRC, 'popup.ts')
-    ],
+    entryPoints: [path.join(SRC, 'background.ts'), path.join(SRC, 'popup.ts')],
     bundle: true,
     format: 'esm',
     platform: 'browser',
     target: 'es2022',
     outdir: outDir
+  });
+
+  await esbuild.build({
+    entryPoints: [path.join(SRC, 'content.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2022',
+    outfile: path.join(outDir, 'content.js')
   });
 
   fs.copyFileSync(

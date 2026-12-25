@@ -4,6 +4,8 @@ interface OriginCandidate {
   entry_id: string;
   compartment: string;
   title: string;
+  username?: string;
+  has_totp?: boolean;
   tier: string;
   requires_biometric: boolean;
 }
@@ -155,15 +157,26 @@ async function refreshPopup(): Promise<void> {
       btn.className = 'candidate-btn';
       btn.setAttribute('aria-label', text.fillAria(item.title));
 
+      const meta = document.createElement('span');
+      meta.className = 'candidate-meta';
+
       const title = document.createElement('span');
       title.className = 'candidate-title';
       title.textContent = item.title;
+      meta.appendChild(title);
+
+      if (item.username) {
+        const sub = document.createElement('span');
+        sub.className = 'candidate-sub';
+        sub.textContent = item.username;
+        meta.appendChild(sub);
+      }
 
       const badge = document.createElement('span');
       badge.className = 'candidate-tier';
       badge.textContent = item.requires_biometric ? text.biometric : text.fill;
 
-      btn.append(title, badge);
+      btn.append(meta, badge);
       btn.addEventListener('click', () => {
         void sendBg({ type: 'fill_active', entryId: item.entry_id }).then((res) => {
           if (res.status === 'fill_credential') {
@@ -174,21 +187,25 @@ async function refreshPopup(): Promise<void> {
         });
       });
 
-      const totpBtn = document.createElement('button');
-      totpBtn.type = 'button';
-      totpBtn.className = 'icon-btn';
-      totpBtn.textContent = text.totp;
-      totpBtn.setAttribute('aria-label', text.totpAria(item.title));
-      totpBtn.addEventListener('click', () => {
-        void sendBg({ type: 'totp_active', entryId: item.entry_id }).then((res) => {
-          if (res.status === 'totp_code' && res.code) {
-            void navigator.clipboard.writeText(res.code);
-            totpBtn.textContent = `${res.code}`;
-          }
-        });
-      });
+      row.appendChild(btn);
 
-      row.append(btn, totpBtn);
+      if (item.has_totp !== false) {
+        const totpBtn = document.createElement('button');
+        totpBtn.type = 'button';
+        totpBtn.className = 'icon-btn';
+        totpBtn.textContent = text.totp;
+        totpBtn.setAttribute('aria-label', text.totpAria(item.title));
+        totpBtn.addEventListener('click', () => {
+          void sendBg({ type: 'totp_active', entryId: item.entry_id }).then((res) => {
+            if (res.status === 'totp_code' && res.code) {
+              void navigator.clipboard.writeText(res.code);
+              totpBtn.textContent = `${res.code}`;
+            }
+          });
+        });
+        row.appendChild(totpBtn);
+      }
+
       listEl.appendChild(row);
     }
   } else {

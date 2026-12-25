@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   buildFillRequest,
   buildOriginQuery,
   buildTotpRequest,
+  computeChromeExtensionIdFromPublicKey,
+  computePopoverPosition,
   createEphemeralKeyMaterial,
+  detectAutofillTargets,
   extractSafeOrigin,
   findLoginInputs,
   resolveLocale
 } from '../dist/lib/core.js';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 test('extractSafeOrigin accepts only http/https origins and strips path/query', () => {
   assert.equal(extractSafeOrigin('https://github.com/login?return_to=%2F'), 'https://github.com');
@@ -70,4 +78,58 @@ test('resolveLocale follows system Chinese and defaults unsupported languages to
   assert.equal(resolveLocale(['fr-FR']), 'en');
   assert.equal(resolveLocale(['']), 'en');
   assert.equal(resolveLocale([]), 'en');
+});
+
+test('detectAutofillTargets supports preceding generic username, multi-form isolation, and skips search/disabled inputs', () => {
+  const inputs = [
+    { type: 'search', name: 'q', autocomplete: '', visible: true, formKey: 'header', disabled: false, readOnly: false },
+    { type: 'text', name: 'acct_id', autocomplete: '', visible: true, formKey: 'login-form', disabled: false, readOnly: false },
+    { type: 'password', name: 'secret', autocomplete: 'current-password', visible: true, formKey: 'login-form', disabled: false, readOnly: false },
+    { type: 'text', name: 'email', autocomplete: 'email', visible: true, formKey: 'signup-form', disabled: true, readOnly: false },
+    { type: 'text', name: 'otp_code', autocomplete: 'one-time-code', visible: true, formKey: 'login-form', disabled: false, readOnly: false }
+  ];
+  const targets = detectAutofillTargets(inputs);
+  assert.equal(targets.length, 3);
+  assert.deepEqual(
+    targets.map((t) => [t.input.name, t.role]),
+    [
+      ['acct_id', 'username'],
+      ['secret', 'password'],
+      ['otp_code', 'totp']
+    ]
+  );
+
+  const scoped = findLoginInputs(inputs, 'login-form');
+  assert.equal(scoped.username?.name, 'acct_id');
+  assert.equal(scoped.password?.name, 'secret');
+  assert.equal(scoped.totp?.name, 'otp_code');
+});
+
+test('computePopoverPosition flips above input near bottom edge and clamps horizontally', () => {
+  const below = computePopoverPosition(
+    { left: 20, top: 100, right: 260, bottom: 136, width: 240, height: 36 },
+    { width: 280, height: 180 },
+    { width: 1200, height: 800 }
+  );
+  assert.equal(below.top, 142);
+  assert.equal(below.left, 20);
+
+  const flipped = computePopoverPosition(
+    { left: 1020, top: 720, right: 1180, bottom: 756, width: 160, height: 36 },
+    { width: 280, height: 180 },
+    { width: 1200, height: 800 }
+  );
+  assert.equal(flipped.top, 534);
+  assert.equal(flipped.left, 912);
+});
+
+test('chrome manifest pins deterministic extension public key and icons', async () => {
+  const manifestPath = path.join(TESTS_DIR, '..', 'manifests', 'manifest.chrome.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal(typeof manifest.key, 'string');
+  assert.ok(manifest.key.length > 100);
+  const extId = await computeChromeExtensionIdFromPublicKey(manifest.key);
+  assert.equal(extId, 'ebfhgagjkfgagmlbeljhnemameiddeof');
+  assert.equal(manifest.icons['128'], 'icon-128.png');
+  assert.equal(manifest.action.default_icon['32'], 'icon-32.png');
 });

@@ -3,6 +3,7 @@ import {
   BackupRunReport,
   BackupStatusDto,
   BackupTargetConfig,
+  BrowserExtensionInstallResult,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
   ConnectionProbe,
@@ -357,6 +358,12 @@ interface SettingsPageProps {
   onRunSync: () => Promise<RemoteSyncResult>;
   onMountShare: (url: string) => Promise<void>;
   onToggleBrowser: (browserId: string, enabled: boolean, extId?: string) => Promise<void>;
+  onInstallBrowserExtension: (
+    browserId: string,
+    extId?: string
+  ) => Promise<BrowserExtensionInstallResult | null>;
+  onOpenFolder: (path: string) => Promise<void>;
+  onOpenBrowserExtensionsPage: (browserId: string) => Promise<void>;
   onInstallCli: () => Promise<void>;
   onUninstallCli: () => Promise<void>;
   onInstallSkill: () => Promise<void>;
@@ -446,6 +453,9 @@ export function SettingsPage({
   onRunSync,
   onMountShare,
   onToggleBrowser,
+  onInstallBrowserExtension,
+  onOpenFolder,
+  onOpenBrowserExtensionsPage,
   onInstallCli,
   onUninstallCli,
   onInstallSkill,
@@ -458,6 +468,10 @@ export function SettingsPage({
   const [tab, setTab] = useState<SettingsTab>('general');
   const [saving, setSaving] = useState(false);
   const [customExtId, setCustomExtId] = useState('');
+  const [extInstallResult, setExtInstallResult] = useState<BrowserExtensionInstallResult | null>(
+    null
+  );
+  const [installingExtFor, setInstallingExtFor] = useState<string | null>(null);
   const [draftUrl, setDraftUrl] = useState(daemonUrl);
   const [draftToken, setDraftToken] = useState(token);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -743,7 +757,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
                         : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
-                      : 'v0.2.7'}
+                      : 'v0.2.8'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -1715,19 +1729,114 @@ export function SettingsPage({
                     </div>
                     <span className="entry-sub mono">{b.manifest_path}</span>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={b.enabled}
-                    aria-label={t(`启用 ${b.name} 集成`, `Enable ${b.name} integration`)}
-                    className={`toggle-switch ${b.enabled ? 'on' : ''}`}
-                    onClick={() => void onToggleBrowser(b.id, !b.enabled, customExtId.trim() || undefined)}
-                  >
-                    <span className="toggle-knob" />
-                  </button>
+                  <div className="pill-row">
+                    {isTauri && (
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        disabled={installingExtFor !== null}
+                        onClick={() => {
+                          setInstallingExtFor(b.id);
+                          void onInstallBrowserExtension(b.id, customExtId.trim() || undefined)
+                            .then((res) => {
+                              if (res) {
+                                setExtInstallResult(res);
+                              }
+                            })
+                            .finally(() => setInstallingExtFor(null));
+                        }}
+                      >
+                        {installingExtFor === b.id
+                          ? t('准备中…', 'Preparing…')
+                          : t('安装扩展', 'Install Extension')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={b.enabled}
+                      aria-label={t(`启用 ${b.name} 集成`, `Enable ${b.name} integration`)}
+                      className={`toggle-switch ${b.enabled ? 'on' : ''}`}
+                      onClick={() =>
+                        void onToggleBrowser(b.id, !b.enabled, customExtId.trim() || undefined)
+                      }
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
+
+            {extInstallResult && (
+              <div className="panel-inset">
+                <div className="section-head">
+                  <span className="setting-title">
+                    {t('扩展目录已就绪', 'Extension Folder Ready')}
+                  </span>
+                  <span className="badge ok mono">{extInstallResult.extension_id}</span>
+                </div>
+                <div className="cmd-bar compact">
+                  <code className="mono">{extInstallResult.extension_dir}</code>
+                  <div className="pill-row">
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      onClick={() => void onOpenFolder(extInstallResult.extension_dir)}
+                    >
+                      {t('打开目录', 'Open Folder')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      onClick={() =>
+                        void onCopyText(
+                          extInstallResult.extension_dir,
+                          t('扩展目录路径', 'Extension folder path')
+                        )
+                      }
+                    >
+                      {t('复制路径', 'Copy Path')}
+                    </button>
+                  </div>
+                </div>
+                <div className="cmd-bar compact">
+                  <code className="mono">{extInstallResult.extensions_page_url}</code>
+                  <div className="pill-row">
+                    <button
+                      type="button"
+                      className="btn primary compact-btn"
+                      onClick={() => void onOpenBrowserExtensionsPage(extInstallResult.browser)}
+                    >
+                      {t('打开扩展页', 'Open Extensions Page')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      onClick={() =>
+                        void onCopyText(
+                          extInstallResult.extensions_page_url,
+                          t('扩展页地址', 'Extensions page URL')
+                        )
+                      }
+                    >
+                      {t('复制地址', 'Copy URL')}
+                    </button>
+                  </div>
+                </div>
+                <span className="entry-sub">
+                  {extInstallResult.browser === 'firefox'
+                    ? t(
+                        '打开扩展页后点击「临时载入附加组件」，选择上述目录中的 manifest.json 即可生效。',
+                        'Open the extensions page, click Load Temporary Add-on, and select manifest.json inside the folder above.'
+                      )
+                    : t(
+                        '打开扩展页后开启「开发者模式」，点击「加载已解压的扩展程序」并选择上述目录即可生效。',
+                        'Enable Developer Mode on the extensions page, click Load unpacked, and select the folder above.'
+                      )}
+                </span>
+              </div>
+            )}
 
             <div className="field-group">
               <label className="field-label" htmlFor="ext-id">

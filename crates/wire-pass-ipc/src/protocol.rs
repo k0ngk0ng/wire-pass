@@ -52,6 +52,10 @@ pub struct BrowserOriginCandidate {
     pub entry_id: Uuid,
     pub compartment: CompartmentId,
     pub title: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub has_totp: bool,
     pub kind: EntryKind,
     pub tier: SecurityTier,
     pub requires_biometric: bool,

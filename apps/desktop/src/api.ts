@@ -358,6 +358,14 @@ export interface BrowserIntegrationStatus {
   manifest_path: string;
 }
 
+export interface BrowserExtensionInstallResult {
+  browser: string;
+  extension_id: string;
+  extension_dir: string;
+  extensions_page_url: string;
+  browsers: BrowserIntegrationStatus[];
+}
+
 export interface CliAndSkillStatus {
   cli_installed: boolean;
   cli_path: string;

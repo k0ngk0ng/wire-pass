@@ -151,7 +151,10 @@ pub enum Commands {
         action: BioCommand,
     },
     Skill,
-    Nmh,
+    Nmh {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _browser_args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -270,9 +273,23 @@ fn read_token(token_file: Option<&PathBuf>) -> Result<String, String> {
         .map_err(|e| format!("failed to read daemon token at {}: {e}", path.display()))
 }
 
+fn default_daemon_url_path() -> PathBuf {
+    dirs::runtime_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wire-pass")
+        .join("daemon.url")
+}
+
 fn resolve_daemon_url(arg: Option<&str>) -> String {
     arg.map(str::to_string)
         .or_else(|| std::env::var("WIREPASS_DAEMON").ok())
+        .or_else(|| {
+            fs::read_to_string(default_daemon_url_path())
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "http://127.0.0.1:47891".to_string())
 }
 
@@ -962,7 +979,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
             print!("{BUILTIN_SKILL_MD}");
             Ok(())
         }
-        Commands::Nmh => {
+        Commands::Nmh { .. } => {
             let token = read_token(cli.token_file.as_ref())?;
             run_nmh_loop(&daemon_url, &token).await
         }

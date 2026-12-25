@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
+use clap::Parser;
 use serde_json::json;
 use std::io::Cursor;
-use wire_pass_cli::commands::BUILTIN_SKILL_MD;
+use wire_pass_cli::commands::{Cli, Commands, BUILTIN_SKILL_MD};
 use wire_pass_cli::nmh::{
     build_nmh_manifest, decode_native_message, default_nmh_manifest_path, encode_native_message,
     SUPPORTED_BROWSERS,
@@ -28,4 +29,24 @@ fn builtin_skill_documents_cli_without_mcp() {
     assert!(BUILTIN_SKILL_MD.contains("wirepass run"));
     assert!(BUILTIN_SKILL_MD.contains("wirepass list"));
     assert!(!BUILTIN_SKILL_MD.to_ascii_lowercase().contains("mcp"));
+}
+
+#[test]
+fn nmh_subcommand_accepts_chromium_and_firefox_trailing_args() {
+    let chrome = Cli::try_parse_from([
+        "wirepass",
+        "nmh",
+        "chrome-extension://ebfhgagjkfgagmlbeljhnemameiddeof/",
+    ])
+    .unwrap();
+    assert!(matches!(chrome.command, Commands::Nmh { .. }));
+
+    let firefox = Cli::try_parse_from([
+        "wirepass",
+        "nmh",
+        "/path/to/com.k0ngk0ng.wire_pass.json",
+        "wire-pass@k0ngk0ng.dev",
+    ])
+    .unwrap();
+    assert!(matches!(firefox.command, Commands::Nmh { .. }));
 }

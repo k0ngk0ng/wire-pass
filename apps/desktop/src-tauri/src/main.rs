@@ -39,7 +39,7 @@ use wire_pass_sync::{discover_cloud_databases, discover_cloud_folders, SyncTarge
 static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
 
 const DAEMON_BIND: &str = "127.0.0.1:47891";
-const DEFAULT_CHROME_EXT_ID: &str = "wirepasschromeextensionid0000000";
+const DEFAULT_CHROME_EXT_ID: &str = "ebfhgagjkfgagmlbeljhnemameiddeof";
 const DEFAULT_FIREFOX_EXT_ID: &str = "wire-pass@k0ngk0ng.dev";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -749,6 +749,11 @@ fn start_embedded_daemon(
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| "embedded daemon startup timed out".to_string())??;
     let url = format!("http://{addr}");
+    let url_path = runtime_dir().join("daemon.url");
+    if let Some(parent) = url_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&url_path, &url);
     guard.running_url = Some(url.clone());
     guard.bearer_token = Some(bearer_token.clone());
     guard.db_path = Some(db_path.to_string_lossy().into_owned());
@@ -1218,6 +1223,226 @@ fn get_browser_integrations() -> Vec<BrowserIntegrationStatus> {
             })
         })
         .collect()
+}
+
+#[derive(Serialize)]
+struct BrowserExtensionInstallResult {
+    browser: String,
+    extension_id: String,
+    extension_dir: String,
+    extensions_page_url: String,
+    browsers: Vec<BrowserIntegrationStatus>,
+}
+
+fn browser_extension_bundle_target(browser: &str) -> &'static str {
+    match browser.to_ascii_lowercase().as_str() {
+        "firefox" => "firefox",
+        "edge" => "edge",
+        "safari" => "safari",
+        _ => "chrome",
+    }
+}
+
+fn browser_extensions_page_url(browser: &str) -> &'static str {
+    match browser.to_ascii_lowercase().as_str() {
+        "edge" => "edge://extensions",
+        "brave" => "brave://extensions",
+        "vivaldi" => "vivaldi://extensions",
+        "firefox" => "about:debugging#/runtime/this-firefox",
+        _ => "chrome://extensions",
+    }
+}
+
+fn resolve_bundled_extension_source(
+    app: &tauri::AppHandle,
+    target: &str,
+) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("browser-extension").join(target));
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(
+        manifest_dir
+            .join("../../browser-extension/dist")
+            .join(target),
+    );
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(7) {
+            candidates.push(anc.join("apps/browser-extension/dist").join(target));
+            candidates.push(anc.join("Resources/browser-extension").join(target));
+        }
+    }
+    for cand in candidates {
+        if cand.join("manifest.json").exists() {
+            return Ok(cand);
+        }
+    }
+    Err(current_locale()
+        .pick(
+            "未找到内置浏览器扩展包，请重新构建或更新 WirePass",
+            "Bundled browser extension files not found. Rebuild or reinstall WirePass.",
+        )
+        .to_string())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let dest_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dest_path)?;
+        } else {
+            fs::copy(entry.path(), &dest_path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("unsupported platform".to_string())
+    }
+}
+
+#[tauri::command]
+fn install_browser_extension(
+    app: tauri::AppHandle,
+    browser: String,
+    extension_id: Option<String>,
+) -> Result<BrowserExtensionInstallResult, String> {
+    let target = browser_extension_bundle_target(&browser);
+    let src = resolve_bundled_extension_source(&app, target)?;
+    let dest = config_dir().join("extensions").join(target);
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    copy_dir_recursive(&src, &dest)?;
+
+    let ext_id = extension_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if browser.eq_ignore_ascii_case("firefox") {
+                DEFAULT_FIREFOX_EXT_ID.to_string()
+            } else {
+                DEFAULT_CHROME_EXT_ID.to_string()
+            }
+        });
+    let browsers = set_browser_integration(browser.clone(), true, Some(ext_id.clone()))?;
+    let _ = open_path_in_file_manager(&dest);
+
+    Ok(BrowserExtensionInstallResult {
+        browser: browser.clone(),
+        extension_id: ext_id,
+        extension_dir: dest.to_string_lossy().into_owned(),
+        extensions_page_url: browser_extensions_page_url(&browser).to_string(),
+        browsers,
+    })
+}
+
+#[tauri::command]
+fn open_folder_in_file_manager(path: String) -> Result<(), String> {
+    let p = PathBuf::from(path);
+    if !p.exists() {
+        return Err(current_locale()
+            .pick("目录不存在", "Folder does not exist")
+            .to_string());
+    }
+    open_path_in_file_manager(&p)
+}
+
+#[tauri::command]
+fn open_browser_extensions_page(browser: String) -> Result<(), String> {
+    let url = browser_extensions_page_url(&browser);
+    #[cfg(target_os = "macos")]
+    {
+        let app_name = match browser.to_ascii_lowercase().as_str() {
+            "edge" => "Microsoft Edge",
+            "brave" => "Brave Browser",
+            "vivaldi" => "Vivaldi",
+            "firefox" => "Firefox",
+            "chromium" => "Chromium",
+            _ => "Google Chrome",
+        };
+        let status = Command::new("open")
+            .args(["-a", app_name, url])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(current_locale()
+                .pick(
+                    "无法自动拉起浏览器，请复制地址在浏览器地址栏打开",
+                    "Could not open browser automatically. Copy the URL and open it in your browser.",
+                )
+                .to_string());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let exe = match browser.to_ascii_lowercase().as_str() {
+            "edge" => "msedge",
+            "brave" => "brave",
+            "vivaldi" => "vivaldi",
+            "firefox" => "firefox",
+            _ => "chrome",
+        };
+        Command::new("cmd")
+            .args(["/C", "start", "", exe, url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bin = match browser.to_ascii_lowercase().as_str() {
+            "edge" => "microsoft-edge",
+            "brave" => "brave-browser",
+            "vivaldi" => "vivaldi",
+            "firefox" => "firefox",
+            "chromium" => "chromium",
+            _ => "google-chrome",
+        };
+        Command::new(bin)
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = url;
+        Err("unsupported platform".to_string())
+    }
 }
 
 #[tauri::command]
@@ -2404,6 +2629,9 @@ fn main() {
             save_desktop_settings,
             get_browser_integrations,
             set_browser_integration,
+            install_browser_extension,
+            open_folder_in_file_manager,
+            open_browser_extensions_page,
             get_cli_and_skill_status,
             install_cli_to_path,
             uninstall_cli,

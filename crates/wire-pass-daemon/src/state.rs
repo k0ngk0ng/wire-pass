@@ -1847,6 +1847,8 @@ impl DaemonCore {
                             entry_id: entry.uuid,
                             compartment: CompartmentId::Daily,
                             title: entry.title().to_string(),
+                            username: entry.username().to_string(),
+                            has_totp: entry.totp_secret().is_some(),
                             kind: EntryKind::Login,
                             tier: if req_bio {
                                 SecurityTier::Elevated
