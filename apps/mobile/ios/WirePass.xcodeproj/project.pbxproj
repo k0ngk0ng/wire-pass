@@ -13,6 +13,14 @@
 		AA0000050000000000000005 = {isa = PBXBuildFile; fileRef = BB0000050000000000000005; };
 		AA0000060000000000000006 = {isa = PBXBuildFile; fileRef = BB0000060000000000000006; };
 		AA0000070000000000000007 = {isa = PBXBuildFile; fileRef = BB0000070000000000000007; };
+		AA0000100000000000000010 = {isa = PBXBuildFile; fileRef = BB0000100000000000000010; };
+		AA0000110000000000000011 = {isa = PBXBuildFile; fileRef = BB0000010000000000000001; };
+		AA0000120000000000000012 = {isa = PBXBuildFile; fileRef = BB0000020000000000000002; };
+		AA0000130000000000000013 = {isa = PBXBuildFile; fileRef = BB0000030000000000000003; };
+		AA0000140000000000000014 = {isa = PBXBuildFile; fileRef = BB0000100000000000000010; };
+		AA0000150000000000000015 = {isa = PBXBuildFile; fileRef = BB0000120000000000000012; };
+		AA0000160000000000000016 = {isa = PBXBuildFile; fileRef = BB0000070000000000000007; };
+		AA0000170000000000000017 = {isa = PBXBuildFile; fileRef = BB0000150000000000000015; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 
 		BB0000010000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultModels.swift; sourceTree = "<group>"; };
 		BB0000020000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureEnclaveKeyStore.swift; sourceTree = "<group>"; };
@@ -23,6 +31,12 @@
 		BB0000070000000000000007 = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = WirePassFfi.xcframework; path = Frameworks/WirePassFfi.xcframework; sourceTree = "<group>"; };
 		BB0000080000000000000008 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000090000000000000009 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WirePass.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000100000000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedVaultContainer.swift; sourceTree = "<group>"; };
+		BB0000110000000000000011 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WirePass.entitlements; sourceTree = "<group>"; };
+		BB0000120000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialProviderViewController.swift; sourceTree = "<group>"; };
+		BB0000130000000000000013 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0000140000000000000014 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WirePassAutoFill.entitlements; sourceTree = "<group>"; };
+		BB0000150000000000000015 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WirePassAutoFill.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 
 		CC0000010000000000000001 = {
 			isa = PBXFrameworksBuildPhase;
@@ -32,13 +46,49 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		CC0000020000000000000002 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000160000000000000016,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		CC0000030000000000000003 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA0000170000000000000017,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		CC0000040000000000000004 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 110000010000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = EE0000100000000000000010;
+			remoteInfo = WirePassAutoFill;
+		};
+
+		CC0000050000000000000005 = {
+			isa = PBXTargetDependency;
+			target = EE0000100000000000000010;
+			targetProxy = CC0000040000000000000004;
+		};
 
 		DD0000010000000000000001 = {
 			isa = PBXGroup;
 			children = (
 				DD0000020000000000000002,
+				DD0000050000000000000005,
 				BB0000060000000000000006,
 				BB0000080000000000000008,
+				BB0000110000000000000011,
 				DD0000030000000000000003,
 				DD0000040000000000000004,
 			);
@@ -52,6 +102,7 @@
 				BB0000030000000000000003,
 				BB0000040000000000000004,
 				BB0000050000000000000005,
+				BB0000100000000000000010,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -68,8 +119,19 @@
 			isa = PBXGroup;
 			children = (
 				BB0000090000000000000009,
+				BB0000150000000000000015,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		DD0000050000000000000005 = {
+			isa = PBXGroup;
+			children = (
+				BB0000120000000000000012,
+				BB0000130000000000000013,
+				BB0000140000000000000014,
+			);
+			path = AutoFillExtension;
 			sourceTree = "<group>";
 		};
 
@@ -80,10 +142,12 @@
 				EE0000020000000000000002,
 				CC0000010000000000000001,
 				EE0000030000000000000003,
+				CC0000030000000000000003,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				CC0000050000000000000005,
 			);
 			name = WirePass;
 			productName = WirePass;
@@ -99,6 +163,7 @@
 				AA0000030000000000000003,
 				AA0000040000000000000004,
 				AA0000050000000000000005,
+				AA0000100000000000000010,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -107,6 +172,42 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000060000000000000006,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0000100000000000000010 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FF0000030000000000000003;
+			buildPhases = (
+				EE0000110000000000000011,
+				CC0000020000000000000002,
+				EE0000120000000000000012,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = WirePassAutoFill;
+			productName = WirePassAutoFill;
+			productReference = BB0000150000000000000015;
+			productType = "com.apple.product-type.app-extension";
+		};
+		EE0000110000000000000011 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000110000000000000011,
+				AA0000120000000000000012,
+				AA0000130000000000000013,
+				AA0000140000000000000014,
+				AA0000150000000000000015,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0000120000000000000012 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -119,6 +220,10 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					EE0000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+					};
+					EE0000100000000000000010 = {
 						CreatedOnToolsVersion = 16.0;
 						ProvisioningStyle = Automatic;
 					};
@@ -139,6 +244,7 @@
 			projectRoot = "";
 			targets = (
 				EE0000010000000000000001,
+				EE0000100000000000000010,
 			);
 		};
 
@@ -185,8 +291,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = WirePass.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				DEVELOPMENT_TEAM = "";
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -198,9 +305,11 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.2.8;
+				MARKETING_VERSION = 0.2.9;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"-framework",
+					AuthenticationServices,
 					"-framework",
 					Security,
 					"-framework",
@@ -222,8 +331,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = WirePass.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 11;
 				DEVELOPMENT_TEAM = "";
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -235,9 +345,11 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.2.8;
+				MARKETING_VERSION = 0.2.9;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"-framework",
+					AuthenticationServices,
 					"-framework",
 					Security,
 					"-framework",
@@ -247,6 +359,90 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wirepass.iphone.k0ngk0ng;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		220000050000000000000005 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = AutoFillExtension/WirePassAutoFill.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 11;
+				DEVELOPMENT_TEAM = "";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AutoFillExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.2.9;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					AuthenticationServices,
+					"-framework",
+					Security,
+					"-framework",
+					LocalAuthentication,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wirepass.iphone.k0ngk0ng.autofill;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		220000060000000000000006 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = AutoFillExtension/WirePassAutoFill.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 11;
+				DEVELOPMENT_TEAM = "";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AutoFillExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.2.9;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					AuthenticationServices,
+					"-framework",
+					Security,
+					"-framework",
+					LocalAuthentication,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.wirepass.iphone.k0ngk0ng.autofill;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -270,6 +466,15 @@
 			buildConfigurations = (
 				220000030000000000000003,
 				220000040000000000000004,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FF0000030000000000000003 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				220000050000000000000005,
+				220000060000000000000006,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

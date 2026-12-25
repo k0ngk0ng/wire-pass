@@ -12,7 +12,7 @@ members = [
 exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/k0ngk0ng/wire-pass"

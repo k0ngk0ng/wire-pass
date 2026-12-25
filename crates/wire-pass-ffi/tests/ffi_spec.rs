@@ -435,3 +435,79 @@ fn ffi_session_attachments_and_history_restore() {
 
     let _ = consume(wire_pass_session_lock());
 }
+
+#[test]
+fn ffi_autofill_matches_urls_bare_domains_android_packages_and_emits_live_totp() {
+    let _guard = SESSION_TEST_GUARD.lock().unwrap();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("autofill-mobile.kdbx");
+    let c_db = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+    let c_name = CString::new("AutofillMobile").unwrap();
+    let c_pw = CString::new("Mobile-AutoFill-2026!").unwrap();
+
+    let created = consume(wire_pass_session_create_db(
+        c_db.as_ptr(),
+        c_name.as_ptr(),
+        c_pw.as_ptr(),
+        std::ptr::null(),
+        1,
+    ));
+    assert_eq!(created["ok"], true);
+
+    let gh = CString::new(
+        json!({
+            "title": "GitHub",
+            "username": "jason@example.com",
+            "password": "gh-mobile-password",
+            "url": "https://github.com/login",
+            "totp_secret": "JBSWY3DPEHPK3PXP"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        consume(wire_pass_session_save_entry(gh.as_ptr()))["ok"],
+        true
+    );
+
+    let other = CString::new(
+        json!({
+            "title": "Example Bank",
+            "username": "alice",
+            "password": "bank-password",
+            "url": "https://bank.example.org"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        consume(wire_pass_session_save_entry(other.as_ptr()))["ok"],
+        true
+    );
+
+    for query in [
+        "https://github.com/session",
+        "github.com",
+        "login.github.com",
+        "com.github.android",
+        "androidapp://com.github.android",
+    ] {
+        let c_q = CString::new(query).unwrap();
+        let res = consume(wire_pass_session_find_by_origin(c_q.as_ptr()));
+        assert_eq!(res["ok"], true, "query={query}");
+        let items = res["data"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "expected 1 match for query={query}");
+        assert_eq!(items[0]["title"], "GitHub");
+        assert_eq!(items[0]["username"], "jason@example.com");
+        assert_eq!(items[0]["password"], "gh-mobile-password");
+        assert_eq!(items[0]["has_totp"], true);
+        assert_eq!(items[0]["totp"].as_str().unwrap().len(), 6);
+    }
+
+    let c_miss = CString::new("com.unrelated.app").unwrap();
+    let miss = consume(wire_pass_session_find_by_origin(c_miss.as_ptr()));
+    assert_eq!(miss["ok"], true);
+    assert!(miss["data"].as_array().unwrap().is_empty());
+
+    let _ = consume(wire_pass_session_lock());
+}

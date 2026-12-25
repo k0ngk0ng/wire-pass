@@ -144,7 +144,7 @@ jobs:
         run: |
           rm -rf ios-project-bundle
           mkdir -p ios-project-bundle
-          cp -R apps/mobile/ios/WirePass.xcodeproj apps/mobile/ios/Sources apps/mobile/ios/Assets.xcassets apps/mobile/ios/Info.plist apps/mobile/ios/Frameworks ios-project-bundle/
+          cp -R apps/mobile/ios/WirePass.xcodeproj apps/mobile/ios/Sources apps/mobile/ios/AutoFillExtension apps/mobile/ios/Assets.xcassets apps/mobile/ios/Info.plist apps/mobile/ios/WirePass.entitlements apps/mobile/ios/Frameworks ios-project-bundle/
           zip -q -r WirePass-ios-xcodeproj.zip ios-project-bundle
       - uses: actions/upload-artifact@v4
         with:

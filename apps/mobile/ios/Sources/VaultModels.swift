@@ -142,6 +142,17 @@ struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
     let match_snippet: String?
 }
 
+struct AutoFillMatchEntry: Decodable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let username: String
+    let password: String
+    let url: String
+    let group: String
+    let has_totp: Bool?
+    let totp: String?
+}
+
 struct KdbxEntrySecret: Decodable, Identifiable {
     let id: String
     let group: String

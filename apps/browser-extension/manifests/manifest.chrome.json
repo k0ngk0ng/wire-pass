@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WirePass",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Zero-trust origin-scoped autofill extension for WirePass",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs67pd+tnAxOBup80vlJN+hN7p9P1/7Ohh3L0YIDYaD5Zri6P33NhMI5adV7CXZGkq1TAzMW1KhMSrbAdx2hx+yA1xTc8A2ZJK6vF+wtLTVcabJPSSYYqa1LhJa6fBr7f/Q5UY0De5AQ8rXKKDfZ43Ob0kpcY0Ufx2EA2O9hsMbRDaTb55aC6FTV/qkmRju5dxguuNMh1cAzQ4VzJ4/ZzcRsSg82pfXVdnDM3ah7SNhvH7OGy+BQFUP6CeFqTMTWbUy1Xvm5CJaqtRRud+JrpTiBmRoFGNMgcoXwTuF7/djEf8yE+urVIs8scXFuWW0ZGS1nh/fLWEosdQj84xIlo7QIDAQAB",
   "permissions": ["activeTab", "nativeMessaging", "storage"],

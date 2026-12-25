@@ -86,6 +86,11 @@ final class WirePassFfiBridge: @unchecked Sendable {
         return try consume(ptr)
     }
 
+    func findByOrigin(_ origin: String) throws -> [AutoFillMatchEntry] {
+        let ptr = origin.withCString { wire_pass_session_find_by_origin($0) }
+        return try consume(ptr)
+    }
+
     func createGroup(parentId: String?, name: String) throws -> BrowseFolderItem {
         let ptr = withOptionalCString(parentId) { pP in
             name.withCString { nP in

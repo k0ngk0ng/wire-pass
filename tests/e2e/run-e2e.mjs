@@ -1755,6 +1755,45 @@ try {
       headlessInlineOverlayAndFillVerified: headlessVerified
     };
   });
+
+  await scenario('iOS AutoFill Extension & Android AutofillService wiring and zero-INTERNET check', async () => {
+    const iosExtPlist = fs.readFileSync(
+      path.join(ROOT, 'apps', 'mobile', 'ios', 'AutoFillExtension', 'Info.plist'),
+      'utf8'
+    );
+    assert.ok(
+      iosExtPlist.includes('com.apple.authentication-services-credential-provider-ui'),
+      'iOS AutoFill extension point must be declared'
+    );
+    const iosPbx = fs.readFileSync(
+      path.join(ROOT, 'apps', 'mobile', 'ios', 'WirePass.xcodeproj', 'project.pbxproj'),
+      'utf8'
+    );
+    assert.ok(iosPbx.includes('WirePassAutoFill.appex'), 'Xcode project must embed WirePassAutoFill.appex');
+    assert.ok(
+      fs.existsSync(
+        path.join(ROOT, 'apps', 'mobile', 'ios', 'AutoFillExtension', 'CredentialProviderViewController.swift')
+      )
+    );
+
+    const androidManifest = fs.readFileSync(
+      path.join(ROOT, 'apps', 'mobile', 'android', 'app', 'src', 'main', 'AndroidManifest.xml'),
+      'utf8'
+    );
+    assert.ok(androidManifest.includes('WirePassAutofillService'));
+    assert.ok(androidManifest.includes('AutofillAuthActivity'));
+    assert.ok(androidManifest.includes('android.autofill'));
+    assert.ok(!androidManifest.includes('android.permission.INTERNET'), 'offline Android manifest must never declare INTERNET');
+    assert.ok(
+      fs.existsSync(
+        path.join(ROOT, 'apps', 'mobile', 'android', 'app', 'src', 'main', 'res', 'xml', 'autofill_service.xml')
+      )
+    );
+    return {
+      iosAutoFillExtensionVerified: true,
+      androidAutofillServiceAndAuthVerified: true
+    };
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -1780,7 +1819,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.8 E2E Verification Report',
+  '# WirePass v0.2.9 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

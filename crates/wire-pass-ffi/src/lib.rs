@@ -385,6 +385,102 @@ pub extern "C" fn wire_pass_kdbx_list_entries(
     ok_json(json!(list_entries_json(&db)))
 }
 
+fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let rest = with_scheme.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn domains_match_loose(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+}
+
+fn entry_matches_mobile_target(entry: &KdbxEntry, target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if entry.matches_origin(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped_android = lower.strip_prefix("androidapp://").unwrap_or(&lower);
+    let is_web_url = lower.starts_with("http://") || lower.starts_with("https://");
+
+    if let Some(entry_host) = extract_url_host(entry.url()) {
+        if let Some(target_host) = extract_url_host(stripped_android) {
+            if domains_match_loose(&entry_host, &target_host) {
+                return true;
+            }
+        }
+        if !is_web_url && stripped_android.contains('.') {
+            let entry_labels: Vec<&str> = entry_host.split('.').collect();
+            let stop_words = [
+                "com", "org", "net", "io", "co", "app", "android", "mobile", "client", "www", "cn",
+                "jp", "uk", "de", "gov", "edu",
+            ];
+            for token in stripped_android.split('.') {
+                if token.len() < 3 || stop_words.contains(&token) {
+                    continue;
+                }
+                if entry_labels.contains(&token) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if !is_web_url {
+        let entry_url_lower = entry.url().to_ascii_lowercase();
+        if entry_url_lower.contains(stripped_android) {
+            return true;
+        }
+    }
+    false
+}
+
+fn autofill_match_json(entry: &KdbxEntry, group_path: &str) -> Value {
+    let now = now_unix_secs();
+    let totp_secret = entry.totp_secret();
+    let has_totp = totp_secret.is_some();
+    let totp = totp_secret
+        .as_deref()
+        .and_then(|s| generate_totp(s, now, 6, 30, TotpAlgorithm::Sha1).ok());
+    json!({
+        "id": entry.uuid.to_string(),
+        "title": entry.title(),
+        "username": entry.username(),
+        "password": entry.password(),
+        "url": entry.url(),
+        "group": group_path,
+        "has_totp": has_totp,
+        "totp": totp
+    })
+}
+
 #[no_mangle]
 #[allow(unsafe_code)]
 pub extern "C" fn wire_pass_kdbx_find_by_origin(
@@ -415,14 +511,15 @@ pub extern "C" fn wire_pass_kdbx_find_by_origin(
     let matches: Vec<Value> = db
         .all_entries(false)
         .into_iter()
-        .filter(|(entry, _, _)| entry.matches_origin(&origin))
+        .filter(|(entry, _, _)| entry_matches_mobile_target(entry, &origin))
         .map(|(entry, _, group_path)| {
             json!({
                 "id": entry.uuid.to_string(),
                 "title": entry.title(),
                 "username": entry.username(),
                 "url": entry.url(),
-                "group": group_path
+                "group": group_path,
+                "has_totp": entry.totp_secret().is_some()
             })
         })
         .collect();
@@ -859,17 +956,8 @@ pub extern "C" fn wire_pass_session_find_by_origin(origin: *const c_char) -> *mu
         .db
         .all_entries(false)
         .into_iter()
-        .filter(|(entry, _, _)| entry.matches_origin(&origin))
-        .map(|(entry, _, group_path)| {
-            json!({
-                "id": entry.uuid.to_string(),
-                "title": entry.title(),
-                "username": entry.username(),
-                "password": entry.password(),
-                "url": entry.url(),
-                "group": group_path
-            })
-        })
+        .filter(|(entry, _, _)| entry_matches_mobile_target(entry, &origin))
+        .map(|(entry, _, group_path)| autofill_match_json(entry, &group_path))
         .collect();
     ok_json(json!(matches))
 }

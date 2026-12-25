@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -23,6 +24,7 @@ import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.autofill.AutofillManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -696,8 +698,33 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textColor)
         }
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val afm = getSystemService(AutofillManager::class.java)
+        if (afm != null && afm.isAutofillSupported) {
+            val enabled = afm.hasEnabledAutofillServices()
+            header.addView(
+                makeSmallButton(
+                    if (enabled) tr("自动填充已启", "AutoFill On") else tr("开启自动填充", "AutoFill"),
+                    primary = !enabled
+                ) {
+                    if (enabled) {
+                        toast(tr("系统自动填充已开启", "System AutoFill is enabled"))
+                    } else {
+                        runCatching {
+                            startActivity(
+                                Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                            )
+                        }.onFailure {
+                            toast(tr("请在系统设置中启用 WirePass 自动填充", "Enable WirePass AutoFill in system settings"))
+                        }
+                    }
+                },
+                lpWrap(6)
+            )
+        }
         if (activeDbId != null) {
-            header.addView(makeButton(tr("锁定", "Lock")) { lockVault(silent = false) })
+            header.addView(makeButton(tr("锁定", "Lock")) { lockVault(silent = false) }, lpWrap(6))
         }
         val addBtn = makeButton("+", primary = true) {}
         addBtn.setOnClickListener { showAddDatabaseMenu(addBtn) }

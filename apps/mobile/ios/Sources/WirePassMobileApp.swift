@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Combine
 import LocalAuthentication
 import Security
@@ -50,16 +51,12 @@ final class VaultStore: ObservableObject {
     }
 
     private func loadDatabases() {
-        guard let data = UserDefaults.standard.data(forKey: databasesKey),
-              let decoded = try? JSONDecoder().decode([SavedDatabase].self, from: data) else {
-            databases = []
-            return
-        }
-        databases = decoded
+        databases = SharedVaultContainer.loadSavedDatabases()
     }
 
     private func persistDatabases() {
         if let data = try? JSONEncoder().encode(databases) {
+            SharedVaultContainer.defaults.set(data, forKey: databasesKey)
             UserDefaults.standard.set(data, forKey: databasesKey)
         }
     }
@@ -274,6 +271,7 @@ final class VaultStore: ObservableObject {
         }
         keyStore.deleteQuickUnlockKey(databaseId: db.id)
         keyStore.deleteSyncConfig(databaseId: db.id)
+        SharedVaultContainer.removeMirroredFiles(databaseId: db.id)
         try? FileManager.default.removeItem(at: remoteCacheUrl(for: db.id))
         databases.removeAll { $0.id == db.id }
         persistDatabases()
@@ -326,6 +324,8 @@ final class VaultStore: ObservableObject {
     private func persistStaged() throws {
         guard !isReadOnly, let db = activeDatabase else { return }
         let data = try Data(contentsOf: stagedDbUrl)
+        let kfUrl = FileManager.default.fileExists(atPath: stagedKeyUrl.path) ? stagedKeyUrl : nil
+        SharedVaultContainer.mirrorEncryptedDatabase(from: stagedDbUrl, keyfile: kfUrl, databaseId: db.id)
         if db.isRemote {
             try data.write(to: remoteCacheUrl(for: db.id), options: [.atomic, .completeFileProtection])
             return
@@ -454,6 +454,9 @@ final class VaultStore: ObservableObject {
             if let keyB64 = snap.composite_key_b64 {
                 try? keyStore.saveQuickUnlockKey(keyB64, databaseId: database.id)
             }
+            let kfUrl = FileManager.default.fileExists(atPath: stagedKeyUrl.path) ? stagedKeyUrl : nil
+            SharedVaultContainer.mirrorEncryptedDatabase(from: stagedDbUrl, keyfile: kfUrl, databaseId: database.id)
+            AutoFillIdentitySync.sync(entries: snap.entries, databaseId: database.id)
             isReadOnly = readOnly
             activeDatabase = database
             revision += 1
@@ -480,10 +483,13 @@ final class VaultStore: ObservableObject {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 throw NSError(domain: "WirePass", code: 4, userInfo: [NSLocalizedDescriptionKey: L("首次打开请使用主密码", "Enter master password to open for the first time")])
             }
-            _ = try await Task.detached(priority: .userInitiated) {
+            let snap = try await Task.detached(priority: .userInitiated) {
                 try bridge.openWithKey(dbPath: dbPath, compositeKeyB64: keyB64)
             }.value
             bridge.setReadOnly(readOnly)
+            let kfUrl = FileManager.default.fileExists(atPath: stagedKeyUrl.path) ? stagedKeyUrl : nil
+            SharedVaultContainer.mirrorEncryptedDatabase(from: stagedDbUrl, keyfile: kfUrl, databaseId: database.id)
+            AutoFillIdentitySync.sync(entries: snap.entries, databaseId: database.id)
             isReadOnly = readOnly
             activeDatabase = database
             revision += 1
@@ -856,6 +862,8 @@ struct DatabasesView: View {
     @State private var showingCreate = false
     @State private var showingAddRemote = false
     @State private var pendingUnlock: SavedDatabase?
+    @State private var autofillEnabled = false
+    @State private var showingAutofillGuide = false
 
     var body: some View {
         Group {
@@ -873,6 +881,36 @@ struct DatabasesView: View {
                 }
             } else {
                 List {
+                    Section {
+                        Button {
+                            showingAutofillGuide = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: autofillEnabled ? "checkmark.shield.fill" : "key.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(autofillEnabled ? .green : .blue)
+                                    .frame(width: 28)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L("系统密码自动填充", "System Password AutoFill"))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(
+                                        autofillEnabled
+                                            ? L("已开启 · 可在 Safari 与 App 中一键填充", "Enabled · Autofill in Safari & Apps")
+                                            : L("前往系统设置开启 WirePass 自动填充", "Enable WirePass in iOS AutoFill Settings")
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
                     Section {
                         ForEach(store.databases) { db in
                             Button {
@@ -983,6 +1021,36 @@ struct DatabasesView: View {
         }
         .sheet(item: $pendingUnlock) { db in
             UnlockDatabaseSheet(store: store, databaseId: db.id)
+        }
+        .task {
+            let state = await ASCredentialIdentityStore.shared.state()
+            autofillEnabled = state.isEnabled
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task {
+                let state = await ASCredentialIdentityStore.shared.state()
+                autofillEnabled = state.isEnabled
+            }
+        }
+        .alert(L("系统密码自动填充", "System Password AutoFill"), isPresented: $showingAutofillGuide) {
+            if let settingsUrl = URL(string: UIApplication.openSettingsURLString) {
+                Button(L("打开系统设置", "Open Settings")) {
+                    UIApplication.shared.open(settingsUrl)
+                }
+            }
+            Button(L("知道了", "OK"), role: .cancel) {}
+        } message: {
+            Text(
+                autofillEnabled
+                    ? L(
+                        "WirePass 自动填充已开启。打开任意数据库一次后，即可在 Safari 与其他 App 登录页直接自动填充。",
+                        "WirePass AutoFill is enabled. Open a database once to autofill logins across Safari and apps."
+                    )
+                    : L(
+                        "前往「设置 → 通用 → 自动填充与密码」开启 WirePass，即可在 Safari 与 App 中一键填充账号密码。",
+                        "Go to Settings → General → AutoFill & Passwords and enable WirePass to autofill logins across Safari and apps."
+                    )
+            )
         }
     }
 
