@@ -345,6 +345,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (screenMode == ScreenMode.DATABASES) {
+            render()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         if (isFinishing) {
@@ -667,6 +674,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showAutofillGuideDialog(enabled: Boolean) {
+        val title = if (enabled) {
+            tr("系统自动填充已开启", "System AutoFill Active")
+        } else {
+            tr("开启系统自动填充", "Enable System AutoFill")
+        }
+        val message = if (enabled) {
+            tr(
+                "WirePass 已设为系统自动填充服务。\n\n在登录页点击输入框即可弹出填充提示；若使用 Chrome，请在 Chrome「设置 → 自动填充服务」选择「使用其他提供程序自动填充」。",
+                "WirePass is active as your system autofill service.\n\nTap any login field to autofill. In Chrome, go to Settings → Autofill services and choose Autofill using another service."
+            )
+        } else {
+            tr(
+                "系统需要手动授权，请按步骤开启：\n\n1. 点击「前往系统设置」，在「首选服务」或「自动填充服务」中选择 WirePass 并确认。\n2. 若在 Chrome 中使用，请在 Chrome「设置 → 自动填充服务」选择「使用其他提供程序自动填充」。",
+                "Android requires manual confirmation:\n\n1. Tap Open Settings, then select WirePass under Preferred service or Autofill service.\n2. In Chrome, open Settings → Autofill services and choose Autofill using another service."
+            )
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(tr("前往系统设置", "Open Settings")) { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                    )
+                }.onFailure {
+                    runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                        .onFailure {
+                            toast(tr("请在系统设置中启用 WirePass 自动填充", "Enable WirePass AutoFill in system settings"))
+                        }
+                }
+            }
+            .setNegativeButton(if (enabled) tr("知道了", "OK") else tr("取消", "Cancel"), null)
+            .show()
+    }
+
     private fun showAddDatabaseMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
         menu.menu.add(0, 1, 0, tr("打开文件", "Open File"))
@@ -706,19 +751,7 @@ class MainActivity : AppCompatActivity() {
                     if (enabled) tr("自动填充已启", "AutoFill On") else tr("开启自动填充", "AutoFill"),
                     primary = !enabled
                 ) {
-                    if (enabled) {
-                        toast(tr("系统自动填充已开启", "System AutoFill is enabled"))
-                    } else {
-                        runCatching {
-                            startActivity(
-                                Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
-                                    data = Uri.parse("package:$packageName")
-                                }
-                            )
-                        }.onFailure {
-                            toast(tr("请在系统设置中启用 WirePass 自动填充", "Enable WirePass AutoFill in system settings"))
-                        }
-                    }
+                    showAutofillGuideDialog(enabled)
                 },
                 lpWrap(6)
             )
