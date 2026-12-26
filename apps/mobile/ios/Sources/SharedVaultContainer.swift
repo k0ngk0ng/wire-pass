@@ -5,8 +5,20 @@ enum SharedVaultContainer {
     static let appGroupId = "group.com.wirepass.iphone.k0ngk0ng"
     static let databasesKey = "wp_databases_v2"
 
+    static var hasAppGroup: Bool {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupId) != nil
+    }
+
+    static var hasEmbeddedAutoFillExtension: Bool {
+        guard let plugIns = Bundle.main.builtInPlugInsURL else {
+            return false
+        }
+        let extUrl = plugIns.appendingPathComponent("WirePassAutoFill.appex")
+        return FileManager.default.fileExists(atPath: extUrl.path)
+    }
+
     static var defaults: UserDefaults {
-        if let suite = UserDefaults(suiteName: appGroupId) {
+        if hasAppGroup, let suite = UserDefaults(suiteName: appGroupId) {
             if suite.data(forKey: databasesKey) == nil,
                let legacy = UserDefaults.standard.data(forKey: databasesKey) {
                 suite.set(legacy, forKey: databasesKey)

@@ -881,33 +881,35 @@ struct DatabasesView: View {
                 }
             } else {
                 List {
-                    Section {
-                        Button {
-                            showingAutofillGuide = true
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: autofillEnabled ? "checkmark.shield.fill" : "key.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(autofillEnabled ? .green : .blue)
-                                    .frame(width: 28)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(L("系统密码自动填充", "System Password AutoFill"))
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(
-                                        autofillEnabled
-                                            ? L("已开启 · 可在 Safari 与 App 中一键填充", "Enabled · Autofill in Safari & Apps")
-                                            : L("前往系统设置开启 WirePass 自动填充", "Enable WirePass in iOS AutoFill Settings")
-                                    )
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                    if SharedVaultContainer.hasEmbeddedAutoFillExtension {
+                        Section {
+                            Button {
+                                showingAutofillGuide = true
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: autofillEnabled ? "checkmark.shield.fill" : "key.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(autofillEnabled ? .green : .blue)
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(L("系统密码自动填充", "System Password AutoFill"))
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(
+                                            autofillEnabled
+                                                ? L("已开启 · 可在 Safari 与 App 中一键填充", "Enabled · Autofill in Safari & Apps")
+                                                : L("前往系统设置开启 WirePass 自动填充", "Enable WirePass in iOS AutoFill Settings")
+                                        )
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
                                 }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                .padding(.vertical, 2)
                             }
-                            .padding(.vertical, 2)
                         }
                     }
 
