@@ -757,7 +757,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
                         : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
-                      : 'v0.2.9'}
+                      : 'v0.2.10'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -1769,72 +1769,145 @@ export function SettingsPage({
             </div>
 
             {extInstallResult && (
-              <div className="panel-inset">
-                <div className="section-head">
-                  <span className="setting-title">
-                    {t('扩展目录已就绪', 'Extension Folder Ready')}
-                  </span>
-                  <span className="badge ok mono">{extInstallResult.extension_id}</span>
-                </div>
-                <div className="cmd-bar compact">
-                  <code className="mono">{extInstallResult.extension_dir}</code>
-                  <div className="pill-row">
+              <div
+                className="modal-backdrop"
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('安装浏览器扩展', 'Install Browser Extension')}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) {
+                    setExtInstallResult(null);
+                  }
+                }}
+              >
+                <div className="modal-card quick-pick">
+                  <div className="section-head">
+                    <div className="title-with-icon">
+                      <GlobeIcon size={16} />
+                      <h3>
+                        {t(
+                          `安装 ${extInstallResult.browser_name} 扩展`,
+                          `Install ${extInstallResult.browser_name} Extension`
+                        )}
+                      </h3>
+                    </div>
+                    <span className="badge ok">
+                      {t('桥接已启用', 'Bridge Active')}
+                    </span>
+                  </div>
+
+                  {extInstallResult.mode === 'store' ? (
+                    <div className="panel-inset">
+                      <span className="setting-title">
+                        {t('已在浏览器中触发安装', 'Install opened in browser')}
+                      </span>
+                      <span className="entry-sub">
+                        {t(
+                          '请在浏览器弹出的页面中确认「添加扩展」，无需任何手动配置。',
+                          'Confirm adding the extension in your browser window. No manual setup is required.'
+                        )}
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <span className="entry-sub">
+                        {t(
+                          '商店审核上架前，使用客户端内置扩展包本地加载，固定扩展 ID 已自动注册。',
+                          'Using the bundled local extension while store submission is pending. The fixed extension ID is pre-registered.'
+                        )}
+                      </span>
+
+                      <div className="panel-inset">
+                        <span className="setting-title">
+                          {extInstallResult.browser === 'firefox'
+                            ? t('1. 打开 Firefox 调试页', '1. Open Firefox Debugging Page')
+                            : t('1. 打开浏览器扩展页并开启开发者模式', '1. Open Extensions Page & Enable Developer Mode')}
+                        </span>
+                        <div className="cmd-bar compact">
+                          <code className="mono">{extInstallResult.extensions_page_url}</code>
+                          <div className="pill-row">
+                            <button
+                              type="button"
+                              className="btn primary compact-btn"
+                              onClick={() => void onOpenBrowserExtensionsPage(extInstallResult.browser)}
+                            >
+                              {t('打开扩展页', 'Open Page')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost compact-btn"
+                              onClick={() =>
+                                void onCopyText(
+                                  extInstallResult.extensions_page_url,
+                                  t('扩展页地址', 'Extensions page URL')
+                                )
+                              }
+                            >
+                              {t('复制', 'Copy')}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="panel-inset">
+                        <span className="setting-title">
+                          {extInstallResult.browser === 'firefox'
+                            ? t(
+                                '2. 点「临时载入附加组件」并选择目录中的 manifest.json',
+                                '2. Click Load Temporary Add-on & Pick manifest.json'
+                              )
+                            : t(
+                                '2. 将选中的扩展文件夹直接拖进扩展页，或点「加载已解压的扩展程序」',
+                                '2. Drag the highlighted folder into the extensions page, or click Load unpacked'
+                              )}
+                        </span>
+                        <div className="cmd-bar compact">
+                          <code className="mono">{extInstallResult.extension_dir}</code>
+                          <div className="pill-row">
+                            <button
+                              type="button"
+                              className="btn primary compact-btn"
+                              onClick={() =>
+                                void onOpenFolder(
+                                  extInstallResult.browser === 'firefox'
+                                    ? `${extInstallResult.extension_dir}/manifest.json`
+                                    : extInstallResult.extension_dir
+                                )
+                              }
+                            >
+                              {extInstallResult.browser === 'firefox'
+                                ? t('定位 manifest.json', 'Reveal manifest.json')
+                                : t('定位扩展文件夹', 'Reveal Folder')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost compact-btn"
+                              onClick={() =>
+                                void onCopyText(
+                                  extInstallResult.extension_dir,
+                                  t('扩展目录路径', 'Extension folder path')
+                                )
+                              }
+                            >
+                              {t('复制', 'Copy')}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  <div className="section-head">
+                    <span className="entry-sub mono">ID: {extInstallResult.extension_id}</span>
                     <button
                       type="button"
                       className="btn ghost compact-btn"
-                      onClick={() => void onOpenFolder(extInstallResult.extension_dir)}
+                      onClick={() => setExtInstallResult(null)}
                     >
-                      {t('打开目录', 'Open Folder')}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost compact-btn"
-                      onClick={() =>
-                        void onCopyText(
-                          extInstallResult.extension_dir,
-                          t('扩展目录路径', 'Extension folder path')
-                        )
-                      }
-                    >
-                      {t('复制路径', 'Copy Path')}
+                      {t('完成', 'Done')}
                     </button>
                   </div>
                 </div>
-                <div className="cmd-bar compact">
-                  <code className="mono">{extInstallResult.extensions_page_url}</code>
-                  <div className="pill-row">
-                    <button
-                      type="button"
-                      className="btn primary compact-btn"
-                      onClick={() => void onOpenBrowserExtensionsPage(extInstallResult.browser)}
-                    >
-                      {t('打开扩展页', 'Open Extensions Page')}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost compact-btn"
-                      onClick={() =>
-                        void onCopyText(
-                          extInstallResult.extensions_page_url,
-                          t('扩展页地址', 'Extensions page URL')
-                        )
-                      }
-                    >
-                      {t('复制地址', 'Copy URL')}
-                    </button>
-                  </div>
-                </div>
-                <span className="entry-sub">
-                  {extInstallResult.browser === 'firefox'
-                    ? t(
-                        '打开扩展页后点击「临时载入附加组件」，选择上述目录中的 manifest.json 即可生效。',
-                        'Open the extensions page, click Load Temporary Add-on, and select manifest.json inside the folder above.'
-                      )
-                    : t(
-                        '打开扩展页后开启「开发者模式」，点击「加载已解压的扩展程序」并选择上述目录即可生效。',
-                        'Enable Developer Mode on the extensions page, click Load unpacked, and select the folder above.'
-                      )}
-                </span>
               </div>
             )}
 

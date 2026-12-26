@@ -1914,7 +1914,11 @@ function AppContent({
         extensionId: extId ?? null
       });
       setBrowsers(res.browsers);
-      notify(t('已导出扩展目录并开启通信桥接', 'Extension folder exported and native bridge enabled'));
+      if (res.mode === 'store') {
+        notify(t('已在浏览器中打开扩展安装页', 'Opened extension install in browser'));
+      } else {
+        notify(t('通信桥接已就绪，请按弹窗两步加载内置扩展', 'Native bridge ready. Complete the 2 steps to load the bundled extension.'));
+      }
       return res;
     } catch (err) {
       setError(typeof err === 'string' ? err : t('导出浏览器扩展失败', 'Failed to prepare browser extension'));

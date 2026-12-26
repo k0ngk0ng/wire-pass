@@ -359,10 +359,13 @@ export interface BrowserIntegrationStatus {
 }
 
 export interface BrowserExtensionInstallResult {
+  mode: 'store' | 'local_unpacked';
   browser: string;
+  browser_name: string;
   extension_id: string;
   extension_dir: string;
   extensions_page_url: string;
+  store_url: string | null;
   browsers: BrowserIntegrationStatus[];
 }
 

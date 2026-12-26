@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use wire_pass_cli::commands::{parse_cli, run_cli, BUILTIN_SKILL_MD};
 #[cfg(target_os = "windows")]
 use wire_pass_cli::nmh::NMH_HOST_NAME;
-use wire_pass_cli::nmh::{build_nmh_manifest, default_nmh_manifest_path, SUPPORTED_BROWSERS};
+use wire_pass_cli::nmh::{build_nmh_manifest_multi, default_nmh_manifest_path, SUPPORTED_BROWSERS};
 use wire_pass_core::kdbx::save_kdbx4_atomic;
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxKdfParams};
 use wire_pass_core::keyfile::{load_keyfile, write_keyfile_v2};
@@ -41,6 +41,11 @@ static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
 const DAEMON_BIND: &str = "127.0.0.1:47891";
 const DEFAULT_CHROME_EXT_ID: &str = "ebfhgagjkfgagmlbeljhnemameiddeof";
 const DEFAULT_FIREFOX_EXT_ID: &str = "wire-pass@k0ngk0ng.dev";
+const STORE_CHROME_EXT_ID: Option<&str> = None;
+const STORE_CHROME_URL: Option<&str> = None;
+const STORE_EDGE_EXT_ID: Option<&str> = None;
+const STORE_EDGE_URL: Option<&str> = None;
+const STORE_FIREFOX_AMO_URL: Option<&str> = None;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1227,11 +1232,41 @@ fn get_browser_integrations() -> Vec<BrowserIntegrationStatus> {
 
 #[derive(Serialize)]
 struct BrowserExtensionInstallResult {
+    mode: String,
     browser: String,
+    browser_name: String,
     extension_id: String,
     extension_dir: String,
     extensions_page_url: String,
+    store_url: Option<String>,
     browsers: Vec<BrowserIntegrationStatus>,
+}
+
+fn browser_extension_folder_name(browser: &str) -> &'static str {
+    match browser.to_ascii_lowercase().as_str() {
+        "firefox" => "WirePass-Firefox",
+        "edge" => "WirePass-Edge",
+        "safari" => "WirePass-Safari",
+        _ => "WirePass-Chrome",
+    }
+}
+
+fn browser_store_url(browser: &str) -> Option<&'static str> {
+    match browser.to_ascii_lowercase().as_str() {
+        "firefox" => STORE_FIREFOX_AMO_URL,
+        "edge" => STORE_EDGE_URL.or(STORE_CHROME_URL),
+        _ => STORE_CHROME_URL,
+    }
+}
+
+fn resolve_bundled_signed_firefox_xpi(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("browser-extension/signed/wirepass-firefox.xpi"));
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("../../browser-extension/signed/wirepass-firefox.xpi"));
+    candidates.into_iter().find(|p| p.exists())
 }
 
 fn browser_extension_bundle_target(browser: &str) -> &'static str {
@@ -1301,11 +1336,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
+fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(path)
+            .args(["-R", &path.to_string_lossy()])
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -1313,15 +1348,16 @@ fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         Command::new("explorer")
-            .arg(path)
+            .arg(format!("/select,{}", path.to_string_lossy()))
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
     }
     #[cfg(target_os = "linux")]
     {
+        let target = path.parent().unwrap_or(path);
         Command::new("xdg-open")
-            .arg(path)
+            .arg(target)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -1333,66 +1369,43 @@ fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-fn install_browser_extension(
-    app: tauri::AppHandle,
-    browser: String,
-    extension_id: Option<String>,
-) -> Result<BrowserExtensionInstallResult, String> {
-    let target = browser_extension_bundle_target(&browser);
-    let src = resolve_bundled_extension_source(&app, target)?;
-    let dest = config_dir().join("extensions").join(target);
-    if dest.exists() {
-        let _ = fs::remove_dir_all(&dest);
-    }
-    copy_dir_recursive(&src, &dest)?;
-
-    let ext_id = extension_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if browser.eq_ignore_ascii_case("firefox") {
-                DEFAULT_FIREFOX_EXT_ID.to_string()
-            } else {
-                DEFAULT_CHROME_EXT_ID.to_string()
-            }
-        });
-    let browsers = set_browser_integration(browser.clone(), true, Some(ext_id.clone()))?;
-    let _ = open_path_in_file_manager(&dest);
-
-    Ok(BrowserExtensionInstallResult {
-        browser: browser.clone(),
-        extension_id: ext_id,
-        extension_dir: dest.to_string_lossy().into_owned(),
-        extensions_page_url: browser_extensions_page_url(&browser).to_string(),
-        browsers,
-    })
-}
-
-#[tauri::command]
-fn open_folder_in_file_manager(path: String) -> Result<(), String> {
-    let p = PathBuf::from(path);
-    if !p.exists() {
-        return Err(current_locale()
-            .pick("目录不存在", "Folder does not exist")
-            .to_string());
-    }
-    open_path_in_file_manager(&p)
-}
-
-#[tauri::command]
-fn open_browser_extensions_page(browser: String) -> Result<(), String> {
-    let url = browser_extensions_page_url(&browser);
+fn launch_browser_url(browser: &str, url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let app_name = match browser.to_ascii_lowercase().as_str() {
-            "edge" => "Microsoft Edge",
-            "brave" => "Brave Browser",
-            "vivaldi" => "Vivaldi",
-            "firefox" => "Firefox",
-            "chromium" => "Chromium",
-            _ => "Google Chrome",
+        let (app_name, bin_path) = match browser.to_ascii_lowercase().as_str() {
+            "edge" => (
+                "Microsoft Edge",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ),
+            "brave" => (
+                "Brave Browser",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            ),
+            "vivaldi" => (
+                "Vivaldi",
+                "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+            ),
+            "firefox" => (
+                "Firefox",
+                "/Applications/Firefox.app/Contents/MacOS/firefox",
+            ),
+            "chromium" => (
+                "Chromium",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ),
+            _ => (
+                "Google Chrome",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ),
         };
+        if Path::new(bin_path).exists() {
+            Command::new(bin_path)
+                .arg(url)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let _ = Command::new("open").args(["-a", app_name]).spawn();
+            return Ok(());
+        }
         let status = Command::new("open")
             .args(["-a", app_name, url])
             .status()
@@ -1440,9 +1453,96 @@ fn open_browser_extensions_page(browser: String) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = url;
+        let _ = (browser, url);
         Err("unsupported platform".to_string())
     }
+}
+
+#[tauri::command]
+fn install_browser_extension(
+    app: tauri::AppHandle,
+    browser: String,
+    extension_id: Option<String>,
+) -> Result<BrowserExtensionInstallResult, String> {
+    let target = browser_extension_bundle_target(&browser);
+    let src = resolve_bundled_extension_source(&app, target)?;
+    let dest = config_dir()
+        .join("extensions")
+        .join(browser_extension_folder_name(&browser));
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    copy_dir_recursive(&src, &dest)?;
+
+    let ext_id = extension_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if browser.eq_ignore_ascii_case("firefox") {
+                DEFAULT_FIREFOX_EXT_ID.to_string()
+            } else {
+                DEFAULT_CHROME_EXT_ID.to_string()
+            }
+        });
+    let browsers = set_browser_integration(browser.clone(), true, Some(ext_id.clone()))?;
+
+    if browser.eq_ignore_ascii_case("firefox") {
+        if let Some(signed_xpi) = resolve_bundled_signed_firefox_xpi(&app) {
+            let _ = launch_browser_url("firefox", &signed_xpi.to_string_lossy());
+            return Ok(BrowserExtensionInstallResult {
+                mode: "store".to_string(),
+                browser: browser.clone(),
+                browser_name: browser_display_name(&browser).to_string(),
+                extension_id: ext_id,
+                extension_dir: dest.to_string_lossy().into_owned(),
+                extensions_page_url: browser_extensions_page_url(&browser).to_string(),
+                store_url: None,
+                browsers,
+            });
+        }
+    }
+
+    if let Some(store_url) = browser_store_url(&browser) {
+        let _ = launch_browser_url(&browser, store_url);
+        return Ok(BrowserExtensionInstallResult {
+            mode: "store".to_string(),
+            browser: browser.clone(),
+            browser_name: browser_display_name(&browser).to_string(),
+            extension_id: ext_id,
+            extension_dir: dest.to_string_lossy().into_owned(),
+            extensions_page_url: browser_extensions_page_url(&browser).to_string(),
+            store_url: Some(store_url.to_string()),
+            browsers,
+        });
+    }
+
+    Ok(BrowserExtensionInstallResult {
+        mode: "local_unpacked".to_string(),
+        browser: browser.clone(),
+        browser_name: browser_display_name(&browser).to_string(),
+        extension_id: ext_id,
+        extension_dir: dest.to_string_lossy().into_owned(),
+        extensions_page_url: browser_extensions_page_url(&browser).to_string(),
+        store_url: None,
+        browsers,
+    })
+}
+
+#[tauri::command]
+fn open_folder_in_file_manager(path: String) -> Result<(), String> {
+    let p = PathBuf::from(path);
+    if !p.exists() {
+        return Err(current_locale()
+            .pick("目录不存在", "Folder does not exist")
+            .to_string());
+    }
+    reveal_path_in_file_manager(&p)
+}
+
+#[tauri::command]
+fn open_browser_extensions_page(browser: String) -> Result<(), String> {
+    let url = browser_extensions_page_url(&browser);
+    launch_browser_url(&browser, url)
 }
 
 #[tauri::command]
@@ -1462,16 +1562,25 @@ fn set_browser_integration(
     }
 
     let proxy_path = ensure_nmh_wrapper_script()?;
-    let ext_id = extension_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if browser.eq_ignore_ascii_case("firefox") {
-                DEFAULT_FIREFOX_EXT_ID.to_string()
-            } else {
-                DEFAULT_CHROME_EXT_ID.to_string()
+    let mut allowed_ids: Vec<String> = Vec::new();
+    if browser.eq_ignore_ascii_case("firefox") {
+        allowed_ids.push(DEFAULT_FIREFOX_EXT_ID.to_string());
+    } else {
+        allowed_ids.push(DEFAULT_CHROME_EXT_ID.to_string());
+        if let Some(store_id) = STORE_CHROME_EXT_ID {
+            allowed_ids.push(store_id.to_string());
+        }
+        if browser.eq_ignore_ascii_case("edge") {
+            if let Some(edge_id) = STORE_EDGE_EXT_ID {
+                allowed_ids.push(edge_id.to_string());
             }
-        });
-    let manifest = build_nmh_manifest(&browser, &proxy_path, &ext_id)?;
+        }
+    }
+    if let Some(custom) = extension_id.filter(|s| !s.trim().is_empty()) {
+        allowed_ids.push(custom);
+    }
+    let id_refs: Vec<&str> = allowed_ids.iter().map(String::as_str).collect();
+    let manifest = build_nmh_manifest_multi(&browser, &proxy_path, &id_refs)?;
     if let Some(parent) = manifest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

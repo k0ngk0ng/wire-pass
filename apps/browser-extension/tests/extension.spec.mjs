@@ -133,3 +133,22 @@ test('chrome manifest pins deterministic extension public key and icons', async 
   assert.equal(manifest.icons['128'], 'icon-128.png');
   assert.equal(manifest.action.default_icon['32'], 'icon-32.png');
 });
+
+test('store package artifacts exist for Chrome Web Store, Edge Add-ons, and Firefox AMO', () => {
+  const storeDir = path.join(TESTS_DIR, '..', 'dist', 'store-packages');
+  for (const file of [
+    'wirepass-chrome-web-store.zip',
+    'wirepass-edge-addons.zip',
+    'wirepass-firefox-amo.xpi'
+  ]) {
+    const full = path.join(storeDir, file);
+    assert.ok(fs.existsSync(full), `missing store package ${file}`);
+    assert.ok(fs.statSync(full).size > 4000, `store package ${file} unexpectedly small`);
+  }
+  const storeChromeManifest = JSON.parse(
+    fs.readFileSync(path.join(storeDir, 'chrome-manifest.store.json'), 'utf8')
+  );
+  assert.equal(storeChromeManifest.key, undefined);
+  assert.equal(storeChromeManifest.manifest_version, 3);
+  assert.equal(storeChromeManifest.icons['128'], 'icon-128.png');
+});

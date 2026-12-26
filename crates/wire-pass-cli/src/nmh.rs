@@ -189,20 +189,44 @@ pub fn build_nmh_manifest(
     binary_path: &str,
     extension_id: &str,
 ) -> Result<Value, String> {
+    build_nmh_manifest_multi(browser, binary_path, &[extension_id])
+}
+
+pub fn build_nmh_manifest_multi(
+    browser: &str,
+    binary_path: &str,
+    extension_ids: &[&str],
+) -> Result<Value, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for raw in extension_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|existing| existing == trimmed) {
+            ids.push(trimmed.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err("at least one extension id is required".to_string());
+    }
     match browser.to_ascii_lowercase().as_str() {
-        "chrome" | "edge" | "chromium" | "brave" | "vivaldi" => Ok(json!({
-            "name": NMH_HOST_NAME,
-            "description": "WirePass zero-trust browser native messaging bridge",
-            "path": binary_path,
-            "type": "stdio",
-            "allowed_origins": [format!("chrome-extension://{extension_id}/")]
-        })),
+        "chrome" | "edge" | "chromium" | "brave" | "vivaldi" => {
+            let origins: Vec<String> = ids
+                .into_iter()
+                .map(|id| format!("chrome-extension://{id}/"))
+                .collect();
+            Ok(json!({
+                "name": NMH_HOST_NAME,
+                "description": "WirePass zero-trust browser native messaging bridge",
+                "path": binary_path,
+                "type": "stdio",
+                "allowed_origins": origins
+            }))
+        }
         "firefox" => Ok(json!({
             "name": NMH_HOST_NAME,
             "description": "WirePass zero-trust browser native messaging bridge",
             "path": binary_path,
             "type": "stdio",
-            "allowed_extensions": [extension_id]
+            "allowed_extensions": ids
         })),
         other => Err(format!("unsupported browser target: {other}")),
     }

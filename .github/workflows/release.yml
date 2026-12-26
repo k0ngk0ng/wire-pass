@@ -105,12 +105,18 @@ jobs:
           for b in chrome edge firefox safari; do
             (cd apps/browser-extension/dist/$b && zip -r ../../../../wire-pass-ext-$b.zip .)
           done
+          cp apps/browser-extension/dist/store-packages/wirepass-chrome-web-store.zip .
+          cp apps/browser-extension/dist/store-packages/wirepass-edge-addons.zip .
+          cp apps/browser-extension/dist/store-packages/wirepass-firefox-amo.xpi .
           (cd apps/desktop/dist && zip -r ../../../wire-pass-desktop-web.zip .)
       - uses: actions/upload-artifact@v4
         with:
           name: web-and-extensions
           path: |
             wire-pass-ext-*.zip
+            wirepass-chrome-web-store.zip
+            wirepass-edge-addons.zip
+            wirepass-firefox-amo.xpi
             wire-pass-desktop-web.zip
 
   build-ios:
