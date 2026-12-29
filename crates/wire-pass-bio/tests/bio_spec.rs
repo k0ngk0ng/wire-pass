@@ -3,9 +3,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use wire_pass_bio::biokey::{
-    deduplicate_serial_port_names, BioKeyConfig, BioKeyLedColor, BioKeyLedMode, BioKeyProvider,
-    BioKeySession, MockBioKeyTransport, BIOKEY_DEFAULT_ADDRESS, BIOKEY_DEFAULT_BAUD,
-    BIOKEY_DEFAULT_PASSWORD, BIOKEY_USB_PID, BIOKEY_USB_VID,
+    deduplicate_serial_port_names, select_active_biokey_port, BioKeyConfig, BioKeyLedColor,
+    BioKeyLedMode, BioKeyProvider, BioKeySession, MockBioKeyTransport, BIOKEY_DEFAULT_ADDRESS,
+    BIOKEY_DEFAULT_BAUD, BIOKEY_DEFAULT_PASSWORD, BIOKEY_USB_PID, BIOKEY_USB_VID,
 };
 use wire_pass_bio::error::BioError;
 use wire_pass_bio::external_plugin::{SignedChallengeResponse, SignedPluginProvider};
@@ -14,7 +14,9 @@ use wire_pass_bio::fido2::{
     decrypt_hmac_secret_output, encode_ctaphid_packets, parse_cose_p256_public, parse_ctap2_status,
     parse_get_info_cbor, Ctap2MockTransport, Fido2BioProvider, CTAPHID_CBOR, CTAPHID_KEEPALIVE,
 };
-use wire_pass_bio::provider::{BiometricPolicy, TrustBoundary, UnlockChallenge, UnlockProvider};
+use wire_pass_bio::provider::{
+    BiometricPolicy, DeviceTransport, TrustBoundary, UnlockChallenge, UnlockProvider,
+};
 use wire_pass_bio::usb_db::{classify_usb_device, DeviceDriverKind};
 use wire_pass_core::schema::CompartmentId;
 
@@ -46,6 +48,35 @@ fn usb_database_identifies_external_fido2_biokey_cdc_and_raw_readers() {
     assert_eq!(biokey.driver, DeviceDriverKind::BioKeyCdc);
     assert_eq!(biokey.trust_boundary, TrustBoundary::ExternalBiometricGate);
     assert!(biokey.supports_on_chip_enroll);
+    assert_eq!(
+        serde_json::to_value(DeviceDriverKind::BioKeyCdc).unwrap(),
+        serde_json::json!("biokey_cdc")
+    );
+    assert_eq!(
+        serde_json::to_value(DeviceTransport::BioKeyCdc).unwrap(),
+        serde_json::json!("biokey_cdc")
+    );
+
+    assert_eq!(
+        select_active_biokey_port(
+            "/dev/cu.usbmodem3101",
+            &["/dev/cu.usbmodem3101".to_string()],
+            &["/dev/cu.usbmodem9999".to_string()]
+        ),
+        "/dev/cu.usbmodem3101"
+    );
+    assert_eq!(
+        select_active_biokey_port(
+            "/dev/cu.usbmodem3101",
+            &["/dev/cu.usbmodem2101".to_string()],
+            &["/dev/cu.usbmodem2101".to_string()]
+        ),
+        "/dev/cu.usbmodem2101"
+    );
+    assert_eq!(
+        select_active_biokey_port("/dev/cu.usbmodem3101", &[], &[]),
+        "/dev/cu.usbmodem3101"
+    );
 
     assert!(classify_usb_device(0x1a86, 0x7523).is_none());
     assert!(classify_usb_device(0x0403, 0x6001).is_none());

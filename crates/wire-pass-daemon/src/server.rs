@@ -25,8 +25,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use wire_pass_bio::biokey::{
-    BioKeyDeviceInfo, BioKeyEnrollResult, BioKeyLedColor, BioKeyLedMode, BioKeyTransport,
-    SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
+    resolve_biokey_port_for_unlock, BioKeyDeviceInfo, BioKeyEnrollResult, BioKeyLedColor,
+    BioKeyLedMode, BioKeyTransport, SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
 };
 use wire_pass_bio::platform::verify_native_os_biometric;
 use wire_pass_bio::provider::DetectedBiometricDevice;
@@ -1030,7 +1030,7 @@ async fn handle_bio_biokey_unlock(
         let daemon = st.daemon.lock().await;
         daemon.get_biokey_binding(&req.slot_id)
     };
-    let port_path = req
+    let requested_port = req
         .port_path
         .as_deref()
         .map(str::trim)
@@ -1039,6 +1039,16 @@ async fn handle_bio_biokey_unlock(
         .or_else(|| binding.as_ref().map(|b| b.port_path.clone()))
         .or_else(|| req.slot_id.strip_prefix("biokey:").map(str::to_string))
         .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "BioKey port_path unavailable"))?;
+    let port_path = if req
+        .port_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        requested_port
+    } else {
+        resolve_biokey_port_for_unlock(&requested_port)
+    };
     let baud_rate = req
         .baud_rate
         .or_else(|| binding.as_ref().map(|b| b.baud_rate))

@@ -478,6 +478,7 @@ function AppContent({
   const [unlockKeyfile, setUnlockKeyfile] = useState('');
   const [unlockReadOnly, setUnlockReadOnly] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
+  const [unlockingSlotId, setUnlockingSlotId] = useState<string | null>(null);
 
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
   const [bioKeyPort, setBioKeyPort] = useState('');
@@ -486,6 +487,7 @@ function AppContent({
   const [bioKeyBusy, setBioKeyBusy] = useState(false);
   const [bioKeyInfo, setBioKeyInfo] = useState<BioKeyDeviceInfo | null>(null);
   const [bioKeyMsg, setBioKeyMsg] = useState<string | null>(null);
+  const bioKeyAutoProbedRef = useRef<string | null>(null);
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
@@ -502,14 +504,52 @@ function AppContent({
   }, []);
 
   useEffect(() => {
-    if (bioKeyPort.trim()) {
+    const detected = bioDevices.find((d) => d.driver === 'biokey_cdc' && d.path.trim());
+    if (!detected) {
       return;
     }
-    const detected = bioDevices.find((d) => d.driver === 'biokey_cdc' && d.path.trim());
-    if (detected) {
+    if (!bioKeyPort.trim() || !bioDevices.some((d) => d.path === bioKeyPort)) {
       setBioKeyPort(detected.path);
     }
   }, [bioDevices, bioKeyPort]);
+
+  useEffect(() => {
+    if (nav !== 'biometrics') {
+      return;
+    }
+    const port = bioKeyPort.trim();
+    if (!port || bioKeyBusy || bioKeyAutoProbedRef.current === port) {
+      return;
+    }
+    if (!bioDevices.some((d) => d.driver === 'biokey_cdc' && d.path === port)) {
+      return;
+    }
+    bioKeyAutoProbedRef.current = port;
+    let cancelled = false;
+    setBioKeyBusy(true);
+    client
+      .probeBioKey(port, bioKeyBaud)
+      .then((info) => {
+        if (cancelled) {
+          return;
+        }
+        setBioKeyInfo(info);
+        setBioKeyBaud(info.baud_rate);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBioKeyInfo(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setBioKeyBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [nav, bioKeyPort, bioKeyBaud, bioKeyBusy, bioDevices, client]);
 
   useEffect(() => {
     if (!toast) {
@@ -1227,6 +1267,7 @@ function AppContent({
 
   async function handleQuickUnlock(slot: QuickUnlockSlotInfo) {
     setUnlocking(true);
+    setUnlockingSlotId(slot.slot_id);
     setError(null);
     try {
       if (slot.provider === 'biokey') {
@@ -1254,6 +1295,7 @@ function AppContent({
       );
     } finally {
       setUnlocking(false);
+      setUnlockingSlotId(null);
     }
   }
 
@@ -2947,7 +2989,9 @@ function AppContent({
                     >
                       <FingerprintIcon size={16} />
                       <span>
-                        {t(`生物识别快速解锁 · ${slot.label}`, `Biometric Quick Unlock · ${slot.label}`)}
+                        {unlocking && unlockingSlotId === slot.slot_id && slot.provider === 'biokey'
+                          ? t('先抬手，再轻触 BioKey 指纹…', 'Lift, then touch BioKey…')
+                          : t(`生物识别快速解锁 · ${slot.label}`, `Biometric Quick Unlock · ${slot.label}`)}
                       </span>
                     </button>
                   ))}

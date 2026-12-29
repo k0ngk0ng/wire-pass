@@ -857,6 +857,31 @@ pub fn deduplicate_serial_port_names(names: Vec<String>) -> Vec<String> {
     out
 }
 
+pub fn select_active_biokey_port(
+    preferred_port: &str,
+    available_ports: &[String],
+    discovered_biokey_ports: &[String],
+) -> String {
+    if available_ports.iter().any(|p| p == preferred_port) {
+        return preferred_port.to_string();
+    }
+    if let Some(first) = discovered_biokey_ports.first() {
+        return first.clone();
+    }
+    preferred_port.to_string()
+}
+
+pub fn resolve_biokey_port_for_unlock(preferred_port: &str) -> String {
+    let available: Vec<String> = serialport::available_ports()
+        .map(|ports| ports.into_iter().map(|p| p.port_name).collect())
+        .unwrap_or_default();
+    let discovered: Vec<String> = discover_biokey_devices()
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    select_active_biokey_port(preferred_port, &available, &discovered)
+}
+
 pub fn discover_biokey_devices() -> Vec<DetectedBiometricDevice> {
     let mut exact = Vec::new();
     let mut candidates = Vec::new();

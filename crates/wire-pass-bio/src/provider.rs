@@ -17,6 +17,7 @@ pub enum TrustBoundary {
 pub enum DeviceTransport {
     BuiltIn,
     UsbHidFido2,
+    #[serde(rename = "biokey_cdc")]
     BioKeyCdc,
     UsbRawSensor,
     ExternalPlugin,

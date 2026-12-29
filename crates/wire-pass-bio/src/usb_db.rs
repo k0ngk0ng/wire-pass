@@ -8,6 +8,7 @@ pub enum DeviceDriverKind {
     WindowsHello,
     LinuxFprintd,
     Fido2CtapBio,
+    #[serde(rename = "biokey_cdc")]
     BioKeyCdc,
     UsbRawFingerprint,
     SignedExternalPlugin,
