@@ -754,13 +754,20 @@ fn browser_request_unlock_reports_state_audits_and_triggers_desktop_summon_callb
 
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_cb = Arc::clone(&hits);
+    let unlock_hits = Arc::new(AtomicUsize::new(0));
+    let unlock_hits_cb = Arc::clone(&unlock_hits);
     let state = AppState::new(
         Arc::new(tokio::sync::Mutex::new(daemon)),
         Arc::new("test-token".to_string()),
     )
     .with_unlock_callback(move || {
         hits_cb.fetch_add(1, Ordering::SeqCst);
+    })
+    .with_unlocked_callback(move || {
+        unlock_hits_cb.fetch_add(1, Ordering::SeqCst);
     });
     state.notify_unlock_requested();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+    state.notify_unlocked();
+    assert_eq!(unlock_hits.load(Ordering::SeqCst), 1);
 }

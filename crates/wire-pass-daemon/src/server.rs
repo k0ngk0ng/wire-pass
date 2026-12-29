@@ -49,6 +49,7 @@ pub struct AppState {
     pub biokey_active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
     pub biokey_serial_lock: Arc<Mutex<()>>,
     pub on_unlock_requested: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_unlocked: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AppState {
@@ -59,6 +60,7 @@ impl AppState {
             biokey_active_cancel: Arc::new(StdMutex::new(None)),
             biokey_serial_lock: Arc::new(Mutex::new(())),
             on_unlock_requested: None,
+            on_unlocked: None,
         }
     }
 
@@ -70,8 +72,22 @@ impl AppState {
         self
     }
 
+    pub fn with_unlocked_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_unlocked = Some(Arc::new(callback));
+        self
+    }
+
     pub fn notify_unlock_requested(&self) {
         if let Some(cb) = &self.on_unlock_requested {
+            cb();
+        }
+    }
+
+    pub fn notify_unlocked(&self) {
+        if let Some(cb) = &self.on_unlocked {
             cb();
         }
     }
@@ -492,6 +508,7 @@ async fn handle_unlock(
             )
             .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
     }
+    st.notify_unlocked();
     if enable_quick {
         let biokey_port = discover_biokey_devices()
             .into_iter()
@@ -529,11 +546,15 @@ async fn handle_quick_unlock(
     if let Some(h) = req.hardware_secret_hex {
         let hw_bytes =
             hex::decode(&h).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-        let mut daemon = st.daemon.lock().await;
-        daemon
-            .unlock_quick_hardware(&req.slot_id, &hw_bytes, read_only)
-            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
-        return Ok(Json(daemon.status()));
+        let status = {
+            let mut daemon = st.daemon.lock().await;
+            daemon
+                .unlock_quick_hardware(&req.slot_id, &hw_bytes, read_only)
+                .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+            daemon.status()
+        };
+        st.notify_unlocked();
+        return Ok(Json(status));
     }
     let has_slot = {
         let daemon = st.daemon.lock().await;
@@ -548,15 +569,19 @@ async fn handle_quick_unlock(
     let verified = tokio::task::spawn_blocking(|| verify_native_os_biometric("解锁 WirePass"))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut daemon = st.daemon.lock().await;
-    if let Err(err) = verified {
-        daemon.record_audit_denied("biometric", "unlock_quick", &req.slot_id);
-        return Err(err_resp(StatusCode::UNAUTHORIZED, err.to_string()));
-    }
-    daemon
-        .unlock_quick_os_verified(&req.slot_id, read_only, || Ok(()))
-        .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
-    Ok(Json(daemon.status()))
+    let status = {
+        let mut daemon = st.daemon.lock().await;
+        if let Err(err) = verified {
+            daemon.record_audit_denied("biometric", "unlock_quick", &req.slot_id);
+            return Err(err_resp(StatusCode::UNAUTHORIZED, err.to_string()));
+        }
+        daemon
+            .unlock_quick_os_verified(&req.slot_id, read_only, || Ok(()))
+            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        daemon.status()
+    };
+    st.notify_unlocked();
+    Ok(Json(status))
 }
 
 async fn handle_lock(
@@ -798,12 +823,11 @@ async fn handle_browser(
     Json(req): Json<BrowserRequest>,
 ) -> Result<Json<BrowserResponse>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
-    let should_summon = matches!(req, BrowserRequest::RequestUnlock);
     let resp = {
         let mut daemon = st.daemon.lock().await;
         daemon.handle_browser_request(req)
     };
-    if should_summon {
+    if matches!(resp, BrowserResponse::UnlockRequested { ref state } if state == "locked") {
         st.notify_unlock_requested();
     }
     Ok(Json(resp))
@@ -1179,11 +1203,15 @@ async fn handle_bio_biokey_unlock(
             other => err_resp(StatusCode::UNAUTHORIZED, other.to_string()),
         })?;
 
-    let mut daemon = st.daemon.lock().await;
-    daemon
-        .unlock_quick_hardware(&req.slot_id, &secret[..], req.read_only.unwrap_or(false))
-        .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
-    Ok(Json(daemon.status()))
+    let status = {
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .unlock_quick_hardware(&req.slot_id, &secret[..], req.read_only.unwrap_or(false))
+            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        daemon.status()
+    };
+    st.notify_unlocked();
+    Ok(Json(status))
 }
 
 async fn handle_genpass(

@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
@@ -156,6 +156,7 @@ struct EmbeddedDaemonHolder {
     ssh_agent_socket: Option<String>,
     shortcut_conflict: Option<String>,
     daemon: Option<Arc<Mutex<DaemonCore>>>,
+    pending_browser_unlock_since: Option<Instant>,
 }
 
 struct ManagedDesktopState {
@@ -282,6 +283,35 @@ fn focus_main_window(app: &tauri::AppHandle) {
         let _ = win.show();
         let _ = win.set_focus();
     }
+}
+
+fn hide_main_window_and_return_focus(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.hide();
+}
+
+fn mark_pending_browser_unlock(app: &tauri::AppHandle) {
+    if let Ok(mut guard) = app.state::<ManagedDesktopState>().holder.lock() {
+        guard.pending_browser_unlock_since = Some(Instant::now());
+    }
+}
+
+fn clear_pending_browser_unlock(app: &tauri::AppHandle) {
+    if let Ok(mut guard) = app.state::<ManagedDesktopState>().holder.lock() {
+        guard.pending_browser_unlock_since = None;
+    }
+}
+
+fn take_pending_browser_unlock(app: &tauri::AppHandle) -> bool {
+    if let Ok(mut guard) = app.state::<ManagedDesktopState>().holder.lock() {
+        if let Some(since) = guard.pending_browser_unlock_since.take() {
+            return since.elapsed() <= Duration::from_secs(120);
+        }
+    }
+    false
 }
 
 fn dispatch_window_event(app: &tauri::AppHandle, event_name: &str, focus_window: bool) {
@@ -689,14 +719,26 @@ fn start_embedded_daemon(
     let ssh_arc = Arc::clone(&daemon_arc);
     let state_arc = Arc::clone(&daemon_arc);
     let summon_app = app.clone();
-    let app_state = AppState::new(daemon_arc, Arc::new(bearer_token.clone())).with_unlock_callback(
-        move || {
+    let unlocked_app = app.clone();
+    let app_state = AppState::new(daemon_arc, Arc::new(bearer_token.clone()))
+        .with_unlock_callback(move || {
+            mark_pending_browser_unlock(&summon_app);
             let app_for_main = summon_app.clone();
             let _ = summon_app.run_on_main_thread(move || {
                 dispatch_window_event(&app_for_main, "wirepass-summon", true);
             });
-        },
-    );
+        })
+        .with_unlocked_callback(move || {
+            if !take_pending_browser_unlock(&unlocked_app) {
+                return;
+            }
+            let app_for_main = unlocked_app.clone();
+            let _ = unlocked_app.run_on_main_thread(move || {
+                update_tray_lock_icon(&app_for_main, false);
+                hide_main_window_and_return_focus(&app_for_main);
+                dispatch_window_event(&app_for_main, "wirepass-state-changed", false);
+            });
+        });
     let router = build_router(app_state);
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
@@ -2622,18 +2664,30 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .menu(&tray_menu)
         .tooltip(tray_tooltip_text(loc, true))
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray-show" => focus_main_window(app),
-            "tray-quick-pick" => dispatch_window_event(app, "wirepass-summon", true),
+            "tray-show" => {
+                clear_pending_browser_unlock(app);
+                focus_main_window(app);
+            }
+            "tray-quick-pick" => {
+                clear_pending_browser_unlock(app);
+                dispatch_window_event(app, "wirepass-summon", true);
+            }
             "tray-lock-all" => {
+                clear_pending_browser_unlock(app);
                 lock_embedded_daemon_with_options(app, "tray_lock_all", Some(true));
             }
             "tray-lock-keep-ssh" => {
+                clear_pending_browser_unlock(app);
                 lock_embedded_daemon_with_options(app, "tray_lock_keep_ssh", Some(false));
             }
             "tray-ssh-clear" => clear_embedded_daemon_ssh_keys(app),
             "tray-backup" => run_embedded_daemon_backup(app),
-            "tray-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
+            "tray-settings" => {
+                clear_pending_browser_unlock(app);
+                dispatch_window_event(app, "wirepass-open-settings", true);
+            }
             "tray-quit" => {
+                clear_pending_browser_unlock(app);
                 lock_embedded_daemon_sync(app, "tray_quit");
                 app.exit(0);
             }
@@ -2646,6 +2700,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
+                clear_pending_browser_unlock(tray.app_handle());
                 focus_main_window(tray.app_handle());
             }
         });
@@ -2702,6 +2757,7 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
+                        clear_pending_browser_unlock(app);
                         dispatch_window_event(app, "wirepass-summon", true);
                     }
                 })
@@ -2735,6 +2791,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                clear_pending_browser_unlock(window.app_handle());
                 let prefs = load_prefs();
                 if prefs.settings.minimize_to_tray_on_close {
                     api.prevent_close();
@@ -2746,9 +2803,18 @@ fn main() {
             }
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open-settings" => dispatch_window_event(app, "wirepass-open-settings", true),
-            "quick-pick" => dispatch_window_event(app, "wirepass-quick-pick", true),
-            "new-entry" => dispatch_window_event(app, "wirepass-new-entry", true),
+            "open-settings" => {
+                clear_pending_browser_unlock(app);
+                dispatch_window_event(app, "wirepass-open-settings", true);
+            }
+            "quick-pick" => {
+                clear_pending_browser_unlock(app);
+                dispatch_window_event(app, "wirepass-quick-pick", true);
+            }
+            "new-entry" => {
+                clear_pending_browser_unlock(app);
+                dispatch_window_event(app, "wirepass-new-entry", true);
+            }
             "lock-vault-all" => {
                 lock_embedded_daemon_with_options(app, "menu_lock_all", Some(true));
             }

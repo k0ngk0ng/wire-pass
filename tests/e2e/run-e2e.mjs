@@ -1708,6 +1708,7 @@ try {
           </div>
           <script>
             window.__vaultLocked = true;
+            window.__multiMode = false;
             window.__messages = [];
             window.__events = { uInput: 0, uChange: 0, pInput: 0, pChange: 0 };
             document.getElementById('u').addEventListener('input', () => { window.__events.uInput += 1; });
@@ -1728,18 +1729,28 @@ try {
                         candidates: []
                       });
                     } else {
+                      const candidates = [
+                        {
+                          entry_id: 'entry-wd-1',
+                          title: 'WestData',
+                          username: 'chenj65535@gmail.com',
+                          has_totp: false,
+                          requires_biometric: false
+                        }
+                      ];
+                      if (window.__multiMode) {
+                        candidates.push({
+                          entry_id: 'entry-wd-2',
+                          title: 'westdata (jounkshen)',
+                          username: 'jounkshen@hotmail.com',
+                          has_totp: false,
+                          requires_biometric: false
+                        });
+                      }
                       cb && cb({
                         status: 'origin_matches',
                         vault_state: 'warm',
-                        candidates: [
-                          {
-                            entry_id: 'entry-wd-1',
-                            title: 'WestData',
-                            username: 'chenj65535@gmail.com',
-                            has_totp: false,
-                            requires_biometric: false
-                          }
-                        ]
+                        candidates
                       });
                     }
                     return;
@@ -1912,28 +1923,46 @@ try {
           'clicking Unlock WirePass inside Closed Shadow DOM must fire inline_unlock'
         );
 
-        await evalExpr('window.__vaultLocked = false');
-        await waitMs(1300);
-        const afterAutoPoll = await evalExpr('window.__messages');
-        assert.ok(
-          afterAutoPoll.some((m) => m.type === 'inline_query' && m.promptUnlock === false),
-          'locked popover must auto-poll until vault unlocks'
-        );
-
-        const fillPt = await getClosedShadowCenter('wp-item');
-        await trustedClick(fillPt.x, fillPt.y);
-        await waitMs(250);
-        const fillResult = await evalExpr(`({
+        await evalExpr("(() => { window.__vaultLocked = false; window.dispatchEvent(new Event('focus')); })()");
+        await waitMs(450);
+        const autoFillResult = await evalExpr(`({
           u: document.getElementById('u').value,
           p: document.getElementById('p').value,
           events: window.__events,
           fillCalls: window.__messages.filter((m) => m.type === 'inline_fill').length
         })`);
-        assert.equal(fillResult.fillCalls, 1, 'clicking Fill inside Closed Shadow DOM must send inline_fill');
-        assert.equal(fillResult.u, 'chenj65535@gmail.com', 'email input must be autofilled');
-        assert.equal(fillResult.p, 'filled-secret-value', 'password input must be autofilled');
-        assert.ok(fillResult.events.uInput >= 1 && fillResult.events.uChange >= 1);
-        assert.ok(fillResult.events.pInput >= 1 && fillResult.events.pChange >= 1);
+        assert.equal(autoFillResult.fillCalls, 1, 'single-match unlock must automatically continue filling');
+        assert.equal(autoFillResult.u, 'chenj65535@gmail.com', 'email input must auto-fill after unlock');
+        assert.equal(autoFillResult.p, 'filled-secret-value', 'password input must auto-fill after unlock');
+        assert.ok(autoFillResult.events.uInput >= 1 && autoFillResult.events.uChange >= 1);
+        assert.ok(autoFillResult.events.pInput >= 1 && autoFillResult.events.pChange >= 1);
+
+        await evalExpr("(() => { window.__multiMode = false; document.getElementById('u').value = ''; document.getElementById('p').value = ''; })()");
+        await trustedClick(triggerPt.x, triggerPt.y);
+        await waitMs(200);
+        const directSingleFill = await evalExpr(`({
+          u: document.getElementById('u').value,
+          p: document.getElementById('p').value,
+          fillCalls: window.__messages.filter((m) => m.type === 'inline_fill').length
+        })`);
+        assert.equal(directSingleFill.fillCalls, 2, 'single-match unlocked shield click must auto-fill without chooser');
+        assert.equal(directSingleFill.u, 'chenj65535@gmail.com');
+        assert.equal(directSingleFill.p, 'filled-secret-value');
+
+        await evalExpr("(() => { window.__multiMode = true; document.getElementById('u').value = ''; document.getElementById('p').value = ''; })()");
+        await trustedClick(triggerPt.x, triggerPt.y);
+        await waitMs(200);
+        const fillPt = await getClosedShadowCenter('wp-item');
+        await trustedClick(fillPt.x, fillPt.y);
+        await waitMs(250);
+        const manualFillResult = await evalExpr(`({
+          u: document.getElementById('u').value,
+          p: document.getElementById('p').value,
+          fillCalls: window.__messages.filter((m) => m.type === 'inline_fill').length
+        })`);
+        assert.equal(manualFillResult.fillCalls, 3, 'clicking Fill inside Closed Shadow DOM must send inline_fill');
+        assert.equal(manualFillResult.u, 'chenj65535@gmail.com', 'email input must be autofilled on click');
+        assert.equal(manualFillResult.p, 'filled-secret-value', 'password input must be autofilled on click');
 
         await trustedClick(triggerPt.x, triggerPt.y);
         await waitMs(150);
@@ -1946,7 +1975,7 @@ try {
         );
         assert.equal(
           fillCallsAfterOutsideClick,
-          1,
+          3,
           'clicking outside overlay must close popover so subsequent clicks do not fill'
         );
 
@@ -2033,7 +2062,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.15 E2E Verification Report',
+  '# WirePass v0.2.16 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

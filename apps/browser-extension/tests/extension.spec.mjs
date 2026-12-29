@@ -15,6 +15,7 @@ import {
   extractSafeOrigin,
   findLoginInputs,
   isClickInsideOverlayHost,
+  pickPostUnlockFillEntryId,
   resolveLocale
 } from '../dist/lib/core.js';
 
@@ -216,4 +217,43 @@ test('detectAutofillTargets and findLoginInputs handle Chinese SPA email/passwor
   const matched = findLoginInputs(inputs, '__doc__');
   assert.equal(matched.username?.placeholder, '输入邮箱');
   assert.equal(matched.password?.placeholder, '输入密码');
+});
+
+test('pickPostUnlockFillEntryId auto-fills single or preferred non-biometric match and leaves ambiguous lists open', () => {
+  assert.equal(
+    pickPostUnlockFillEntryId([{ entry_id: 'e1', requires_biometric: false }]),
+    'e1'
+  );
+  assert.equal(
+    pickPostUnlockFillEntryId([{ entry_id: 'e1', requires_biometric: true }]),
+    null
+  );
+  assert.equal(
+    pickPostUnlockFillEntryId([
+      { entry_id: 'e1', requires_biometric: false },
+      { entry_id: 'e2', requires_biometric: false }
+    ]),
+    null
+  );
+  assert.equal(
+    pickPostUnlockFillEntryId(
+      [
+        { entry_id: 'e1', requires_biometric: false },
+        { entry_id: 'e2', requires_biometric: false }
+      ],
+      'e2'
+    ),
+    'e2'
+  );
+  assert.equal(
+    pickPostUnlockFillEntryId(
+      [
+        { entry_id: 'e1', requires_biometric: false },
+        { entry_id: 'e2', requires_biometric: true }
+      ],
+      'e2'
+    ),
+    null
+  );
+  assert.equal(pickPostUnlockFillEntryId([]), null);
 });

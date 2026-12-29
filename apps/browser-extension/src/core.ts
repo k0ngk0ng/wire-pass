@@ -173,6 +173,31 @@ export function isClickInsideOverlayHost(
   return target === host || composedPath.includes(host);
 }
 
+export interface AutoFillCandidateLike {
+  entry_id: string;
+  requires_biometric: boolean;
+}
+
+export function pickPostUnlockFillEntryId(
+  candidates: readonly AutoFillCandidateLike[],
+  preferredEntryId?: string | null
+): string | null {
+  if (preferredEntryId) {
+    const preferred = candidates.find((c) => c.entry_id === preferredEntryId);
+    if (preferred && !preferred.requires_biometric) {
+      return preferred.entry_id;
+    }
+    return null;
+  }
+  if (candidates.length === 1) {
+    const only = candidates[0];
+    if (only && !only.requires_biometric) {
+      return only.entry_id;
+    }
+  }
+  return null;
+}
+
 export async function createEphemeralKeyMaterial(): Promise<EphemeralKeyMaterial> {
   const raw = new Uint8Array(32);
   const nonce = new Uint8Array(16);

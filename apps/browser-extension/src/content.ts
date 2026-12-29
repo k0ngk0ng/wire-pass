@@ -7,6 +7,7 @@ import {
   findLoginInputs,
   isClickInsideOverlayHost,
   LoginInputDescriptor,
+  pickPostUnlockFillEntryId,
   resolveLocale
 } from './core';
 
@@ -476,6 +477,9 @@ const attached = new Map<HTMLInputElement, AttachedTrigger>();
 let activeTarget: AttachedTrigger | null = null;
 let scanTimer: number | null = null;
 let unlockPollTimer: number | null = null;
+let unlockFocusListener: (() => void) | null = null;
+let unlockVisibilityListener: (() => void) | null = null;
+let popoverSeq = 0;
 let repositionScheduled = false;
 
 function stopUnlockPolling(): void {
@@ -483,28 +487,101 @@ function stopUnlockPolling(): void {
     window.clearInterval(unlockPollTimer);
     unlockPollTimer = null;
   }
+  if (unlockFocusListener) {
+    window.removeEventListener('focus', unlockFocusListener);
+    unlockFocusListener = null;
+  }
+  if (unlockVisibilityListener) {
+    document.removeEventListener('visibilitychange', unlockVisibilityListener);
+    unlockVisibilityListener = null;
+  }
 }
 
-function startUnlockPolling(target: AttachedTrigger): void {
+async function tryAutoFillOriginResponse(
+  resp: InlineBgResponse,
+  target: AttachedTrigger,
+  preferredEntryId?: string | null
+): Promise<boolean> {
+  if (resp.status !== 'origin_matches') {
+    return false;
+  }
+  const autoEntryId = pickPostUnlockFillEntryId(resp.candidates ?? [], preferredEntryId);
+  if (!autoEntryId) {
+    return false;
+  }
+  const fillRes = await sendBg({ type: 'inline_fill', entryId: autoEntryId });
+  if (fillRes.status === 'fill_credential') {
+    applyFillToPage(fillRes, target.formKey, target.input, target.role);
+    closePopover();
+    return true;
+  }
+  if (fillRes.status === 'locked' && activeTarget === target) {
+    ensurePopoverEl();
+    void sendBg({ type: 'inline_unlock' });
+    renderPopoverContent(fillRes, target);
+    startUnlockPolling(target, autoEntryId);
+    return true;
+  }
+  return false;
+}
+
+function ensurePopoverEl(): HTMLDivElement {
+  const shadow = ensureOverlay();
+  if (!popoverEl) {
+    popoverEl = document.createElement('div');
+    popoverEl.className = 'wp-popover';
+    popoverEl.setAttribute('role', 'dialog');
+    popoverEl.setAttribute('aria-label', copy.buttonAria);
+    popoverEl.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
+    shadow.appendChild(popoverEl);
+  }
+  return popoverEl;
+}
+
+function startUnlockPolling(target: AttachedTrigger, preferredEntryId?: string | null): void {
   stopUnlockPolling();
   let attempts = 0;
-  unlockPollTimer = window.setInterval(() => {
-    if (!popoverEl || activeTarget !== target || attempts >= 30) {
+  let inFlight = false;
+
+  const pollOnce = () => {
+    if (!popoverEl || activeTarget !== target || attempts >= 180) {
       stopUnlockPolling();
       return;
     }
+    if (inFlight) {
+      return;
+    }
+    inFlight = true;
     attempts += 1;
     void sendBg({ type: 'inline_query', promptUnlock: false }).then((resp) => {
+      inFlight = false;
       if (!popoverEl || activeTarget !== target) {
         stopUnlockPolling();
         return;
       }
-      if (resp.status === 'origin_matches') {
-        stopUnlockPolling();
-        renderPopoverContent(resp, target);
+      if (resp.status !== 'origin_matches') {
+        return;
       }
+      stopUnlockPolling();
+      void tryAutoFillOriginResponse(resp, target, preferredEntryId).then((handled) => {
+        if (!handled && popoverEl && activeTarget === target) {
+          renderPopoverContent(resp, target);
+        }
+      });
     });
-  }, 1000);
+  };
+
+  unlockPollTimer = window.setInterval(pollOnce, 350);
+  unlockFocusListener = () => pollOnce();
+  unlockVisibilityListener = () => {
+    if (document.visibilityState === 'visible') {
+      pollOnce();
+    }
+  };
+  window.addEventListener('focus', unlockFocusListener);
+  document.addEventListener('visibilitychange', unlockVisibilityListener);
 }
 
 function ensureOverlay(): ShadowRoot {
@@ -531,6 +608,7 @@ function ensureOverlay(): ShadowRoot {
 }
 
 function closePopover(): void {
+  popoverSeq += 1;
   stopUnlockPolling();
   if (popoverEl) {
     popoverEl.remove();
@@ -691,7 +769,7 @@ function renderPopoverContent(resp: InlineBgResponse | null, target: AttachedTri
             } else if (fillRes.status === 'locked') {
               void sendBg({ type: 'inline_unlock' });
               renderPopoverContent(fillRes, target);
-              startUnlockPolling(target);
+              startUnlockPolling(target, item.entry_id);
             } else {
               renderPopoverContent(fillRes, target);
             }
@@ -778,31 +856,30 @@ function renderPopoverContent(resp: InlineBgResponse | null, target: AttachedTri
 }
 
 async function openPopoverFor(target: AttachedTrigger, promptUnlock = true): Promise<void> {
-  const shadow = ensureOverlay();
+  ensureOverlay();
   stopUnlockPolling();
+  popoverSeq += 1;
+  const currentSeq = popoverSeq;
   if (activeTarget && activeTarget !== target) {
     activeTarget.button.classList.remove('active');
   }
   activeTarget = target;
   target.button.classList.add('active');
 
-  if (!popoverEl) {
-    popoverEl = document.createElement('div');
-    popoverEl.className = 'wp-popover';
-    popoverEl.setAttribute('role', 'dialog');
-    popoverEl.setAttribute('aria-label', copy.buttonAria);
-    popoverEl.addEventListener('mousedown', (ev) => {
-      ev.preventDefault();
-    });
-    shadow.appendChild(popoverEl);
-  }
-  renderPopoverContent(null, target);
   const resp = await sendBg({ type: 'inline_query', promptUnlock });
-  if (activeTarget === target && popoverEl) {
-    renderPopoverContent(resp, target);
-    if (resp.status === 'locked') {
-      startUnlockPolling(target);
-    }
+  if (currentSeq !== popoverSeq || activeTarget !== target) {
+    return;
+  }
+  if (await tryAutoFillOriginResponse(resp, target)) {
+    return;
+  }
+  if (currentSeq !== popoverSeq || activeTarget !== target) {
+    return;
+  }
+  ensurePopoverEl();
+  renderPopoverContent(resp, target);
+  if (resp.status === 'locked') {
+    startUnlockPolling(target);
   }
 }
 
