@@ -665,45 +665,48 @@ fn attachments_and_full_history_inspect_and_restore_respect_read_only() {
 }
 
 #[test]
-fn r503_bind_and_unlock_uses_on_chip_notepad_secret_and_rejects_mismatch() {
-    use wire_pass_bio::usb_serial_moc::{MockMocTransport, R503DeviceInfo};
+fn biokey_bind_and_unlock_uses_sdk_identify_bound_slots_and_notepad_secret() {
+    use wire_pass_bio::biokey::{BioKeyDeviceInfo, MockBioKeyTransport};
 
     let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
     daemon
         .unlock(Some("Master-Kdbx-2026!"), None, false)
         .unwrap();
 
-    let mock_ok = MockMocTransport::matching(2, 150);
+    let mock_ok = MockBioKeyTransport::matching_with_slots(2, 150, vec![1, 2]);
     let info = daemon
-        .bind_r503_with_transport(
-            "/dev/cu.usbserial-r503-test",
-            57_600,
-            "GROW R503 Desk",
-            50,
-            &mock_ok,
-        )
+        .bind_biokey_with_transport("/dev/cu.usbmodem1101", 57_600, "BioKey Desk", 50, &mock_ok)
         .unwrap();
-    assert_eq!(info.slot.provider, "grow_r503");
+    assert_eq!(info.slot.provider, "biokey");
     assert!(info.slot.hardware_bound);
-    let _: R503DeviceInfo = info.device;
+    assert_eq!(info.matched_slot, 2);
+    assert_eq!(info.score, 150);
+    assert_eq!(info.bound_slots, vec![1, 2]);
+    let _: BioKeyDeviceInfo = info.device;
 
     daemon.lock("test");
     assert!(daemon.status().locked);
 
-    let mock_bad = MockMocTransport::no_match();
+    let mock_bad = MockBioKeyTransport::no_match();
     assert!(daemon
-        .unlock_r503_with_transport(&info.slot.slot_id, 50, false, &mock_bad)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 50, false, &mock_bad)
         .is_err());
     assert!(daemon.status().locked);
 
-    let mock_other_device = MockMocTransport::matching(2, 150);
+    let mock_other_device = MockBioKeyTransport::matching_with_slots(2, 150, vec![1, 2]);
     assert!(daemon
-        .unlock_r503_with_transport(&info.slot.slot_id, 50, false, &mock_other_device)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 50, false, &mock_other_device)
+        .is_err());
+    assert!(daemon.status().locked);
+
+    let mock_unbound_slot = mock_ok.clone_with_match(9, 180);
+    assert!(daemon
+        .unlock_biokey_with_transport(&info.slot.slot_id, 50, false, &mock_unbound_slot)
         .is_err());
     assert!(daemon.status().locked);
 
     daemon
-        .unlock_r503_with_transport(&info.slot.slot_id, 50, true, &mock_ok)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 50, true, &mock_ok)
         .unwrap();
     assert!(!daemon.status().locked);
     assert!(daemon.status().read_only);

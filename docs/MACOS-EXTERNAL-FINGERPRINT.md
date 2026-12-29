@@ -9,10 +9,10 @@ macOS `LocalAuthentication` (`LAContext`) only exposes Apple built-in Touch ID a
 - **Compartment Eligibility**: `daily`, `agent`, and `critical`.
 - **Cross-platform**: Plug the same USB key (or via KVM) into Windows, macOS, and Linux identically.
 
-## 2. External USB-Serial Match-on-Chip Capacitive Modules (`ExternalBiometricGate`)
+## 2. BioKey USB CDC Fingerprint Reader (`ExternalBiometricGate`)
 
-- **Supported Hardware**: R503, R307, ZW101, FPM383C, AS608 over CH340 / CP210x / FTDI USB-UART (`/dev/cu.wchusbserial*`, `/dev/cu.usbserial*`, `/dev/cu.SLAB_USBtoUART`).
-- **How it works**: `wire-pass-bio::usb_serial_moc` speaks the binary Match-on-Chip packet protocol (`0xEF01` header + 16-bit checksum). Templates stay inside the sensor's flash memory; verification enforces authorized slot IDs and a minimum confidence threshold before deriving the local unlock token.
+- **Supported Hardware**: BioKey (`BioKey.uf2` USB CDC firmware on RP2040-Zero, prototype VID `0xCAFE` / PID `0xB10D`, `/dev/cu.usbmodem*`, `/dev/ttyACM*`, `COM*`).
+- **How it works**: `wire-pass-bio::biokey` integrates the official BioKey Rust SDK (`biokey-r503` v1.1.0 in `crates/wire-pass-biokey`), using `inventory()` index cross-checking, 6-press `auto_enroll`, finger-lift-verified `identify()`, and hardware-bound Flash Notepad secret (`WPBIOK01`) with bound slot enforcement.
 - **Compartment Eligibility**: `daily` and `agent` by default (`critical` requires explicit `allow_gate_for_critical` opt-in).
 
 ## 3. Apple Built-in Touch ID & External Magic Keyboard with Touch ID (`HardwareCryptoBound`)

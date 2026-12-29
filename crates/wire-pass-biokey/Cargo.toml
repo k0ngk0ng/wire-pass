@@ -1,0 +1,31 @@
+[package]
+name = "biokey-r503"
+version = "1.1.0"
+edition = "2021"
+rust-version = "1.87"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serialport = { version = "4.10.1", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+non_snake_case = "deny"
+non_camel_case_types = "deny"
+non_upper_case_globals = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lib]
+path = "src/lib.rs"

@@ -165,7 +165,7 @@ export interface DetectedBiometricDevice {
   supports_on_chip_enroll: boolean;
 }
 
-export type AuraLedMode =
+export type BioKeyLedMode =
   | 'breathing'
   | 'flashing'
   | 'always_on'
@@ -173,24 +173,31 @@ export type AuraLedMode =
   | 'fade_in'
   | 'fade_out';
 
-export type AuraLedColor = 'red' | 'blue' | 'purple' | 'green' | 'yellow' | 'cyan' | 'white';
+export type BioKeyLedColor = 'red' | 'blue' | 'purple' | 'green' | 'yellow' | 'cyan' | 'white';
 
-export interface R503DeviceInfo {
+export interface BioKeyDeviceInfo {
   port_path: string;
   baud_rate: number;
   system_id: number;
-  library_size: number;
+  capacity: number;
+  slots: number[];
   template_count: number;
   security_level: number;
   packet_size_bytes: number;
   sensor_ok: boolean;
 }
 
-export interface R503BindResult {
+export interface BioKeyEnrollResult {
+  enrolled_slot: number | null;
+  device: BioKeyDeviceInfo;
+}
+
+export interface BioKeyBindResult {
   slot: QuickUnlockSlotInfo;
-  device: R503DeviceInfo;
+  device: BioKeyDeviceInfo;
   matched_slot: number;
-  confidence: number;
+  score: number;
+  bound_slots: number[];
 }
 
 export interface AgentLease {
@@ -687,8 +694,8 @@ export class DaemonClient {
     return this.request<DetectedBiometricDevice[]>('/v1/bio/devices');
   }
 
-  probeR503(portPath: string, baudRate?: number): Promise<R503DeviceInfo> {
-    return this.request<R503DeviceInfo>('/v1/bio/r503/probe', {
+  probeBioKey(portPath: string, baudRate?: number): Promise<BioKeyDeviceInfo> {
+    return this.request<BioKeyDeviceInfo>('/v1/bio/biokey/probe', {
       method: 'POST',
       body: JSON.stringify({
         port_path: portPath,
@@ -697,15 +704,15 @@ export class DaemonClient {
     });
   }
 
-  testR503Led(
+  testBioKeyLed(
     portPath: string,
     baudRate: number | undefined,
-    mode: AuraLedMode,
-    color: AuraLedColor,
+    mode: BioKeyLedMode,
+    color: BioKeyLedColor,
     speed = 0x80,
     count = 2
   ): Promise<void> {
-    return this.request<void>('/v1/bio/r503/led', {
+    return this.request<void>('/v1/bio/biokey/led', {
       method: 'POST',
       body: JSON.stringify({
         port_path: portPath,
@@ -718,12 +725,27 @@ export class DaemonClient {
     });
   }
 
-  enrollR503Finger(
+  enrollBioKeyFinger(
+    portPath: string,
+    baudRate: number | undefined,
+    slotId?: number | null
+  ): Promise<BioKeyEnrollResult> {
+    return this.request<BioKeyEnrollResult>('/v1/bio/biokey/enroll-finger', {
+      method: 'POST',
+      body: JSON.stringify({
+        port_path: portPath,
+        baud_rate: baudRate ?? null,
+        slot_id: slotId ?? null
+      })
+    });
+  }
+
+  deleteBioKeyFinger(
     portPath: string,
     baudRate: number | undefined,
     slotId: number
-  ): Promise<R503DeviceInfo> {
-    return this.request<R503DeviceInfo>('/v1/bio/r503/enroll-finger', {
+  ): Promise<BioKeyDeviceInfo> {
+    return this.request<BioKeyDeviceInfo>('/v1/bio/biokey/delete-finger', {
       method: 'POST',
       body: JSON.stringify({
         port_path: portPath,
@@ -733,23 +755,8 @@ export class DaemonClient {
     });
   }
 
-  deleteR503Finger(
-    portPath: string,
-    baudRate: number | undefined,
-    slotId: number
-  ): Promise<R503DeviceInfo> {
-    return this.request<R503DeviceInfo>('/v1/bio/r503/delete-finger', {
-      method: 'POST',
-      body: JSON.stringify({
-        port_path: portPath,
-        baud_rate: baudRate ?? null,
-        slot_id: slotId
-      })
-    });
-  }
-
-  bindR503(portPath: string, baudRate?: number, label?: string): Promise<R503BindResult> {
-    return this.request<R503BindResult>('/v1/bio/r503/bind', {
+  bindBioKey(portPath: string, baudRate?: number, label?: string): Promise<BioKeyBindResult> {
+    return this.request<BioKeyBindResult>('/v1/bio/biokey/bind', {
       method: 'POST',
       body: JSON.stringify({
         port_path: portPath,
@@ -759,13 +766,13 @@ export class DaemonClient {
     });
   }
 
-  unlockR503(
+  unlockBioKey(
     slotId: string,
     readOnly = false,
     portPath?: string,
     baudRate?: number
   ): Promise<DaemonStatus> {
-    return this.request<DaemonStatus>('/v1/bio/r503/unlock', {
+    return this.request<DaemonStatus>('/v1/bio/biokey/unlock', {
       method: 'POST',
       body: JSON.stringify({
         slot_id: slotId,

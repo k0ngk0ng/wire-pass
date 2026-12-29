@@ -6,6 +6,7 @@ import {
   AuditEvent,
   BackupStatusDto,
   BackupTargetConfig,
+  BioKeyDeviceInfo,
   BrowserExtensionInstallResult,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
@@ -20,7 +21,6 @@ import {
   HistoryItemDto,
   LoadedSshEntryDto,
   QuickUnlockSlotInfo,
-  R503DeviceInfo,
   SyncStatusDto,
   SyncTarget,
   UpdateCheckResult
@@ -176,7 +176,7 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   lease_revoke: ['吊销 AI 租约', 'Revoke AI Lease'],
   quick_enroll: ['启用快速解锁', 'Enable Quick Unlock'],
   quick_clear: ['清除快速解锁', 'Clear Quick Unlock'],
-  r503_bind: ['绑定 R503 指纹', 'Bind R503 Fingerprint'],
+  biokey_bind: ['绑定 BioKey 指纹', 'Bind BioKey Fingerprint'],
   config_update: ['更新安全设置', 'Update Security Settings'],
   ssh_agent_load: ['加载 SSH 密钥', 'Load SSH Keys'],
   ssh_agent_clear: ['清理 SSH 密钥', 'Clear SSH Keys'],
@@ -480,12 +480,12 @@ function AppContent({
   const [unlocking, setUnlocking] = useState(false);
 
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
-  const [r503Port, setR503Port] = useState('');
-  const [r503Baud, setR503Baud] = useState(57600);
-  const [r503Slot, setR503Slot] = useState(0);
-  const [r503Busy, setR503Busy] = useState(false);
-  const [r503Info, setR503Info] = useState<R503DeviceInfo | null>(null);
-  const [r503Msg, setR503Msg] = useState<string | null>(null);
+  const [bioKeyPort, setBioKeyPort] = useState('');
+  const [bioKeyBaud, setBioKeyBaud] = useState(57600);
+  const [bioKeySlotInput, setBioKeySlotInput] = useState('');
+  const [bioKeyBusy, setBioKeyBusy] = useState(false);
+  const [bioKeyInfo, setBioKeyInfo] = useState<BioKeyDeviceInfo | null>(null);
+  const [bioKeyMsg, setBioKeyMsg] = useState<string | null>(null);
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
@@ -502,16 +502,14 @@ function AppContent({
   }, []);
 
   useEffect(() => {
-    if (r503Port.trim()) {
+    if (bioKeyPort.trim()) {
       return;
     }
-    const detected = bioDevices.find(
-      (d) => d.driver === 'usb_serial_match_on_chip' && d.path.trim()
-    );
+    const detected = bioDevices.find((d) => d.driver === 'biokey_cdc' && d.path.trim());
     if (detected) {
-      setR503Port(detected.path);
+      setBioKeyPort(detected.path);
     }
-  }, [bioDevices, r503Port]);
+  }, [bioDevices, bioKeyPort]);
 
   useEffect(() => {
     if (!toast) {
@@ -1231,9 +1229,14 @@ function AppContent({
     setUnlocking(true);
     setError(null);
     try {
-      if (slot.provider === 'grow_r503') {
-        notify(t('请将手指放到 R503 传感器上…', 'Place finger on R503 sensor…'));
-        await client.unlockR503(slot.slot_id, unlockReadOnly);
+      if (slot.provider === 'biokey') {
+        notify(
+          t(
+            '先抬手，再将手指放到 BioKey 传感器上…',
+            'Lift, then place finger on BioKey sensor…'
+          )
+        );
+        await client.unlockBioKey(slot.slot_id, unlockReadOnly);
       } else {
         await client.quickUnlock(slot.slot_id, undefined, unlockReadOnly);
       }
@@ -1254,126 +1257,153 @@ function AppContent({
     }
   }
 
-  async function handleProbeR503() {
-    const port = r503Port.trim();
+  async function handleProbeBioKey() {
+    const port = bioKeyPort.trim();
     if (!port) {
-      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      setBioKeyMsg(t('请先填写串口路径', 'Enter a serial port path first'));
       return;
     }
-    setR503Busy(true);
-    setR503Msg(null);
+    setBioKeyBusy(true);
+    setBioKeyMsg(null);
     try {
-      const info = await client.probeR503(port, r503Baud);
-      setR503Info(info);
-      setR503Baud(info.baud_rate);
-      setR503Msg(
+      const info = await client.probeBioKey(port, bioKeyBaud);
+      setBioKeyInfo(info);
+      setBioKeyBaud(info.baud_rate);
+      const slotSummary = info.slots.length > 0 ? info.slots.map((s) => `#${s}`).join(' ') : '-';
+      setBioKeyMsg(
         t(
-          `已连接 · 模板 ${info.template_count}/${info.library_size} · ${info.baud_rate} bps`,
-          `Connected · Templates ${info.template_count}/${info.library_size} · ${info.baud_rate} bps`
+          `已连接 · 已录 ${info.template_count}/${info.capacity} · 槽位 ${slotSummary}`,
+          `Connected · Enrolled ${info.template_count}/${info.capacity} · Slots ${slotSummary}`
         )
       );
     } catch (err) {
-      setR503Info(null);
-      setR503Msg(err instanceof Error ? err.message : t('R503 检测失败', 'R503 probe failed'));
+      setBioKeyInfo(null);
+      setBioKeyMsg(err instanceof Error ? err.message : t('BioKey 检测失败', 'BioKey probe failed'));
     } finally {
-      setR503Busy(false);
+      setBioKeyBusy(false);
     }
   }
 
-  async function handleTestR503Led() {
-    const port = r503Port.trim();
+  async function handleTestBioKeyLed() {
+    const port = bioKeyPort.trim();
     if (!port) {
-      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      setBioKeyMsg(t('请先填写串口路径', 'Enter a serial port path first'));
       return;
     }
-    setR503Busy(true);
-    setR503Msg(null);
+    setBioKeyBusy(true);
+    setBioKeyMsg(null);
     try {
-      await client.testR503Led(port, r503Baud, 'breathing', 'cyan', 0x60, 2);
-      setR503Msg(t('已触发 R503 环形灯', 'R503 Aura LED ring triggered'));
+      await client.testBioKeyLed(port, bioKeyBaud, 'breathing', 'cyan', 0x60, 2);
+      setBioKeyMsg(t('已触发 BioKey 环形灯', 'BioKey Aura LED ring triggered'));
     } catch (err) {
-      setR503Msg(err instanceof Error ? err.message : t('灯环测试失败', 'Aura LED test failed'));
+      setBioKeyMsg(err instanceof Error ? err.message : t('灯环测试失败', 'Aura LED test failed'));
     } finally {
-      setR503Busy(false);
+      setBioKeyBusy(false);
     }
   }
 
-  async function handleEnrollR503Finger() {
-    const port = r503Port.trim();
+  async function handleEnrollBioKeyFinger() {
+    const port = bioKeyPort.trim();
     if (!port) {
-      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      setBioKeyMsg(t('请先填写串口路径', 'Enter a serial port path first'));
       return;
     }
-    setR503Busy(true);
-    setR503Msg(
+    const rawSlot = bioKeySlotInput.trim();
+    let requestedSlot: number | null = null;
+    if (rawSlot !== '') {
+      const parsed = Number(rawSlot);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 199) {
+        setBioKeyMsg(t('槽位编号须为 0-199 或留空自动分配', 'Slot must be 0-199 or blank for auto'));
+        return;
+      }
+      requestedSlot = parsed;
+    }
+    setBioKeyBusy(true);
+    setBioKeyMsg(
       t(
-        '请按压手指，抬起后再次按压以完成录入…',
-        'Press finger, lift, then press again to complete enrollment…'
+        '请用同一根手指按压 6 次，每次完全抬起…',
+        'Press the same finger 6 times, lifting fully each time…'
       )
     );
     try {
-      const info = await client.enrollR503Finger(port, r503Baud, r503Slot);
-      setR503Info(info);
-      setR503Msg(
+      const res = await client.enrollBioKeyFinger(port, bioKeyBaud, requestedSlot);
+      setBioKeyInfo(res.device);
+      if (res.enrolled_slot !== null) {
+        setBioKeySlotInput(String(res.enrolled_slot));
+      }
+      const slotLabel = res.enrolled_slot !== null ? `#${res.enrolled_slot}` : '';
+      setBioKeyMsg(
         t(
-          `指纹槽位 #${r503Slot} 已录入 · 总模板 ${info.template_count}/${info.library_size}`,
-          `Finger slot #${r503Slot} enrolled · Templates ${info.template_count}/${info.library_size}`
+          `指纹槽位 ${slotLabel} 已录入 · 总模板 ${res.device.template_count}/${res.device.capacity}`,
+          `Finger slot ${slotLabel} enrolled · Templates ${res.device.template_count}/${res.device.capacity}`
         )
       );
     } catch (err) {
-      setR503Msg(err instanceof Error ? err.message : t('指纹录入失败', 'Finger enrollment failed'));
+      setBioKeyMsg(err instanceof Error ? err.message : t('指纹录入失败', 'Finger enrollment failed'));
     } finally {
-      setR503Busy(false);
+      setBioKeyBusy(false);
     }
   }
 
-  async function handleDeleteR503Finger() {
-    const port = r503Port.trim();
+  async function handleDeleteBioKeyFinger() {
+    const port = bioKeyPort.trim();
     if (!port) {
-      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      setBioKeyMsg(t('请先填写串口路径', 'Enter a serial port path first'));
       return;
     }
-    setR503Busy(true);
-    setR503Msg(null);
+    const rawSlot = bioKeySlotInput.trim();
+    const parsed = Number(rawSlot);
+    if (rawSlot === '' || !Number.isInteger(parsed) || parsed < 0 || parsed > 199) {
+      setBioKeyMsg(t('请先选择要删除的指纹槽位编号', 'Select a finger slot to delete first'));
+      return;
+    }
+    setBioKeyBusy(true);
+    setBioKeyMsg(null);
     try {
-      const info = await client.deleteR503Finger(port, r503Baud, r503Slot);
-      setR503Info(info);
-      setR503Msg(
+      const info = await client.deleteBioKeyFinger(port, bioKeyBaud, parsed);
+      setBioKeyInfo(info);
+      setBioKeySlotInput('');
+      setBioKeyMsg(
         t(
-          `已删除槽位 #${r503Slot} · 总模板 ${info.template_count}/${info.library_size}`,
-          `Deleted slot #${r503Slot} · Templates ${info.template_count}/${info.library_size}`
+          `已删除槽位 #${parsed} · 总模板 ${info.template_count}/${info.capacity}`,
+          `Deleted slot #${parsed} · Templates ${info.template_count}/${info.capacity}`
         )
       );
     } catch (err) {
-      setR503Msg(err instanceof Error ? err.message : t('删除指纹失败', 'Delete finger failed'));
+      setBioKeyMsg(err instanceof Error ? err.message : t('删除指纹失败', 'Delete finger failed'));
     } finally {
-      setR503Busy(false);
+      setBioKeyBusy(false);
     }
   }
 
-  async function handleBindR503() {
-    const port = r503Port.trim();
+  async function handleBindBioKey() {
+    const port = bioKeyPort.trim();
     if (!port) {
-      setR503Msg(t('请先填写串口路径', 'Enter a serial port path first'));
+      setBioKeyMsg(t('请先填写串口路径', 'Enter a serial port path first'));
       return;
     }
-    setR503Busy(true);
-    setR503Msg(t('请将已录入的手指放到 R503 传感器上验证绑定…', 'Place an enrolled finger on R503 to bind…'));
+    setBioKeyBusy(true);
+    setBioKeyMsg(
+      t(
+        '先抬手，再将已录手指放到 BioKey 传感器上验证绑定…',
+        'Lift, then place an enrolled finger on BioKey to bind…'
+      )
+    );
     try {
-      const res = await client.bindR503(port, r503Baud, 'GROW R503');
-      setR503Info(res.device);
+      const res = await client.bindBioKey(port, bioKeyBaud, 'BioKey');
+      setBioKeyInfo(res.device);
       await refresh();
-      setR503Msg(
+      setBioKeyMsg(
         t(
-          `绑定完成 · 命中模板 #${res.matched_slot} · 置信度 ${res.confidence}`,
-          `Bound · Matched slot #${res.matched_slot} · Score ${res.confidence}`
+          `绑定完成 · 命中槽位 #${res.matched_slot} · 得分 ${res.score} · 已关联 ${res.bound_slots.length} 个槽位`,
+          `Bound · Matched slot #${res.matched_slot} · Score ${res.score} · Linked ${res.bound_slots.length} slot(s)`
         )
       );
-      notify(t('已绑定 R503 快速解锁', 'R503 quick unlock bound'));
+      notify(t('已绑定 BioKey 快速解锁', 'BioKey quick unlock bound'));
     } catch (err) {
-      setR503Msg(err instanceof Error ? err.message : t('绑定 R503 失败', 'R503 binding failed'));
+      setBioKeyMsg(err instanceof Error ? err.message : t('绑定 BioKey 失败', 'BioKey binding failed'));
     } finally {
-      setR503Busy(false);
+      setBioKeyBusy(false);
     }
   }
 
@@ -2647,28 +2677,28 @@ function AppContent({
               <div className="section-head">
                 <div className="title-with-icon">
                   <FingerprintIcon size={16} />
-                  <h2>{t('GROW R503 串口指纹', 'GROW R503 Serial Fingerprint')}</h2>
+                  <h2>{t('BioKey 指纹', 'BioKey Fingerprint')}</h2>
                 </div>
-                {r503Info && (
-                  <span className={`badge ${r503Info.sensor_ok ? 'ok' : 'danger'}`}>
-                    {r503Info.template_count}/{r503Info.library_size}
+                {bioKeyInfo && (
+                  <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
+                    {bioKeyInfo.template_count}/{bioKeyInfo.capacity}
                   </span>
                 )}
               </div>
 
               <div className="form-grid">
-                {bioDevices.some((d) => d.driver === 'usb_serial_match_on_chip') && (
+                {bioDevices.some((d) => d.driver === 'biokey_cdc') && (
                   <div className="field-group">
                     <span className="field-label">{t('已发现串口', 'Detected Ports')}</span>
                     <div className="chip-row">
                       {bioDevices
-                        .filter((d) => d.driver === 'usb_serial_match_on_chip')
+                        .filter((d) => d.driver === 'biokey_cdc')
                         .map((d) => (
                           <button
                             key={d.id}
                             type="button"
-                            className={`btn compact-btn ${r503Port === d.path ? 'primary' : 'ghost'}`}
-                            onClick={() => setR503Port(d.path)}
+                            className={`btn compact-btn ${bioKeyPort === d.path ? 'primary' : 'ghost'}`}
+                            onClick={() => setBioKeyPort(d.path)}
                           >
                             <span className="mono">{d.path}</span>
                           </button>
@@ -2678,29 +2708,29 @@ function AppContent({
                 )}
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="r503-port-input">
+                  <label className="field-label" htmlFor="biokey-port-input">
                     {t('串口路径', 'Serial Port')}
                   </label>
                   <input
-                    id="r503-port-input"
+                    id="biokey-port-input"
                     className="input mono"
                     type="text"
-                    placeholder="/dev/cu.usbserial-0001 / COM3"
-                    value={r503Port}
-                    onChange={(e) => setR503Port(e.target.value)}
+                    placeholder="/dev/cu.usbmodem1101 / COM5"
+                    value={bioKeyPort}
+                    onChange={(e) => setBioKeyPort(e.target.value)}
                   />
                 </div>
 
                 <div className="input-row">
                   <div className="field-group" style={{ flex: 1 }}>
-                    <label className="field-label" htmlFor="r503-baud-select">
+                    <label className="field-label" htmlFor="biokey-baud-select">
                       {t('波特率', 'Baud Rate')}
                     </label>
                     <select
-                      id="r503-baud-select"
+                      id="biokey-baud-select"
                       className="input mono"
-                      value={r503Baud}
-                      onChange={(e) => setR503Baud(Number(e.target.value))}
+                      value={bioKeyBaud}
+                      onChange={(e) => setBioKeyBaud(Number(e.target.value))}
                     >
                       <option value={57600}>57600</option>
                       <option value={115200}>115200</option>
@@ -2709,80 +2739,104 @@ function AppContent({
                   </div>
 
                   <div className="field-group" style={{ width: '110px' }}>
-                    <label className="field-label" htmlFor="r503-slot-input">
+                    <label className="field-label" htmlFor="biokey-slot-input">
                       {t('指纹槽位', 'Finger Slot')}
                     </label>
                     <input
-                      id="r503-slot-input"
+                      id="biokey-slot-input"
                       className="input mono"
                       type="number"
                       min={0}
-                      max={r503Info ? Math.max(0, r503Info.library_size - 1) : 199}
-                      value={r503Slot}
-                      onChange={(e) => setR503Slot(Math.max(0, Number(e.target.value) || 0))}
+                      max={bioKeyInfo ? Math.max(0, bioKeyInfo.capacity - 1) : 199}
+                      placeholder={t('自动', 'Auto')}
+                      value={bioKeySlotInput}
+                      onChange={(e) => setBioKeySlotInput(e.target.value)}
                     />
                   </div>
                 </div>
+
+                {bioKeyInfo && bioKeyInfo.slots.length > 0 && (
+                  <div className="field-group">
+                    <span className="field-label">{t('已录槽位', 'Enrolled Slots')}</span>
+                    <div className="chip-row">
+                      {bioKeyInfo.slots.map((slot) => (
+                        <button
+                          key={slot}
+                          type="button"
+                          className={`btn compact-btn ${bioKeySlotInput === String(slot) ? 'primary' : 'ghost'}`}
+                          onClick={() => setBioKeySlotInput(String(slot))}
+                        >
+                          <span className="mono">#{slot}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="chip-row">
                   <button
                     type="button"
                     className="btn ghost compact-btn"
-                    disabled={r503Busy}
-                    onClick={() => void handleProbeR503()}
+                    disabled={bioKeyBusy}
+                    onClick={() => void handleProbeBioKey()}
                   >
                     {t('检测连接', 'Probe')}
                   </button>
                   <button
                     type="button"
                     className="btn ghost compact-btn"
-                    disabled={r503Busy}
-                    onClick={() => void handleTestR503Led()}
+                    disabled={bioKeyBusy}
+                    onClick={() => void handleTestBioKeyLed()}
                   >
                     {t('测试灯环', 'Test LED')}
                   </button>
                   <button
                     type="button"
                     className="btn ghost compact-btn"
-                    disabled={r503Busy}
-                    onClick={() => void handleEnrollR503Finger()}
+                    disabled={bioKeyBusy}
+                    onClick={() => void handleEnrollBioKeyFinger()}
                   >
                     {t('录入指纹', 'Enroll Finger')}
                   </button>
                   <button
                     type="button"
                     className="btn danger-ghost compact-btn"
-                    disabled={r503Busy}
-                    onClick={() => void handleDeleteR503Finger()}
+                    disabled={bioKeyBusy || bioKeySlotInput.trim() === ''}
+                    onClick={() => void handleDeleteBioKeyFinger()}
                   >
                     {t('删除槽位', 'Delete Slot')}
                   </button>
                   <button
                     type="button"
                     className="btn primary compact-btn"
-                    disabled={r503Busy || !status || status.locked}
-                    onClick={() => void handleBindR503()}
+                    disabled={
+                      bioKeyBusy ||
+                      !status ||
+                      status.locked ||
+                      (bioKeyInfo !== null && bioKeyInfo.template_count === 0)
+                    }
+                    onClick={() => void handleBindBioKey()}
                   >
                     {t('绑定快速解锁', 'Bind Quick Unlock')}
                   </button>
                 </div>
 
-                {r503Info && (
+                {bioKeyInfo && (
                   <div className="device-card">
                     <div className="entry-text">
-                      <span className="entry-title mono">{r503Info.port_path}</span>
+                      <span className="entry-title mono">{bioKeyInfo.port_path}</span>
                       <span className="entry-sub mono">
-                        {r503Info.baud_rate} bps · Sec {r503Info.security_level} · Pkt{' '}
-                        {r503Info.packet_size_bytes}B
+                        {bioKeyInfo.baud_rate} bps · Sec {bioKeyInfo.security_level} · Pkt{' '}
+                        {bioKeyInfo.packet_size_bytes}B
                       </span>
                     </div>
-                    <span className={`badge ${r503Info.sensor_ok ? 'ok' : 'danger'}`}>
-                      {r503Info.sensor_ok ? t('传感器正常', 'Sensor OK') : t('传感器异常', 'Sensor Error')}
+                    <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
+                      {bioKeyInfo.sensor_ok ? t('传感器正常', 'Sensor OK') : t('传感器异常', 'Sensor Error')}
                     </span>
                   </div>
                 )}
 
-                {r503Msg && <div className="empty-box">{r503Msg}</div>}
+                {bioKeyMsg && <div className="empty-box">{bioKeyMsg}</div>}
               </div>
             </div>
 

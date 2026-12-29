@@ -160,14 +160,14 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum BioCommand {
     List,
-    R503 {
+    Biokey {
         #[command(subcommand)]
-        action: R503Command,
+        action: BiokeyCommand,
     },
 }
 
 #[derive(Debug, Subcommand)]
-pub enum R503Command {
+pub enum BiokeyCommand {
     Probe {
         port: String,
         #[arg(long, default_value_t = 57600)]
@@ -179,7 +179,7 @@ pub enum R503Command {
         baud: u32,
         #[arg(long, default_value = "breathing")]
         mode: String,
-        #[arg(long, default_value = "blue")]
+        #[arg(long, default_value = "cyan")]
         color: String,
         #[arg(long, default_value_t = 128)]
         speed: u8,
@@ -190,8 +190,8 @@ pub enum R503Command {
         port: String,
         #[arg(long, default_value_t = 57600)]
         baud: u32,
-        #[arg(long, default_value_t = 0)]
-        slot: u16,
+        #[arg(long)]
+        slot: Option<u8>,
     },
     Delete {
         port: String,
@@ -204,7 +204,7 @@ pub enum R503Command {
         port: String,
         #[arg(long, default_value_t = 57600)]
         baud: u32,
-        #[arg(long, default_value = "GROW R503")]
+        #[arg(long, default_value = "BioKey")]
         label: String,
     },
     Unlock {
@@ -382,6 +382,10 @@ fn parse_kv_pairs(items: &[String], sep: char) -> Result<Vec<(String, String)>, 
     Ok(out)
 }
 
+pub fn is_biokey_quick_slot(slot_id: &str, provider: Option<&str>) -> bool {
+    provider == Some("biokey") || slot_id.starts_with("biokey:")
+}
+
 pub fn parse_cli() -> Cli {
     Cli::parse()
 }
@@ -461,32 +465,55 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                 )
                 .await?
             } else {
-                let target_slot = match slot_id {
-                    Some(id) => id,
+                let (target_slot, target_provider) = match slot_id {
+                    Some(id) => (id, None),
                     None => {
                         let st = daemon_get(&daemon_url, &token, "/v1/status").await?;
-                        st.get("quick_unlock_slots")
+                        let first = st
+                            .get("quick_unlock_slots")
                             .and_then(Value::as_array)
                             .and_then(|arr| arr.first())
-                            .and_then(|s| s.get("slot_id"))
-                            .and_then(Value::as_str)
                             .ok_or_else(|| {
                                 "no quick unlock slot enrolled; unlock once in WirePass desktop app first"
                                     .to_string()
-                            })?
-                            .to_string()
+                            })?;
+                        let id = first
+                            .get("slot_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "missing quick unlock slot_id".to_string())?
+                            .to_string();
+                        let provider = first
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        (id, provider)
                     }
                 };
-                daemon_post(
-                    &daemon_url,
-                    &token,
-                    "/v1/unlock/quick",
-                    json!({
-                        "slot_id": target_slot,
-                        "hardware_secret_hex": hardware_secret_hex
-                    }),
-                )
-                .await?
+                if hardware_secret_hex.is_none()
+                    && is_biokey_quick_slot(&target_slot, target_provider.as_deref())
+                {
+                    daemon_post(
+                        &daemon_url,
+                        &token,
+                        "/v1/bio/biokey/unlock",
+                        json!({
+                            "slot_id": target_slot,
+                            "read_only": false
+                        }),
+                    )
+                    .await?
+                } else {
+                    daemon_post(
+                        &daemon_url,
+                        &token,
+                        "/v1/unlock/quick",
+                        json!({
+                            "slot_id": target_slot,
+                            "hardware_secret_hex": hardware_secret_hex
+                        }),
+                    )
+                    .await?
+                }
             };
             println!(
                 "{}",
@@ -888,20 +915,20 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                     );
                     Ok(())
                 }
-                BioCommand::R503 { action } => {
+                BioCommand::Biokey { action } => {
                     let token = read_token(cli.token_file.as_ref())?;
                     let res =
                         match action {
-                            R503Command::Probe { port, baud } => {
+                            BiokeyCommand::Probe { port, baud } => {
                                 daemon_post(
                                     &daemon_url,
                                     &token,
-                                    "/v1/bio/r503/probe",
+                                    "/v1/bio/biokey/probe",
                                     json!({ "port_path": port, "baud_rate": baud }),
                                 )
                                 .await?
                             }
-                            R503Command::Led {
+                            BiokeyCommand::Led {
                                 port,
                                 baud,
                                 mode,
@@ -912,7 +939,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                                 daemon_post(
                                     &daemon_url,
                                     &token,
-                                    "/v1/bio/r503/led",
+                                    "/v1/bio/biokey/led",
                                     json!({
                                         "port_path": port,
                                         "baud_rate": baud,
@@ -924,30 +951,30 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                                 )
                                 .await?
                             }
-                            R503Command::Enroll { port, baud, slot } => daemon_post(
+                            BiokeyCommand::Enroll { port, baud, slot } => daemon_post(
                                 &daemon_url,
                                 &token,
-                                "/v1/bio/r503/enroll-finger",
+                                "/v1/bio/biokey/enroll-finger",
                                 json!({ "port_path": port, "baud_rate": baud, "slot_id": slot }),
                             )
                             .await?,
-                            R503Command::Delete { port, baud, slot } => daemon_post(
+                            BiokeyCommand::Delete { port, baud, slot } => daemon_post(
                                 &daemon_url,
                                 &token,
-                                "/v1/bio/r503/delete-finger",
+                                "/v1/bio/biokey/delete-finger",
                                 json!({ "port_path": port, "baud_rate": baud, "slot_id": slot }),
                             )
                             .await?,
-                            R503Command::Bind { port, baud, label } => {
+                            BiokeyCommand::Bind { port, baud, label } => {
                                 daemon_post(
                                     &daemon_url,
                                     &token,
-                                    "/v1/bio/r503/bind",
+                                    "/v1/bio/biokey/bind",
                                     json!({ "port_path": port, "baud_rate": baud, "label": label }),
                                 )
                                 .await?
                             }
-                            R503Command::Unlock {
+                            BiokeyCommand::Unlock {
                                 slot_id,
                                 port,
                                 baud,
@@ -956,7 +983,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                                 daemon_post(
                                     &daemon_url,
                                     &token,
-                                    "/v1/bio/r503/unlock",
+                                    "/v1/bio/biokey/unlock",
                                     json!({
                                         "slot_id": slot_id,
                                         "port_path": port,

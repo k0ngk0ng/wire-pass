@@ -3,7 +3,9 @@
 use clap::Parser;
 use serde_json::json;
 use std::io::Cursor;
-use wire_pass_cli::commands::{Cli, Commands, BUILTIN_SKILL_MD};
+use wire_pass_cli::commands::{
+    is_biokey_quick_slot, BioCommand, BiokeyCommand, Cli, Commands, BUILTIN_SKILL_MD,
+};
 use wire_pass_cli::nmh::{
     build_nmh_manifest, build_nmh_manifest_multi, decode_native_message, default_nmh_manifest_path,
     encode_native_message, SUPPORTED_BROWSERS,
@@ -82,4 +84,47 @@ fn nmh_manifest_multi_registers_both_local_and_store_extension_ids() {
     )
     .unwrap();
     assert_eq!(ff["allowed_extensions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cli_exposes_biokey_subcommands_and_removes_deprecated_r503() {
+    let probe = Cli::try_parse_from(["wirepass", "bio", "biokey", "probe", "/dev/cu.usbmodem1101"])
+        .unwrap();
+    assert!(matches!(
+        probe.command,
+        Commands::Bio {
+            action: BioCommand::Biokey {
+                action: BiokeyCommand::Probe { .. }
+            }
+        }
+    ));
+
+    let enroll_auto = Cli::try_parse_from([
+        "wirepass",
+        "bio",
+        "biokey",
+        "enroll",
+        "/dev/cu.usbmodem1101",
+    ])
+    .unwrap();
+    assert!(matches!(
+        enroll_auto.command,
+        Commands::Bio {
+            action: BioCommand::Biokey {
+                action: BiokeyCommand::Enroll { slot: None, .. }
+            }
+        }
+    ));
+
+    assert!(
+        Cli::try_parse_from(["wirepass", "bio", "r503", "probe", "/dev/cu.usbserial-0001",])
+            .is_err()
+    );
+
+    assert!(is_biokey_quick_slot("biokey:/dev/cu.usbmodem1101", None));
+    assert!(is_biokey_quick_slot("custom-slot", Some("biokey")));
+    assert!(!is_biokey_quick_slot(
+        "macos-touchid",
+        Some("macos_touch_id")
+    ));
 }

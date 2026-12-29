@@ -1,4 +1,12 @@
+use biokey_r503::frame;
 use ed25519_dalek::{Signer, SigningKey};
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{self, Read, Write};
+use wire_pass_bio::biokey::{
+    deduplicate_serial_port_names, BioKeyConfig, BioKeyLedColor, BioKeyLedMode, BioKeyProvider,
+    BioKeySession, MockBioKeyTransport, BIOKEY_DEFAULT_ADDRESS, BIOKEY_DEFAULT_BAUD,
+    BIOKEY_DEFAULT_PASSWORD, BIOKEY_USB_PID, BIOKEY_USB_VID,
+};
 use wire_pass_bio::error::BioError;
 use wire_pass_bio::external_plugin::{SignedChallengeResponse, SignedPluginProvider};
 use wire_pass_bio::fido2::{
@@ -8,10 +16,6 @@ use wire_pass_bio::fido2::{
 };
 use wire_pass_bio::provider::{BiometricPolicy, TrustBoundary, UnlockChallenge, UnlockProvider};
 use wire_pass_bio::usb_db::{classify_usb_device, DeviceDriverKind};
-use wire_pass_bio::usb_serial_moc::{
-    build_moc_packet, parse_moc_packet, MocConfig, MockMocTransport, UsbSerialMocProvider,
-    MOC_ACK_OK, MOC_PID_ACK, MOC_PID_COMMAND,
-};
 use wire_pass_core::schema::CompartmentId;
 
 fn sample_challenge(compartment: CompartmentId) -> UnlockChallenge {
@@ -27,7 +31,7 @@ fn sample_challenge(compartment: CompartmentId) -> UnlockChallenge {
 }
 
 #[test]
-fn usb_database_identifies_external_fido2_and_usb_fingerprint_readers() {
+fn usb_database_identifies_external_fido2_biokey_cdc_and_raw_readers() {
     let yubi_bio = classify_usb_device(0x1050, 0x0407).unwrap();
     assert_eq!(yubi_bio.driver, DeviceDriverKind::Fido2CtapBio);
     assert_eq!(yubi_bio.trust_boundary, TrustBoundary::HardwareCryptoBound);
@@ -38,13 +42,13 @@ fn usb_database_identifies_external_fido2_and_usb_fingerprint_readers() {
     let goodix = classify_usb_device(0x27c6, 0x538d).unwrap();
     assert_eq!(goodix.driver, DeviceDriverKind::UsbRawFingerprint);
 
-    let ch340_moc = classify_usb_device(0x1a86, 0x7523).unwrap();
-    assert_eq!(ch340_moc.driver, DeviceDriverKind::UsbSerialMatchOnChip);
-    assert_eq!(
-        ch340_moc.trust_boundary,
-        TrustBoundary::ExternalBiometricGate
-    );
+    let biokey = classify_usb_device(BIOKEY_USB_VID, BIOKEY_USB_PID).unwrap();
+    assert_eq!(biokey.driver, DeviceDriverKind::BioKeyCdc);
+    assert_eq!(biokey.trust_boundary, TrustBoundary::ExternalBiometricGate);
+    assert!(biokey.supports_on_chip_enroll);
 
+    assert!(classify_usb_device(0x1a86, 0x7523).is_none());
+    assert!(classify_usb_device(0x0403, 0x6001).is_none());
     assert!(classify_usb_device(0xFFFF, 0xFFFF).is_none());
 }
 
@@ -106,65 +110,45 @@ fn fido2_bio_provider_derives_deterministic_hmac_secret_and_handles_rejection() 
 }
 
 #[test]
-fn usb_serial_moc_packet_checksum_and_matching_policy() {
-    let pkt = build_moc_packet(0xFFFF_FFFF, MOC_PID_COMMAND, &[0x01]).unwrap();
-    let parsed = parse_moc_packet(&pkt).unwrap();
-    assert_eq!(parsed.pid, MOC_PID_COMMAND);
-    assert_eq!(parsed.payload, vec![0x01]);
-
-    let mut bad_checksum = pkt.clone();
-    if let Some(last) = bad_checksum.last_mut() {
-        *last ^= 0x01;
-    }
-    assert!(matches!(
-        parse_moc_packet(&bad_checksum),
-        Err(BioError::ProtocolError(_))
-    ));
-
-    let ack = build_moc_packet(
-        0xFFFF_FFFF,
-        MOC_PID_ACK,
-        &[MOC_ACK_OK, 0x00, 0x03, 0x00, 0x78],
-    )
-    .unwrap();
-    let parsed_ack = parse_moc_packet(&ack).unwrap();
-    assert_eq!(parsed_ack.payload[0], MOC_ACK_OK);
-
-    let config = MocConfig {
-        port_path: "/dev/cu.wchusbserial-mock".to_string(),
+fn biokey_provider_enforces_allowed_slots_score_and_lifecycle() {
+    let config = BioKeyConfig {
+        port_path: "/dev/cu.usbmodem1101".to_string(),
         device_secret: [0x77u8; 32],
         allowed_slots: vec![3],
-        min_confidence: 60,
+        min_score: 60,
     };
 
-    let ok_transport = MockMocTransport::matching(3, 120);
-    let provider = UsbSerialMocProvider::with_transport(config.clone(), ok_transport);
+    let ok_transport = MockBioKeyTransport::matching(3, 120);
+    let provider = BioKeyProvider::with_transport(config.clone(), ok_transport);
     let assertion = provider
         .authenticate(&sample_challenge(CompartmentId::Daily))
         .unwrap();
     assert_eq!(assertion.verified_slot, Some(3));
     assert_eq!(assertion.confidence, Some(120));
     assert_eq!(assertion.secret_material.len(), 32);
+    assert!(provider.enroll_slot(Some(1)).is_ok());
+    assert!(provider.delete_slot(1).is_ok());
 
-    let low_conf =
-        UsbSerialMocProvider::with_transport(config.clone(), MockMocTransport::matching(3, 30));
+    let low_score =
+        BioKeyProvider::with_transport(config.clone(), MockBioKeyTransport::matching(3, 30));
     assert!(matches!(
-        low_conf.authenticate(&sample_challenge(CompartmentId::Daily)),
+        low_score.authenticate(&sample_challenge(CompartmentId::Daily)),
         Err(BioError::VerificationFailed(_))
     ));
 
     let wrong_slot =
-        UsbSerialMocProvider::with_transport(config.clone(), MockMocTransport::matching(9, 150));
+        BioKeyProvider::with_transport(config.clone(), MockBioKeyTransport::matching(9, 150));
     assert!(matches!(
         wrong_slot.authenticate(&sample_challenge(CompartmentId::Daily)),
         Err(BioError::VerificationFailed(_))
     ));
 
-    let no_match = UsbSerialMocProvider::with_transport(config, MockMocTransport::no_match());
+    let no_match = BioKeyProvider::with_transport(config, MockBioKeyTransport::no_match());
     assert!(matches!(
         no_match.authenticate(&sample_challenge(CompartmentId::Daily)),
         Err(BioError::VerificationFailed(_))
     ));
+    assert!(no_match.enroll_slot(Some(1)).is_err());
 }
 
 #[test]
@@ -218,19 +202,19 @@ fn signed_external_plugin_blocks_forged_expired_and_replayed_assertions() {
     ));
 
     let wrong_key = SigningKey::from_bytes(&[0x44u8; 32]);
-    let forged_msg = SignedPluginProvider::canonical_message(&chg, now_ms, "nonce-3");
-    let forged_sig = wrong_key.sign(forged_msg.as_bytes());
-    let forged_resp = SignedChallengeResponse {
+    let forged_msg = SignedChallengeResponse {
         challenge_id: chg.challenge_id.clone(),
         nonce: "nonce-3".to_string(),
         timestamp_ms: now_ms,
         signature_b64: base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
-            forged_sig.to_bytes(),
+            wrong_key
+                .sign(SignedPluginProvider::canonical_message(&chg, now_ms, "nonce-3").as_bytes())
+                .to_bytes(),
         ),
     };
     assert!(matches!(
-        provider.verify_response(&chg, &forged_resp),
+        provider.verify_response(&chg, &forged_msg),
         Err(BioError::VerificationFailed(_))
     ));
 }
@@ -292,23 +276,6 @@ fn ctap2_ecdh_hmac_secret_cose_and_get_info_protocol_roundtrip() {
 }
 
 #[test]
-fn usb_serial_moc_supports_on_chip_enrollment_and_deletion() {
-    let config = MocConfig {
-        port_path: "/dev/cu.wchusbserial-mock".to_string(),
-        device_secret: [0x77u8; 32],
-        allowed_slots: vec![1, 2],
-        min_confidence: 60,
-    };
-    let ok_provider =
-        UsbSerialMocProvider::with_transport(config.clone(), MockMocTransport::matching(1, 130));
-    assert!(ok_provider.enroll_slot(1).is_ok());
-    assert!(ok_provider.delete_slot(1).is_ok());
-
-    let bad_provider = UsbSerialMocProvider::with_transport(config, MockMocTransport::no_match());
-    assert!(bad_provider.enroll_slot(1).is_err());
-}
-
-#[test]
 fn policy_enforces_trust_boundary_for_critical_compartment() {
     let strict = BiometricPolicy {
         allow_gate_for_critical: false,
@@ -338,125 +305,88 @@ fn policy_enforces_trust_boundary_for_critical_compartment() {
 }
 
 #[test]
-fn grow_r503_official_protocol_wire_format_led_notepad_enroll_search_and_delete() {
-    use std::collections::{BTreeSet, VecDeque};
-    use std::io::{Read, Write};
-    use wire_pass_bio::usb_db::{classify_usb_device, DeviceDriverKind};
-    use wire_pass_bio::usb_serial_moc::{
-        build_aura_led_payload, build_moc_packet, deduplicate_serial_port_names, parse_moc_packet,
-        parse_r503_sys_para, AuraLedColor, AuraLedMode, R503Channel, MOC_ACK_NO_FINGER,
-        MOC_ACK_NO_MATCH, MOC_ACK_OK, MOC_DEFAULT_ADDR, MOC_PID_ACK, MOC_PID_COMMAND,
-    };
-
-    assert_eq!(
-        classify_usb_device(0x0403, 0x6001).unwrap().driver,
-        DeviceDriverKind::UsbSerialMatchOnChip
-    );
-    assert_eq!(
-        classify_usb_device(0x067b, 0x2303).unwrap().driver,
-        DeviceDriverKind::UsbSerialMatchOnChip
-    );
-    assert_eq!(
-        classify_usb_device(0x1a86, 0x55d4).unwrap().driver,
-        DeviceDriverKind::UsbSerialMatchOnChip
-    );
-
+fn biokey_sdk_session_runs_inventory_auto_enroll_identify_notepad_led_and_delete() {
     let deduped = deduplicate_serial_port_names(vec![
-        "/dev/tty.usbserial-10".to_string(),
-        "/dev/cu.usbserial-10".to_string(),
-        "/dev/ttyUSB0".to_string(),
+        "/dev/tty.usbmodem1101".to_string(),
+        "/dev/cu.usbmodem1101".to_string(),
+        "/dev/ttyACM0".to_string(),
     ]);
     assert_eq!(
         deduped,
         vec![
-            "/dev/cu.usbserial-10".to_string(),
-            "/dev/ttyUSB0".to_string()
+            "/dev/cu.usbmodem1101".to_string(),
+            "/dev/ttyACM0".to_string()
         ]
     );
 
-    let led_payload = build_aura_led_payload(AuraLedMode::AlwaysOn, 0x80, AuraLedColor::Blue, 0x00);
-    assert_eq!(led_payload, [0x35, 0x03, 0x80, 0x02, 0x00]);
-    let led_pkt = build_moc_packet(MOC_DEFAULT_ADDR, MOC_PID_COMMAND, &led_payload).unwrap();
-    assert_eq!(
-        led_pkt,
-        vec![
-            0xEF, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x07, 0x35, 0x03, 0x80, 0x02, 0x00,
-            0x00, 0xC2
-        ]
-    );
-
-    let sample_sys_para = [
-        0x00, 0x00, 0x00, 0x09, 0x00, 0xC8, 0x00, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x02, 0x00,
-        0x06,
-    ];
-    let parsed_para = parse_r503_sys_para(&sample_sys_para).unwrap();
-    assert_eq!(parsed_para.system_id, 0x0009);
-    assert_eq!(parsed_para.library_size, 200);
-    assert_eq!(parsed_para.security_level, 3);
-    assert_eq!(parsed_para.device_address, 0xFFFF_FFFF);
-    assert_eq!(parsed_para.packet_size_bytes, 128);
-    assert_eq!(parsed_para.baud_rate, 57_600);
-
-    struct FakeR503Wire {
+    struct FakeBioKeyWire {
         tx_buf: Vec<u8>,
         rx_buf: VecDeque<u8>,
-        gen_img_script: VecDeque<u8>,
+        get_image_ex_script: VecDeque<u8>,
         templates: BTreeSet<u16>,
         notepad: [[u8; 32]; 16],
         led_calls: Vec<[u8; 4]>,
         search_target: Option<(u16, u16)>,
-        password: [u8; 4],
+        password: u32,
     }
 
-    impl FakeR503Wire {
-        fn push_ack(&mut self, payload: &[u8]) {
-            let pkt = build_moc_packet(MOC_DEFAULT_ADDR, MOC_PID_ACK, payload).unwrap();
+    impl FakeBioKeyWire {
+        fn push_ack(&mut self, code: u8, payload: &[u8]) {
+            let mut body = Vec::with_capacity(1 + payload.len());
+            body.push(code);
+            body.extend_from_slice(payload);
+            let pkt = frame(7, &body, BIOKEY_DEFAULT_ADDRESS).unwrap();
             self.rx_buf.extend(pkt);
         }
 
         fn process_command(&mut self, payload: &[u8]) {
             match payload.first().copied() {
                 Some(0x13) if payload.len() == 5 => {
-                    if payload[1..5] == self.password {
-                        self.push_ack(&[MOC_ACK_OK]);
+                    let pwd = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                    if pwd == self.password {
+                        self.push_ack(0, &[]);
                     } else {
-                        self.push_ack(&[0x13]);
+                        self.push_ack(0x13, &[]);
                     }
                 }
                 Some(0x0F) => {
-                    let mut resp = vec![MOC_ACK_OK];
-                    resp.extend_from_slice(&[
-                        0x00, 0x00, 0x00, 0x09, 0x00, 0xC8, 0x00, 0x03, 0xFF, 0xFF, 0xFF, 0xFF,
-                        0x00, 0x02, 0x00, 0x06,
-                    ]);
-                    self.push_ack(&resp);
+                    self.push_ack(
+                        0,
+                        &[
+                            0x00, 0x00, 0x00, 0x09, 0x00, 0xC8, 0x00, 0x03, 0xFF, 0xFF, 0xFF, 0xFF,
+                            0x00, 0x02, 0x00, 0x06,
+                        ],
+                    );
                 }
                 Some(0x1D) => {
                     let [hi, lo] = (self.templates.len() as u16).to_be_bytes();
-                    self.push_ack(&[MOC_ACK_OK, hi, lo]);
+                    self.push_ack(0, &[hi, lo]);
+                }
+                Some(0x1F) if payload.len() == 2 => {
+                    let page = u16::from(payload[1]);
+                    let mut bits = [0u8; 32];
+                    for &slot in &self.templates {
+                        if slot / 256 == page {
+                            let idx = usize::from(slot % 256);
+                            bits[idx / 8] |= 1u8 << (idx % 8);
+                        }
+                    }
+                    self.push_ack(0, &bits);
                 }
                 Some(0x36) => {
-                    self.push_ack(&[MOC_ACK_OK]);
+                    self.push_ack(0, &[]);
                 }
                 Some(0x35) if payload.len() == 5 => {
                     self.led_calls
                         .push([payload[1], payload[2], payload[3], payload[4]]);
-                    self.push_ack(&[MOC_ACK_OK]);
+                    self.push_ack(0, &[]);
                 }
-                Some(0x01) => {
-                    let code = self.gen_img_script.pop_front().unwrap_or(MOC_ACK_OK);
-                    self.push_ack(&[code]);
+                Some(0x28) => {
+                    let code = self.get_image_ex_script.pop_front().unwrap_or(0);
+                    self.push_ack(code, &[]);
                 }
                 Some(0x02) if payload.len() == 2 => {
-                    self.push_ack(&[MOC_ACK_OK]);
-                }
-                Some(0x05) => {
-                    self.push_ack(&[MOC_ACK_OK]);
-                }
-                Some(0x06) if payload.len() == 4 => {
-                    let slot = u16::from_be_bytes([payload[2], payload[3]]);
-                    self.templates.insert(slot);
-                    self.push_ack(&[MOC_ACK_OK]);
+                    self.push_ack(0, &[]);
                 }
                 Some(0x04) if payload.len() == 6 => {
                     let count = u16::from_be_bytes([payload[4], payload[5]]);
@@ -465,10 +395,25 @@ fn grow_r503_official_protocol_wire_format_led_notepad_enroll_search_and_delete(
                         Some((slot, score)) if self.templates.contains(&slot) => {
                             let [sh, sl] = slot.to_be_bytes();
                             let [ch, cl] = score.to_be_bytes();
-                            self.push_ack(&[MOC_ACK_OK, sh, sl, ch, cl]);
+                            self.push_ack(0, &[sh, sl, ch, cl]);
                         }
-                        _ => self.push_ack(&[MOC_ACK_NO_MATCH, 0, 0, 0, 0]),
+                        _ => self.push_ack(9, &[]),
                     }
+                }
+                Some(0x31) if payload.len() == 6 => {
+                    let req_slot = payload[1];
+                    let chosen = if req_slot < 200 {
+                        req_slot
+                    } else {
+                        (0u8..200u8)
+                            .find(|s| !self.templates.contains(&u16::from(*s)))
+                            .unwrap_or(0)
+                    };
+                    self.templates.insert(u16::from(chosen));
+                    for step in 1u8..=14u8 {
+                        self.push_ack(0, &[step, 0]);
+                    }
+                    self.push_ack(0, &[15, chosen]);
                 }
                 Some(0x0C) if payload.len() == 5 => {
                     let start = u16::from_be_bytes([payload[1], payload[2]]);
@@ -476,58 +421,53 @@ fn grow_r503_official_protocol_wire_format_led_notepad_enroll_search_and_delete(
                     for s in start..start.saturating_add(count) {
                         self.templates.remove(&s);
                     }
-                    self.push_ack(&[MOC_ACK_OK]);
-                }
-                Some(0x0D) => {
-                    self.templates.clear();
-                    self.push_ack(&[MOC_ACK_OK]);
+                    self.push_ack(0, &[]);
                 }
                 Some(0x18) if payload.len() == 34 => {
                     let page = usize::from(payload[1]);
                     if page < 16 {
                         self.notepad[page].copy_from_slice(&payload[2..34]);
-                        self.push_ack(&[MOC_ACK_OK]);
+                        self.push_ack(0, &[]);
                     } else {
-                        self.push_ack(&[0x18]);
+                        self.push_ack(0x18, &[]);
                     }
                 }
                 Some(0x19) if payload.len() == 2 => {
                     let page = usize::from(payload[1]);
                     if page < 16 {
-                        let mut resp = Vec::with_capacity(33);
-                        resp.push(MOC_ACK_OK);
-                        resp.extend_from_slice(&self.notepad[page]);
-                        self.push_ack(&resp);
+                        let page_bytes = self.notepad[page];
+                        self.push_ack(0, &page_bytes);
                     } else {
-                        self.push_ack(&[0x18]);
+                        self.push_ack(0x18, &[]);
                     }
                 }
-                _ => self.push_ack(&[0x01]),
+                _ => self.push_ack(1, &[]),
             }
         }
     }
 
-    impl Write for FakeR503Wire {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    impl Write for FakeBioKeyWire {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.tx_buf.extend_from_slice(buf);
-            if self.tx_buf.len() >= 9 {
+            while self.tx_buf.len() >= 9 {
                 let len = usize::from(u16::from_be_bytes([self.tx_buf[7], self.tx_buf[8]]));
-                if self.tx_buf.len() >= 9 + len {
-                    let pkt = parse_moc_packet(&self.tx_buf[..9 + len]).unwrap();
-                    self.tx_buf.drain(..9 + len);
-                    self.process_command(&pkt.payload);
+                if self.tx_buf.len() < 9 + len {
+                    break;
                 }
+                let payload = self.tx_buf[9..9 + len - 2].to_vec();
+                self.tx_buf.drain(..9 + len);
+                self.process_command(&payload);
             }
             Ok(buf.len())
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
 
-    impl Read for FakeR503Wire {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    impl Read for FakeBioKeyWire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let n = buf.len().min(self.rx_buf.len());
             for b in buf.iter_mut().take(n) {
                 *b = self.rx_buf.pop_front().unwrap();
@@ -536,48 +476,71 @@ fn grow_r503_official_protocol_wire_format_led_notepad_enroll_search_and_delete(
         }
     }
 
-    let wire = FakeR503Wire {
+    let wire = FakeBioKeyWire {
         tx_buf: Vec::new(),
         rx_buf: VecDeque::new(),
-        gen_img_script: VecDeque::from(vec![
-            MOC_ACK_NO_FINGER,
-            MOC_ACK_OK,
-            MOC_ACK_OK,
-            MOC_ACK_NO_FINGER,
-            MOC_ACK_OK,
-            MOC_ACK_OK,
-        ]),
+        get_image_ex_script: VecDeque::from(vec![2, 2, 2, 0, 2, 2, 2, 0]),
         templates: BTreeSet::new(),
         notepad: [[0u8; 32]; 16],
         led_calls: Vec::new(),
         search_target: Some((3, 165)),
-        password: [0, 0, 0, 0],
+        password: BIOKEY_DEFAULT_PASSWORD,
     };
 
-    let mut ch = R503Channel::new(wire, MOC_DEFAULT_ADDR, [0, 0, 0, 0]);
-    let info = ch.probe("/dev/cu.usbserial-r503", 57_600).unwrap();
-    assert_eq!(info.library_size, 200);
+    let mut session = BioKeySession::new(wire, BIOKEY_DEFAULT_ADDRESS, BIOKEY_DEFAULT_PASSWORD);
+    let info = session
+        .probe("/dev/cu.usbmodem1101", BIOKEY_DEFAULT_BAUD)
+        .unwrap();
+    assert_eq!(info.capacity, 200);
     assert_eq!(info.template_count, 0);
+    assert!(info.slots.is_empty());
     assert!(info.sensor_ok);
 
+    assert!(matches!(
+        session.identify(),
+        Err(BioError::VerificationFailed(_))
+    ));
+
     let secret = [0xABu8; 32];
-    ch.write_notepad(0, &secret).unwrap();
-    assert_eq!(ch.read_notepad(0).unwrap(), secret);
+    session.write_notepad(0, &secret).unwrap();
+    assert_eq!(session.read_notepad(0).unwrap(), secret);
 
-    ch.enroll_template(3, 200).unwrap();
-    assert_eq!(ch.template_count().unwrap(), 1);
-    assert!(!ch.inner().led_calls.is_empty());
+    session
+        .set_aura_led(BioKeyLedMode::Breathing, 0x60, BioKeyLedColor::Cyan, 2)
+        .unwrap();
 
-    let matched = ch.capture_and_search(200).unwrap();
+    let enrolled_3 = session
+        .auto_enroll(Some(3), "/dev/cu.usbmodem1101", BIOKEY_DEFAULT_BAUD)
+        .unwrap();
+    assert_eq!(enrolled_3.enrolled_slot, Some(3));
+    assert_eq!(enrolled_3.device.slots, vec![3]);
+    assert_eq!(enrolled_3.device.template_count, 1);
+
+    assert!(session
+        .auto_enroll(Some(3), "/dev/cu.usbmodem1101", BIOKEY_DEFAULT_BAUD)
+        .is_err());
+
+    let enrolled_auto = session
+        .auto_enroll(None, "/dev/cu.usbmodem1101", BIOKEY_DEFAULT_BAUD)
+        .unwrap();
+    assert_eq!(enrolled_auto.enrolled_slot, Some(0));
+    assert_eq!(enrolled_auto.device.slots, vec![0, 3]);
+
+    let matched = session.identify().unwrap();
     assert_eq!(matched.slot_id, 3);
-    assert_eq!(matched.confidence, 165);
+    assert_eq!(matched.score, 165);
 
-    ch.delete_template(3).unwrap();
-    assert_eq!(ch.template_count().unwrap(), 0);
+    let after_delete = session
+        .delete_slot(3, "/dev/cu.usbmodem1101", BIOKEY_DEFAULT_BAUD)
+        .unwrap();
+    assert_eq!(after_delete.slots, vec![0]);
+    assert_eq!(after_delete.template_count, 1);
 
-    let no_match = ch.capture_and_search(200);
-    assert!(no_match.is_err());
+    assert!(matches!(
+        session.identify(),
+        Err(BioError::VerificationFailed(_))
+    ));
 
-    ch.empty_library().unwrap();
-    assert_eq!(ch.template_count().unwrap(), 0);
+    let inner = session.into_inner();
+    assert!(!inner.led_calls.is_empty());
 }

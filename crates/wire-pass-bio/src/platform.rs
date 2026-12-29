@@ -1,3 +1,4 @@
+use crate::biokey::discover_biokey_devices;
 use crate::error::BioError;
 use crate::fido2::discover_hid_biometric_devices;
 use crate::provider::{
@@ -5,7 +6,6 @@ use crate::provider::{
     UnlockProvider,
 };
 use crate::usb_db::DeviceDriverKind;
-use crate::usb_serial_moc::discover_serial_moc_devices;
 use chrono::Utc;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -271,6 +271,6 @@ pub fn discover_all_biometric_devices() -> Vec<DetectedBiometricDevice> {
     }
 
     devices.extend(discover_hid_biometric_devices());
-    devices.extend(discover_serial_moc_devices());
+    devices.extend(discover_biokey_devices());
     devices
 }

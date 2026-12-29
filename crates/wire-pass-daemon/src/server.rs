@@ -6,9 +6,9 @@ use crate::clipboard::{clear_clipboard_if_ours, copy_concealed_with_auto_clear};
 use crate::error::DaemonError;
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
-    ensure_r503_notepad_secret, read_verified_r503_secret, AgentLease, BackupStatusDto, DaemonCore,
-    DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySshPolicyInput, EntrySummaryDto,
-    GroupNodeDto, LoadedSshEntryDto, R503BindResult, SyncStatusDto,
+    bind_biokey_secret, read_verified_biokey_secret, AgentLease, BackupStatusDto, BioKeyBindResult,
+    DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySshPolicyInput,
+    EntrySummaryDto, GroupNodeDto, LoadedSshEntryDto, SyncStatusDto,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -24,11 +24,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
+use wire_pass_bio::biokey::{
+    BioKeyDeviceInfo, BioKeyEnrollResult, BioKeyLedColor, BioKeyLedMode, BioKeyTransport,
+    SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
+};
 use wire_pass_bio::platform::verify_native_os_biometric;
 use wire_pass_bio::provider::DetectedBiometricDevice;
-use wire_pass_bio::usb_serial_moc::{
-    AuraLedColor, AuraLedMode, MocTransport, R503DeviceInfo, SerialMocTransport, MOC_DEFAULT_BAUD,
-};
 use wire_pass_core::kdbx_model::MergeReport;
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
 use wire_pass_ipc::protocol::{BrowserRequest, BrowserResponse};
@@ -68,25 +69,33 @@ pub struct EnrollQuickUnlockRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct R503ProbeRequest {
+pub struct BioKeyProbeRequest {
     pub port_path: String,
     pub baud_rate: Option<u32>,
     pub password_hex: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct R503LedRequest {
+pub struct BioKeyLedRequest {
     pub port_path: String,
     pub baud_rate: Option<u32>,
     pub password_hex: Option<String>,
-    pub mode: AuraLedMode,
+    pub mode: BioKeyLedMode,
     pub speed: Option<u8>,
-    pub color: AuraLedColor,
+    pub color: BioKeyLedColor,
     pub count: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct R503FingerRequest {
+pub struct BioKeyEnrollFingerRequest {
+    pub port_path: String,
+    pub baud_rate: Option<u32>,
+    pub password_hex: Option<String>,
+    pub slot_id: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BioKeyDeleteFingerRequest {
     pub port_path: String,
     pub baud_rate: Option<u32>,
     pub password_hex: Option<String>,
@@ -94,21 +103,21 @@ pub struct R503FingerRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct R503BindRequest {
+pub struct BioKeyBindRequest {
     pub port_path: String,
     pub baud_rate: Option<u32>,
     pub password_hex: Option<String>,
     pub label: Option<String>,
-    pub min_confidence: Option<u16>,
+    pub min_score: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct R503UnlockRequest {
+pub struct BioKeyUnlockRequest {
     pub slot_id: String,
     pub port_path: Option<String>,
     pub baud_rate: Option<u32>,
     pub password_hex: Option<String>,
-    pub min_confidence: Option<u16>,
+    pub min_score: Option<u16>,
     pub read_only: Option<bool>,
 }
 
@@ -374,18 +383,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bio/devices", get(handle_bio_devices))
         .route("/v1/bio/quick-enroll", post(handle_bio_quick_enroll))
         .route("/v1/bio/quick-clear", post(handle_bio_quick_clear))
-        .route("/v1/bio/r503/probe", post(handle_bio_r503_probe))
-        .route("/v1/bio/r503/led", post(handle_bio_r503_led))
+        .route("/v1/bio/biokey/probe", post(handle_bio_biokey_probe))
+        .route("/v1/bio/biokey/led", post(handle_bio_biokey_led))
         .route(
-            "/v1/bio/r503/enroll-finger",
-            post(handle_bio_r503_enroll_finger),
+            "/v1/bio/biokey/enroll-finger",
+            post(handle_bio_biokey_enroll_finger),
         )
         .route(
-            "/v1/bio/r503/delete-finger",
-            post(handle_bio_r503_delete_finger),
+            "/v1/bio/biokey/delete-finger",
+            post(handle_bio_biokey_delete_finger),
         )
-        .route("/v1/bio/r503/bind", post(handle_bio_r503_bind))
-        .route("/v1/bio/r503/unlock", post(handle_bio_r503_unlock))
+        .route("/v1/bio/biokey/bind", post(handle_bio_biokey_bind))
+        .route("/v1/bio/biokey/unlock", post(handle_bio_biokey_unlock))
         .route("/v1/tools/genpass", post(handle_genpass))
         .route(
             "/v1/tools/clipboard",
@@ -880,11 +889,11 @@ async fn handle_bio_quick_clear(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn build_r503_transport(
+fn build_biokey_transport(
     port_path: &str,
     baud_rate: Option<u32>,
     password_hex: Option<&str>,
-) -> Result<SerialMocTransport, (StatusCode, Json<ApiErrorBody>)> {
+) -> Result<SerialBioKeyTransport, (StatusCode, Json<ApiErrorBody>)> {
     let port = port_path.trim();
     if port.is_empty() {
         return Err(err_resp(
@@ -893,26 +902,26 @@ fn build_r503_transport(
         ));
     }
     let mut transport =
-        SerialMocTransport::new(port.to_string(), baud_rate.unwrap_or(MOC_DEFAULT_BAUD));
+        SerialBioKeyTransport::new(port.to_string(), baud_rate.unwrap_or(BIOKEY_DEFAULT_BAUD));
     if let Some(hex_pw) = password_hex.map(str::trim).filter(|s| !s.is_empty()) {
         let raw = hex::decode(hex_pw)
-            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid R503 password_hex"))?;
+            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid BioKey password_hex"))?;
         let arr: [u8; 4] = raw
             .try_into()
-            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "R503 password must be 4 bytes"))?;
-        transport = transport.with_password(arr);
+            .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "BioKey password must be 4 bytes"))?;
+        transport = transport.with_password(u32::from_be_bytes(arr));
     }
     Ok(transport)
 }
 
-async fn handle_bio_r503_probe(
+async fn handle_bio_biokey_probe(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<R503ProbeRequest>,
-) -> Result<Json<R503DeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
+    Json(req): Json<BioKeyProbeRequest>,
+) -> Result<Json<BioKeyDeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     let transport =
-        build_r503_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
+        build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let info = tokio::task::spawn_blocking(move || transport.probe())
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -920,14 +929,14 @@ async fn handle_bio_r503_probe(
     Ok(Json(info))
 }
 
-async fn handle_bio_r503_led(
+async fn handle_bio_biokey_led(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<R503LedRequest>,
+    Json(req): Json<BioKeyLedRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     let transport =
-        build_r503_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
+        build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let mode = req.mode;
     let speed = req.speed.unwrap_or(0x80);
     let color = req.color;
@@ -939,49 +948,43 @@ async fn handle_bio_r503_led(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn handle_bio_r503_enroll_finger(
+async fn handle_bio_biokey_enroll_finger(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<R503FingerRequest>,
-) -> Result<Json<R503DeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
+    Json(req): Json<BioKeyEnrollFingerRequest>,
+) -> Result<Json<BioKeyEnrollResult>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     let transport =
-        build_r503_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
+        build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let slot_id = req.slot_id;
-    let info = tokio::task::spawn_blocking(move || {
-        transport.enroll_template(slot_id)?;
-        transport.probe()
-    })
-    .await
-    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let enrolled = tokio::task::spawn_blocking(move || transport.auto_enroll(slot_id))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(enrolled))
+}
+
+async fn handle_bio_biokey_delete_finger(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BioKeyDeleteFingerRequest>,
+) -> Result<Json<BioKeyDeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let transport =
+        build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
+    let slot_id = req.slot_id;
+    let info = tokio::task::spawn_blocking(move || transport.delete_slot(slot_id))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(info))
 }
 
-async fn handle_bio_r503_delete_finger(
+async fn handle_bio_biokey_bind(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<R503FingerRequest>,
-) -> Result<Json<R503DeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
-    let transport =
-        build_r503_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
-    let slot_id = req.slot_id;
-    let info = tokio::task::spawn_blocking(move || {
-        transport.delete_template(slot_id)?;
-        transport.probe()
-    })
-    .await
-    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(info))
-}
-
-async fn handle_bio_r503_bind(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<R503BindRequest>,
-) -> Result<Json<R503BindResult>, (StatusCode, Json<ApiErrorBody>)> {
+    Json(req): Json<BioKeyBindRequest>,
+) -> Result<Json<BioKeyBindResult>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     {
         let daemon = st.daemon.lock().await;
@@ -990,51 +993,42 @@ async fn handle_bio_r503_bind(
         }
     }
     let port_path = req.port_path.trim().to_string();
-    let baud_rate = req.baud_rate.unwrap_or(MOC_DEFAULT_BAUD);
-    let min_conf = req.min_confidence.unwrap_or(50);
-    let transport = build_r503_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
-    let (device, matched_slot, confidence, secret) = tokio::task::spawn_blocking(move || {
-        let device = transport.probe().map_err(DaemonError::Bio)?;
-        let matched = transport.capture_and_search().map_err(DaemonError::Bio)?;
-        if matched.confidence < min_conf {
-            return Err(DaemonError::Unauthorized(format!(
-                "R503 confidence {} below threshold {}",
-                matched.confidence, min_conf
-            )));
-        }
-        let secret = ensure_r503_notepad_secret(&transport)?;
-        Ok::<_, DaemonError>((device, matched.slot_id, matched.confidence, secret))
-    })
-    .await
-    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let baud_rate = req.baud_rate.unwrap_or(BIOKEY_DEFAULT_BAUD);
+    let min_score = req.min_score.unwrap_or(50);
+    let transport =
+        build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
+    let (device, matched, secret) =
+        tokio::task::spawn_blocking(move || bind_biokey_secret(&transport, min_score))
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let mut daemon = st.daemon.lock().await;
-    let label = req.label.unwrap_or_else(|| "GROW R503".to_string());
+    let label = req.label.unwrap_or_else(|| "BioKey".to_string());
     let bound = daemon
-        .complete_r503_bind(
+        .complete_biokey_bind(
             &port_path,
             baud_rate,
             &label,
-            min_conf,
+            min_score,
             device,
-            matched_slot,
-            confidence,
+            matched.slot_id,
+            matched.score,
             &secret,
         )
         .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(bound))
 }
 
-async fn handle_bio_r503_unlock(
+async fn handle_bio_biokey_unlock(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<R503UnlockRequest>,
+    Json(req): Json<BioKeyUnlockRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     let binding = {
         let daemon = st.daemon.lock().await;
-        daemon.get_r503_binding(&req.slot_id)
+        daemon.get_biokey_binding(&req.slot_id)
     };
     let port_path = req
         .port_path
@@ -1043,22 +1037,25 @@ async fn handle_bio_r503_unlock(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| binding.as_ref().map(|b| b.port_path.clone()))
-        .or_else(|| req.slot_id.strip_prefix("r503:").map(str::to_string))
-        .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "R503 port_path unavailable"))?;
+        .or_else(|| req.slot_id.strip_prefix("biokey:").map(str::to_string))
+        .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "BioKey port_path unavailable"))?;
     let baud_rate = req
         .baud_rate
         .or_else(|| binding.as_ref().map(|b| b.baud_rate))
-        .unwrap_or(MOC_DEFAULT_BAUD);
-    let min_conf = req
-        .min_confidence
-        .or_else(|| binding.as_ref().map(|b| b.min_confidence))
+        .unwrap_or(BIOKEY_DEFAULT_BAUD);
+    let min_score = req
+        .min_score
+        .or_else(|| binding.as_ref().map(|b| b.min_score))
         .unwrap_or(50);
-    let transport = build_r503_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
-    let (secret, _finger_slot, _conf) =
-        tokio::task::spawn_blocking(move || read_verified_r503_secret(&transport, min_conf))
-            .await
-            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let allowed_slots = binding.map(|b| b.bound_slots).unwrap_or_default();
+    let transport =
+        build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
+    let (secret, _finger_slot, _score) = tokio::task::spawn_blocking(move || {
+        read_verified_biokey_secret(&transport, min_score, &allowed_slots)
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
 
     let mut daemon = st.daemon.lock().await;
     daemon

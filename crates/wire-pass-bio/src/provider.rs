@@ -17,7 +17,7 @@ pub enum TrustBoundary {
 pub enum DeviceTransport {
     BuiltIn,
     UsbHidFido2,
-    UsbSerialMatchOnChip,
+    BioKeyCdc,
     UsbRawSensor,
     ExternalPlugin,
     MobileCompanion,

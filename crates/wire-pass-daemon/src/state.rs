@@ -19,14 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use wire_pass_bio::biokey::{BioKeyDeviceInfo, BioKeyMatchResult, BioKeyTransport};
 use wire_pass_bio::platform::{
     discover_all_biometric_devices, is_native_os_biometric_available, verify_native_os_biometric,
 };
 use wire_pass_bio::provider::DetectedBiometricDevice;
-use wire_pass_bio::usb_serial_moc::{
-    MocTransport, R503DeviceInfo, R503_NOTEPAD_MAGIC, R503_NOTEPAD_META_PAGE,
-    R503_NOTEPAD_SECRET_PAGE,
-};
 use wire_pass_core::crypto::KeyBytes;
 use wire_pass_core::kdbx::{file_sha256, open_kdbx_file, save_kdbx4_atomic};
 use wire_pass_core::kdbx_model::{
@@ -250,61 +247,42 @@ pub struct SyncStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct R503BindingMeta {
+pub struct BioKeyBindingMeta {
     pub slot_id: String,
     pub port_path: String,
     pub baud_rate: u32,
-    pub min_confidence: u16,
+    pub min_score: u16,
+    pub bound_slots: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct R503BindResult {
+pub struct BioKeyBindResult {
     pub slot: QuickUnlockSlotInfo,
-    pub device: R503DeviceInfo,
+    pub device: BioKeyDeviceInfo,
     pub matched_slot: u16,
-    pub confidence: u16,
+    pub score: u16,
+    pub bound_slots: Vec<u16>,
 }
 
-pub fn ensure_r503_notepad_secret(
-    transport: &dyn MocTransport,
-) -> Result<Zeroizing<[u8; 32]>, DaemonError> {
-    if let Ok(meta) = transport.read_notepad(R503_NOTEPAD_META_PAGE) {
-        if &meta[0..8] == R503_NOTEPAD_MAGIC {
-            let existing = transport.read_notepad(R503_NOTEPAD_SECRET_PAGE)?;
-            if existing.iter().any(|&b| b != 0) {
-                return Ok(Zeroizing::new(existing));
-            }
-        }
-    }
+pub fn bind_biokey_secret(
+    transport: &dyn BioKeyTransport,
+    min_score: u16,
+) -> Result<(BioKeyDeviceInfo, BioKeyMatchResult, Zeroizing<[u8; 32]>), DaemonError> {
     let key = KeyBytes::random();
-    let mut secret = [0u8; 32];
-    secret.copy_from_slice(key.as_bytes());
-    let mut meta = [0u8; 32];
-    meta[0..8].copy_from_slice(R503_NOTEPAD_MAGIC);
-    transport.write_notepad(R503_NOTEPAD_SECRET_PAGE, &secret)?;
-    transport.write_notepad(R503_NOTEPAD_META_PAGE, &meta)?;
-    Ok(Zeroizing::new(secret))
+    let mut fallback = [0u8; 32];
+    fallback.copy_from_slice(key.as_bytes());
+    let (device, matched, secret) =
+        transport.bind_verify_and_ensure_secret(min_score, &fallback)?;
+    Ok((device, matched, secret))
 }
 
-pub fn read_verified_r503_secret(
-    transport: &dyn MocTransport,
-    min_confidence: u16,
+pub fn read_verified_biokey_secret(
+    transport: &dyn BioKeyTransport,
+    min_score: u16,
+    allowed_slots: &[u16],
 ) -> Result<(Zeroizing<[u8; 32]>, u16, u16), DaemonError> {
-    let matched = transport.capture_and_search()?;
-    if matched.confidence < min_confidence {
-        return Err(DaemonError::Unauthorized(format!(
-            "R503 confidence {} below threshold {}",
-            matched.confidence, min_confidence
-        )));
-    }
-    let meta = transport.read_notepad(R503_NOTEPAD_META_PAGE)?;
-    if &meta[0..8] != R503_NOTEPAD_MAGIC {
-        return Err(DaemonError::Unauthorized(
-            "R503 sensor is not initialized for WirePass".to_string(),
-        ));
-    }
-    let secret = transport.read_notepad(R503_NOTEPAD_SECRET_PAGE)?;
-    Ok((Zeroizing::new(secret), matched.slot_id, matched.confidence))
+    let (matched, secret) = transport.identify_and_read_secret(min_score, allowed_slots)?;
+    Ok((secret, matched.slot_id, matched.score))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -342,7 +320,7 @@ pub struct DaemonCore {
     active_system_ssh_socket: Option<PathBuf>,
     session_ssh_loaded_entries: BTreeSet<Uuid>,
     session_ssh_unloaded_entries: BTreeSet<Uuid>,
-    r503_bindings: BTreeMap<String, R503BindingMeta>,
+    biokey_bindings: BTreeMap<String, BioKeyBindingMeta>,
 }
 
 impl Drop for DaemonCore {
@@ -396,7 +374,7 @@ impl DaemonCore {
             active_system_ssh_socket: None,
             session_ssh_loaded_entries: BTreeSet::new(),
             session_ssh_unloaded_entries: BTreeSet::new(),
-            r503_bindings: BTreeMap::new(),
+            biokey_bindings: BTreeMap::new(),
         })
     }
 
@@ -644,92 +622,93 @@ impl DaemonCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn complete_r503_bind(
+    pub fn complete_biokey_bind(
         &mut self,
         port_path: &str,
         baud_rate: u32,
         label: &str,
-        min_confidence: u16,
-        device: R503DeviceInfo,
+        min_score: u16,
+        device: BioKeyDeviceInfo,
         matched_slot: u16,
-        confidence: u16,
+        score: u16,
         hardware_secret: &[u8; 32],
-    ) -> Result<R503BindResult, DaemonError> {
-        let slot_id = format!("r503:{port_path}");
+    ) -> Result<BioKeyBindResult, DaemonError> {
+        let slot_id = format!("biokey:{port_path}");
         let display_label = if label.trim().is_empty() {
-            "GROW R503".to_string()
+            "BioKey".to_string()
         } else {
             label.trim().to_string()
         };
-        let slot = self.enroll_quick_unlock_hardware(
-            &slot_id,
-            &display_label,
-            "grow_r503",
-            hardware_secret,
-        )?;
-        self.r503_bindings.insert(
+        let bound_slots = if device.slots.is_empty() {
+            vec![matched_slot]
+        } else {
+            device.slots.clone()
+        };
+        let slot =
+            self.enroll_quick_unlock_hardware(&slot_id, &display_label, "biokey", hardware_secret)?;
+        self.biokey_bindings.insert(
             slot_id.clone(),
-            R503BindingMeta {
+            BioKeyBindingMeta {
                 slot_id,
                 port_path: port_path.to_string(),
                 baud_rate,
-                min_confidence,
+                min_score,
+                bound_slots: bound_slots.clone(),
             },
         );
-        self.audit.record("hardware", "r503_bind", port_path, "ok");
-        Ok(R503BindResult {
+        self.audit
+            .record("hardware", "biokey_bind", port_path, "ok");
+        Ok(BioKeyBindResult {
             slot,
             device,
             matched_slot,
-            confidence,
+            score,
+            bound_slots,
         })
     }
 
-    pub fn get_r503_binding(&self, slot_id: &str) -> Option<R503BindingMeta> {
-        self.r503_bindings.get(slot_id).cloned()
+    pub fn get_biokey_binding(&self, slot_id: &str) -> Option<BioKeyBindingMeta> {
+        self.biokey_bindings.get(slot_id).cloned()
     }
 
-    pub fn bind_r503_with_transport(
+    pub fn bind_biokey_with_transport(
         &mut self,
         port_path: &str,
         baud_rate: u32,
         label: &str,
-        min_confidence: u16,
-        transport: &dyn MocTransport,
-    ) -> Result<R503BindResult, DaemonError> {
+        min_score: u16,
+        transport: &dyn BioKeyTransport,
+    ) -> Result<BioKeyBindResult, DaemonError> {
         if self.active_composite.is_none() {
             return Err(DaemonError::VaultLocked);
         }
-        let device = transport.probe()?;
-        let matched = transport.capture_and_search()?;
-        if matched.confidence < min_confidence {
-            return Err(DaemonError::Unauthorized(format!(
-                "R503 confidence {} below threshold {}",
-                matched.confidence, min_confidence
-            )));
-        }
-        let secret = ensure_r503_notepad_secret(transport)?;
-        self.complete_r503_bind(
+        let (device, matched, secret) = bind_biokey_secret(transport, min_score)?;
+        self.complete_biokey_bind(
             port_path,
             baud_rate,
             label,
-            min_confidence,
+            min_score,
             device,
             matched.slot_id,
-            matched.confidence,
+            matched.score,
             &secret,
         )
     }
 
-    pub fn unlock_r503_with_transport(
+    pub fn unlock_biokey_with_transport(
         &mut self,
         slot_id: &str,
-        min_confidence: u16,
+        min_score: u16,
         read_only: bool,
-        transport: &dyn MocTransport,
+        transport: &dyn BioKeyTransport,
     ) -> Result<(), DaemonError> {
-        let (secret, _finger_slot, _confidence) =
-            read_verified_r503_secret(transport, min_confidence)?;
+        let allowed_slots = self
+            .biokey_bindings
+            .get(slot_id)
+            .map(|b| b.bound_slots.clone())
+            .unwrap_or_default();
+        let (secret, _finger_slot, _score) =
+            read_verified_biokey_secret(transport, min_score, &allowed_slots)?;
         self.unlock_quick_hardware(slot_id, &secret[..], read_only)
     }
 
@@ -927,7 +906,7 @@ impl DaemonCore {
 
     pub fn forget_quick_unlock(&mut self) {
         self.quick_unlock.clear();
-        self.r503_bindings.clear();
+        self.biokey_bindings.clear();
         self.audit
             .record("admin", "quick_unlock_clear", "all", "ok");
     }

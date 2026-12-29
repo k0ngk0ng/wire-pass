@@ -198,6 +198,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "biokey-r503"
+version = "1.1.0"
+dependencies = [
+ "serde_json",
+ "serialport",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2709,10 +2718,11 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wire-pass-bio"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "aes",
  "base64 0.22.1",
+ "biokey-r503",
  "cbc",
  "chacha20poly1305",
  "chrono",
@@ -2740,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-cli"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2767,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "aes",
  "argon2",
@@ -2802,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-daemon"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2835,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-ffi"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2851,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-ipc"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2876,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "wire-pass-sync"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "axum",
  "base64 0.22.1",

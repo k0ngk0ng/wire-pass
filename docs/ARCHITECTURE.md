@@ -3,7 +3,8 @@
 ## Workspace Layout
 
 - `crates/wire-pass-core`: Standard KeePass `.kdbx` engine (reads KDBX 3.1 & 4.0, writes KDBX 4.0 with `AES-256-CBC` / `ChaCha20`, `Argon2id` / `Argon2d`, 1 MiB `HMAC-SHA256` blocks, `ChaCha20` inner random stream, nested groups, Entry History, Recycle Bin, custom attributes, atomic save with `.old.kdbx` backup, 3-way OneDrive UUID/timestamp merge), standard `.keyx` v2 XML keyfile engine, global zero-on-free allocator (`ZeroingSystemAlloc`), `mlock`, `PT_DENY_ATTACH` / `PR_SET_DUMPABLE=0` / `RLIMIT_CORE=0`, and RFC 6238 TOTP.
-- `crates/wire-pass-bio`: Cross-platform biometric & hardware unlock layer supporting macOS Touch ID, external USB FIDO2 CTAP2 `hmac-secret` biometric keys, external USB-Serial Match-on-Chip modules (R503/R307/ZW101/AS608), Windows Hello, and Linux `fprintd`.
+- `crates/wire-pass-biokey`: Vendored official BioKey USB CDC Rust SDK (`biokey-r503` v1.1.0) with all 35 serial command protocol vectors.
+- `crates/wire-pass-bio`: Cross-platform biometric & hardware unlock layer supporting macOS Touch ID, external USB FIDO2 CTAP2 `hmac-secret` biometric keys, BioKey USB CDC fingerprint modules, Windows Hello, and Linux `fprintd`.
 - `crates/wire-pass-ipc`: Ephemeral X25519 ECDH session framing with 6-digit SAS verification, replay protection, OS peer credential inspection, and multi-domain harvesting rate-limiter circuit breaker.
 - `crates/wire-pass-daemon` (`wire-passd`): KDBX-native security daemon with KeePassXC-style RAM-only Quick Unlock (`QuickUnlockStore`), concealed & SHA-256 hash-verified clipboard auto-clear, AI CLI Secret Broker (`run` + real-time raw/Base64/URL redaction + `allowed_hosts` HTTP proxy), embedded OpenSSH Ed25519 SSH Agent, and SHA-256 hash-chained audit log.
 - `crates/wire-pass-cli` (`wirepass`): First-class CLI, Native Messaging Host bridge (`wirepass nmh`), and built-in `SKILL.md` emitter (`wirepass skill`). Zero MCP.
