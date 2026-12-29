@@ -748,10 +748,23 @@ textarea {
 .page-grid {
   padding: 22px 26px;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 18px;
   overflow-y: auto;
   align-items: start;
+}
+
+.page-col {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+@media (max-width: 960px) {
+  .page-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .page-single {

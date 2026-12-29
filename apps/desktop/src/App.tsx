@@ -488,6 +488,12 @@ function AppContent({
   const [bioKeyInfo, setBioKeyInfo] = useState<BioKeyDeviceInfo | null>(null);
   const [bioKeyMsg, setBioKeyMsg] = useState<string | null>(null);
   const bioKeyAutoProbedRef = useRef<string | null>(null);
+  const bioKeyBaudRef = useRef(bioKeyBaud);
+  bioKeyBaudRef.current = bioKeyBaud;
+  const detectedBioKeyPort = useMemo(
+    () => bioDevices.find((d) => d.driver === 'biokey_cdc' && d.path.trim())?.path ?? '',
+    [bioDevices]
+  );
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
@@ -504,52 +510,46 @@ function AppContent({
   }, []);
 
   useEffect(() => {
-    const detected = bioDevices.find((d) => d.driver === 'biokey_cdc' && d.path.trim());
-    if (!detected) {
+    if (!detectedBioKeyPort) {
       return;
     }
     if (!bioKeyPort.trim() || !bioDevices.some((d) => d.path === bioKeyPort)) {
-      setBioKeyPort(detected.path);
+      setBioKeyPort(detectedBioKeyPort);
     }
-  }, [bioDevices, bioKeyPort]);
+  }, [bioDevices, bioKeyPort, detectedBioKeyPort]);
 
   useEffect(() => {
     if (nav !== 'biometrics') {
       return;
     }
     const port = bioKeyPort.trim();
-    if (!port || bioKeyBusy || bioKeyAutoProbedRef.current === port) {
-      return;
-    }
-    if (!bioDevices.some((d) => d.driver === 'biokey_cdc' && d.path === port)) {
+    if (!port || port !== detectedBioKeyPort || bioKeyAutoProbedRef.current === port) {
       return;
     }
     bioKeyAutoProbedRef.current = port;
-    let cancelled = false;
+    let active = true;
     setBioKeyBusy(true);
     client
-      .probeBioKey(port, bioKeyBaud)
+      .probeBioKey(port, bioKeyBaudRef.current)
       .then((info) => {
-        if (cancelled) {
+        if (!active) {
           return;
         }
         setBioKeyInfo(info);
         setBioKeyBaud(info.baud_rate);
       })
       .catch(() => {
-        if (!cancelled) {
+        if (active) {
           setBioKeyInfo(null);
         }
       })
       .finally(() => {
-        if (!cancelled) {
-          setBioKeyBusy(false);
-        }
+        setBioKeyBusy(false);
       });
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [nav, bioKeyPort, bioKeyBaud, bioKeyBusy, bioDevices, client]);
+  }, [nav, bioKeyPort, detectedBioKeyPort, client]);
 
   useEffect(() => {
     if (!toast) {
@@ -2642,96 +2642,158 @@ function AppContent({
 
         {nav === 'biometrics' && (
           <section className="page-grid" aria-label={t('指纹设备与 AI 租约', 'Biometric devices and AI leases')}>
-            <div className="panel">
-              <div className="section-head">
-                <div className="title-with-icon">
-                  <FingerprintIcon size={16} />
-                  <h2>{t('生物识别设备', 'Biometric Devices')}</h2>
+            <div className="page-col">
+              <div className="panel">
+                <div className="section-head">
+                  <div className="title-with-icon">
+                    <FingerprintIcon size={16} />
+                    <h2>{t('生物识别设备', 'Biometric Devices')}</h2>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    onClick={() => void refresh()}
+                  >
+                    <RefreshIcon size={13} />
+                    <span>{t('刷新', 'Refresh')}</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn ghost compact-btn"
-                  onClick={() => void refresh()}
-                >
-                  <RefreshIcon size={13} />
-                  <span>{t('刷新', 'Refresh')}</span>
-                </button>
-              </div>
-              <div className="card-list">
-                {bioDevices.length === 0 ? (
-                  <div className="empty-box">
-                    {t('未检测到内置或外部指纹设备', 'No built-in or external biometric devices detected')}
-                  </div>
-                ) : (
-                  bioDevices.map((d) => (
-                    <div key={d.id} className="device-card">
-                      <div className="entry-text">
-                        <span className="entry-title">{d.name}</span>
-                        <span className="entry-sub mono">
-                          {d.driver} · {d.transport}
-                        </span>
-                      </div>
-                      <span className="badge ok">
-                        {d.supports_hmac_secret ? 'HMAC-Secret' : d.trust_boundary}
-                      </span>
+                <div className="card-list">
+                  {bioDevices.length === 0 ? (
+                    <div className="empty-box">
+                      {t('未检测到内置或外部指纹设备', 'No built-in or external biometric devices detected')}
                     </div>
-                  ))
-                )}
-              </div>
-
-              {status && status.quick_unlock_slots.length > 0 && (
-                <>
-                  <div className="section-head">
-                    <h3>{t('快速解锁会话', 'Quick Unlock Sessions')}</h3>
-                    <button
-                      type="button"
-                      className="btn danger-ghost compact-btn"
-                      onClick={() =>
-                        void client
-                          .clearQuickUnlock()
-                          .then(() => refresh())
-                          .then(() => notify(t('已清除快速解锁缓存', 'Quick unlock cache cleared')))
-                      }
-                    >
-                      {t('清除全部', 'Clear All')}
-                    </button>
-                  </div>
-                  <div className="card-list">
-                    {status.quick_unlock_slots.map((slot) => (
-                      <div key={slot.slot_id} className="device-card">
+                  ) : (
+                    bioDevices.map((d) => (
+                      <div key={d.id} className="device-card">
                         <div className="entry-text">
-                          <span className="entry-title">{slot.label}</span>
-                          <span className="entry-sub mono">{slot.provider}</span>
+                          <span className="entry-title">{d.name}</span>
+                          <span className="entry-sub mono">{d.path}</span>
                         </div>
                         <span className="badge ok">
-                          {slot.hardware_bound
-                            ? t('硬件绑定', 'Hardware-bound')
-                            : t('系统生物识别', 'System Biometrics')}
+                          {d.supports_hmac_secret
+                            ? 'HMAC-Secret'
+                            : d.driver === 'biokey_cdc'
+                              ? 'USB CDC'
+                              : t('已就绪', 'Ready')}
                         </span>
                       </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-
-            <div className="panel">
-              <div className="section-head">
-                <div className="title-with-icon">
-                  <FingerprintIcon size={16} />
-                  <h2>{t('BioKey 指纹', 'BioKey Fingerprint')}</h2>
+                    ))
+                  )}
                 </div>
-                {bioKeyInfo && (
-                  <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
-                    {bioKeyInfo.template_count}/{bioKeyInfo.capacity}
-                  </span>
+
+                {status && status.quick_unlock_slots.length > 0 && (
+                  <>
+                    <div className="section-head">
+                      <h3>{t('快速解锁会话', 'Quick Unlock Sessions')}</h3>
+                      <button
+                        type="button"
+                        className="btn danger-ghost compact-btn"
+                        onClick={() =>
+                          void client
+                            .clearQuickUnlock()
+                            .then(() => refresh())
+                            .then(() => notify(t('已清除快速解锁缓存', 'Quick unlock cache cleared')))
+                        }
+                      >
+                        {t('清除全部', 'Clear All')}
+                      </button>
+                    </div>
+                    <div className="card-list">
+                      {status.quick_unlock_slots.map((slot) => (
+                        <div key={slot.slot_id} className="device-card">
+                          <div className="entry-text">
+                            <span className="entry-title">{slot.label}</span>
+                            <span className="entry-sub mono">{slot.provider}</span>
+                          </div>
+                          <span className="badge ok">
+                            {slot.hardware_bound
+                              ? t('硬件绑定', 'Hardware-bound')
+                              : t('系统生物识别', 'System Biometrics')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
                 )}
               </div>
 
-              <div className="form-grid">
-                {bioDevices.some((d) => d.driver === 'biokey_cdc') && (
-                  <div className="field-group">
-                    <span className="field-label">{t('已发现串口', 'Detected Ports')}</span>
+              <div className="panel">
+                <div className="section-head">
+                  <div className="title-with-icon">
+                    <BotIcon size={16} />
+                    <h2>{t('活跃 AI CLI 租约', 'Active AI CLI Leases')}</h2>
+                  </div>
+                  <span className="badge">{leases.length}</span>
+                </div>
+                <div className="card-list">
+                  {leases.length === 0 ? (
+                    <div className="empty-box">{t('当前无活跃 CLI 租约', 'No active CLI leases')}</div>
+                  ) : (
+                    leases.map((lease) => (
+                      <div key={lease.lease_id} className="device-card">
+                        <div className="entry-text">
+                          <span className="entry-title">{lease.caller}</span>
+                          <span className="entry-sub mono">
+                            {t(
+                              `剩余 ${lease.remaining_uses} 次 · 截止 ${formatDateTime(lease.expires_at, locale)}`,
+                              `${lease.remaining_uses} uses left · Expires ${formatDateTime(lease.expires_at, locale)}`
+                            )}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn danger-ghost compact-btn"
+                          onClick={() =>
+                            void client
+                              .revokeLease(lease.lease_id)
+                              .then(() => refresh())
+                              .then(() => notify(t('已吊销租约', 'Lease revoked')))
+                          }
+                        >
+                          {t('吊销', 'Revoke')}
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="page-col">
+              <div className="panel">
+                <div className="section-head">
+                  <div className="title-with-icon">
+                    <FingerprintIcon size={16} />
+                    <h2>{t('BioKey 指纹', 'BioKey Fingerprint')}</h2>
+                    {bioKeyInfo && (
+                      <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
+                        {bioKeyInfo.template_count}/{bioKeyInfo.capacity}
+                      </span>
+                    )}
+                  </div>
+                  <div className="chip-row">
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      disabled={bioKeyBusy}
+                      onClick={() => void handleProbeBioKey()}
+                    >
+                      {t('检测', 'Probe')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      disabled={bioKeyBusy}
+                      onClick={() => void handleTestBioKeyLed()}
+                    >
+                      {t('测试灯环', 'Test LED')}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  {bioDevices.filter((d) => d.driver === 'biokey_cdc').length > 1 && (
                     <div className="chip-row">
                       {bioDevices
                         .filter((d) => d.driver === 'biokey_cdc')
@@ -2746,111 +2808,111 @@ function AppContent({
                           </button>
                         ))}
                     </div>
-                  </div>
-                )}
+                  )}
 
-                <div className="field-group">
-                  <label className="field-label" htmlFor="biokey-port-input">
-                    {t('串口路径', 'Serial Port')}
-                  </label>
-                  <input
-                    id="biokey-port-input"
-                    className="input mono"
-                    type="text"
-                    placeholder="/dev/cu.usbmodem1101 / COM5"
-                    value={bioKeyPort}
-                    onChange={(e) => setBioKeyPort(e.target.value)}
-                  />
-                </div>
+                  <div className="input-row">
+                    <div className="field-group" style={{ flex: 1 }}>
+                      <label className="field-label" htmlFor="biokey-port-input">
+                        {t('串口路径', 'Serial Port')}
+                      </label>
+                      <input
+                        id="biokey-port-input"
+                        className="input mono"
+                        type="text"
+                        placeholder="/dev/cu.usbmodem1101 / COM5"
+                        value={bioKeyPort}
+                        onChange={(e) => setBioKeyPort(e.target.value)}
+                      />
+                    </div>
 
-                <div className="input-row">
-                  <div className="field-group" style={{ flex: 1 }}>
-                    <label className="field-label" htmlFor="biokey-baud-select">
-                      {t('波特率', 'Baud Rate')}
-                    </label>
-                    <select
-                      id="biokey-baud-select"
-                      className="input mono"
-                      value={bioKeyBaud}
-                      onChange={(e) => setBioKeyBaud(Number(e.target.value))}
-                    >
-                      <option value={57600}>57600</option>
-                      <option value={115200}>115200</option>
-                      <option value={9600}>9600</option>
-                    </select>
-                  </div>
-
-                  <div className="field-group" style={{ width: '110px' }}>
-                    <label className="field-label" htmlFor="biokey-slot-input">
-                      {t('指纹槽位', 'Finger Slot')}
-                    </label>
-                    <input
-                      id="biokey-slot-input"
-                      className="input mono"
-                      type="number"
-                      min={0}
-                      max={bioKeyInfo ? Math.max(0, bioKeyInfo.capacity - 1) : 199}
-                      placeholder={t('自动', 'Auto')}
-                      value={bioKeySlotInput}
-                      onChange={(e) => setBioKeySlotInput(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                {bioKeyInfo && bioKeyInfo.slots.length > 0 && (
-                  <div className="field-group">
-                    <span className="field-label">{t('已录槽位', 'Enrolled Slots')}</span>
-                    <div className="chip-row">
-                      {bioKeyInfo.slots.map((slot) => (
-                        <button
-                          key={slot}
-                          type="button"
-                          className={`btn compact-btn ${bioKeySlotInput === String(slot) ? 'primary' : 'ghost'}`}
-                          onClick={() => setBioKeySlotInput(String(slot))}
-                        >
-                          <span className="mono">#{slot}</span>
-                        </button>
-                      ))}
+                    <div className="field-group" style={{ width: '98px' }}>
+                      <label className="field-label" htmlFor="biokey-baud-select">
+                        {t('波特率', 'Baud')}
+                      </label>
+                      <select
+                        id="biokey-baud-select"
+                        className="input mono"
+                        value={bioKeyBaud}
+                        onChange={(e) => setBioKeyBaud(Number(e.target.value))}
+                      >
+                        <option value={57600}>57600</option>
+                        <option value={115200}>115200</option>
+                        <option value={9600}>9600</option>
+                      </select>
                     </div>
                   </div>
-                )}
 
-                <div className="chip-row">
+                  <div className="panel-inset">
+                    <div className="section-head">
+                      <h3>{t('设备内指纹', 'On-Device Fingerprints')}</h3>
+                      {bioKeyInfo && (
+                        <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
+                          {bioKeyInfo.sensor_ok
+                            ? t('传感器正常', 'Sensor OK')
+                            : t('传感器异常', 'Sensor Error')}
+                        </span>
+                      )}
+                    </div>
+
+                    {bioKeyInfo && bioKeyInfo.slots.length > 0 && (
+                      <div className="chip-row">
+                        {bioKeyInfo.slots.map((slot) => (
+                          <button
+                            key={slot}
+                            type="button"
+                            className={`btn compact-btn ${bioKeySlotInput === String(slot) ? 'primary' : 'ghost'}`}
+                            onClick={() =>
+                              setBioKeySlotInput((prev) =>
+                                prev === String(slot) ? '' : String(slot)
+                              )
+                            }
+                          >
+                            <span className="mono">#{slot}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="input-row">
+                      <input
+                        id="biokey-slot-input"
+                        aria-label={t('指纹槽位', 'Finger Slot')}
+                        className="input mono"
+                        style={{ width: '88px' }}
+                        type="number"
+                        min={0}
+                        max={bioKeyInfo ? Math.max(0, bioKeyInfo.capacity - 1) : 199}
+                        placeholder={t('自动', 'Auto')}
+                        value={bioKeySlotInput}
+                        onChange={(e) => setBioKeySlotInput(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        disabled={bioKeyBusy}
+                        onClick={() => void handleEnrollBioKeyFinger()}
+                      >
+                        {t('录入指纹', 'Enroll Finger')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger-ghost compact-btn"
+                        disabled={bioKeyBusy || bioKeySlotInput.trim() === ''}
+                        onClick={() => void handleDeleteBioKeyFinger()}
+                      >
+                        {t('删除槽位', 'Delete Slot')}
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
-                    className="btn ghost compact-btn"
-                    disabled={bioKeyBusy}
-                    onClick={() => void handleProbeBioKey()}
-                  >
-                    {t('检测连接', 'Probe')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost compact-btn"
-                    disabled={bioKeyBusy}
-                    onClick={() => void handleTestBioKeyLed()}
-                  >
-                    {t('测试灯环', 'Test LED')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost compact-btn"
-                    disabled={bioKeyBusy}
-                    onClick={() => void handleEnrollBioKeyFinger()}
-                  >
-                    {t('录入指纹', 'Enroll Finger')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn danger-ghost compact-btn"
-                    disabled={bioKeyBusy || bioKeySlotInput.trim() === ''}
-                    onClick={() => void handleDeleteBioKeyFinger()}
-                  >
-                    {t('删除槽位', 'Delete Slot')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary compact-btn"
+                    className="btn primary full"
+                    title={
+                      !status || status.locked
+                        ? t('请先用主密码解锁数据库', 'Unlock vault with master password first')
+                        : undefined
+                    }
                     disabled={
                       bioKeyBusy ||
                       !status ||
@@ -2859,67 +2921,12 @@ function AppContent({
                     }
                     onClick={() => void handleBindBioKey()}
                   >
-                    {t('绑定快速解锁', 'Bind Quick Unlock')}
+                    <FingerprintIcon size={15} />
+                    <span>{t('绑定快速解锁', 'Bind Quick Unlock')}</span>
                   </button>
+
+                  {bioKeyMsg && <div className="empty-box">{bioKeyMsg}</div>}
                 </div>
-
-                {bioKeyInfo && (
-                  <div className="device-card">
-                    <div className="entry-text">
-                      <span className="entry-title mono">{bioKeyInfo.port_path}</span>
-                      <span className="entry-sub mono">
-                        {bioKeyInfo.baud_rate} bps · Sec {bioKeyInfo.security_level} · Pkt{' '}
-                        {bioKeyInfo.packet_size_bytes}B
-                      </span>
-                    </div>
-                    <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
-                      {bioKeyInfo.sensor_ok ? t('传感器正常', 'Sensor OK') : t('传感器异常', 'Sensor Error')}
-                    </span>
-                  </div>
-                )}
-
-                {bioKeyMsg && <div className="empty-box">{bioKeyMsg}</div>}
-              </div>
-            </div>
-
-            <div className="panel">
-              <div className="section-head">
-                <div className="title-with-icon">
-                  <BotIcon size={16} />
-                  <h2>{t('活跃 AI CLI 租约', 'Active AI CLI Leases')}</h2>
-                </div>
-                <span className="badge">{leases.length}</span>
-              </div>
-              <div className="card-list">
-                {leases.length === 0 ? (
-                  <div className="empty-box">{t('当前无活跃 CLI 租约', 'No active CLI leases')}</div>
-                ) : (
-                  leases.map((lease) => (
-                    <div key={lease.lease_id} className="device-card">
-                      <div className="entry-text">
-                        <span className="entry-title">{lease.caller}</span>
-                        <span className="entry-sub mono">
-                          {t(
-                            `剩余 ${lease.remaining_uses} 次 · 截止 ${formatDateTime(lease.expires_at, locale)}`,
-                            `${lease.remaining_uses} uses left · Expires ${formatDateTime(lease.expires_at, locale)}`
-                          )}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn danger-ghost compact-btn"
-                        onClick={() =>
-                          void client
-                            .revokeLease(lease.lease_id)
-                            .then(() => refresh())
-                            .then(() => notify(t('已吊销租约', 'Lease revoked')))
-                        }
-                      >
-                        {t('吊销', 'Revoke')}
-                      </button>
-                    </div>
-                  ))
-                )}
               </div>
             </div>
           </section>
