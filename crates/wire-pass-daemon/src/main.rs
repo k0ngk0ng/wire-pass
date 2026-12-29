@@ -106,10 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     write_restricted_file(&token_path, &bearer_token)?;
 
-    let app_state = AppState {
-        daemon: Arc::clone(&daemon_arc),
-        bearer_token: Arc::new(bearer_token),
-    };
+    let app_state = AppState::new(Arc::clone(&daemon_arc), Arc::new(bearer_token));
     let router = build_router(app_state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(

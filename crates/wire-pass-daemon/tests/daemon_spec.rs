@@ -673,40 +673,52 @@ fn biokey_bind_and_unlock_uses_sdk_identify_bound_slots_and_notepad_secret() {
         .unlock(Some("Master-Kdbx-2026!"), None, false)
         .unwrap();
 
-    let mock_ok = MockBioKeyTransport::matching_with_slots(2, 150, vec![1, 2]);
+    let mock_empty = MockBioKeyTransport::matching_with_slots(1, 100, vec![]);
+    assert!(daemon
+        .bind_biokey_with_transport(
+            "/dev/cu.usbmodem1101",
+            57_600,
+            "BioKey Empty",
+            0,
+            &mock_empty,
+        )
+        .is_err());
+
+    let mock_ok = MockBioKeyTransport::matching_with_slots(2, 32, vec![1, 2]);
     let info = daemon
-        .bind_biokey_with_transport("/dev/cu.usbmodem1101", 57_600, "BioKey Desk", 50, &mock_ok)
+        .bind_biokey_with_transport("/dev/cu.usbmodem1101", 57_600, "BioKey Desk", 0, &mock_ok)
         .unwrap();
     assert_eq!(info.slot.provider, "biokey");
     assert!(info.slot.hardware_bound);
-    assert_eq!(info.matched_slot, 2);
-    assert_eq!(info.score, 150);
     assert_eq!(info.bound_slots, vec![1, 2]);
     let _: BioKeyDeviceInfo = info.device;
 
     daemon.lock("test");
     assert!(daemon.status().locked);
+    let audit_count_after_lock = daemon.status().audit_entries;
+    daemon.lock("os_idle_timeout");
+    assert_eq!(daemon.status().audit_entries, audit_count_after_lock);
 
     let mock_bad = MockBioKeyTransport::no_match();
     assert!(daemon
-        .unlock_biokey_with_transport(&info.slot.slot_id, 50, false, &mock_bad)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 0, false, &mock_bad)
         .is_err());
     assert!(daemon.status().locked);
 
     let mock_other_device = MockBioKeyTransport::matching_with_slots(2, 150, vec![1, 2]);
     assert!(daemon
-        .unlock_biokey_with_transport(&info.slot.slot_id, 50, false, &mock_other_device)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 0, false, &mock_other_device)
         .is_err());
     assert!(daemon.status().locked);
 
     let mock_unbound_slot = mock_ok.clone_with_match(9, 180);
     assert!(daemon
-        .unlock_biokey_with_transport(&info.slot.slot_id, 50, false, &mock_unbound_slot)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 0, false, &mock_unbound_slot)
         .is_err());
     assert!(daemon.status().locked);
 
     daemon
-        .unlock_biokey_with_transport(&info.slot.slot_id, 50, true, &mock_ok)
+        .unlock_biokey_with_transport(&info.slot.slot_id, 0, true, &mock_ok)
         .unwrap();
     assert!(!daemon.status().locked);
     assert!(daemon.status().read_only);

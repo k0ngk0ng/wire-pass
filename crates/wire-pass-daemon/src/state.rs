@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-use wire_pass_bio::biokey::{BioKeyDeviceInfo, BioKeyMatchResult, BioKeyTransport};
+use wire_pass_bio::biokey::{BioKeyDeviceInfo, BioKeyTransport};
 use wire_pass_bio::platform::{
     discover_all_biometric_devices, is_native_os_biometric_available, verify_native_os_biometric,
 };
@@ -259,21 +260,17 @@ pub struct BioKeyBindingMeta {
 pub struct BioKeyBindResult {
     pub slot: QuickUnlockSlotInfo,
     pub device: BioKeyDeviceInfo,
-    pub matched_slot: u16,
-    pub score: u16,
     pub bound_slots: Vec<u16>,
 }
 
 pub fn bind_biokey_secret(
     transport: &dyn BioKeyTransport,
-    min_score: u16,
-) -> Result<(BioKeyDeviceInfo, BioKeyMatchResult, Zeroizing<[u8; 32]>), DaemonError> {
+) -> Result<(BioKeyDeviceInfo, Zeroizing<[u8; 32]>), DaemonError> {
     let key = KeyBytes::random();
     let mut fallback = [0u8; 32];
     fallback.copy_from_slice(key.as_bytes());
-    let (device, matched, secret) =
-        transport.bind_verify_and_ensure_secret(min_score, &fallback)?;
-    Ok((device, matched, secret))
+    let (device, secret) = transport.bind_and_ensure_secret(&fallback)?;
+    Ok((device, secret))
 }
 
 pub fn read_verified_biokey_secret(
@@ -281,7 +278,18 @@ pub fn read_verified_biokey_secret(
     min_score: u16,
     allowed_slots: &[u16],
 ) -> Result<(Zeroizing<[u8; 32]>, u16, u16), DaemonError> {
-    let (matched, secret) = transport.identify_and_read_secret(min_score, allowed_slots)?;
+    let never = AtomicBool::new(false);
+    read_verified_biokey_secret_cancellable(transport, min_score, allowed_slots, &never)
+}
+
+pub fn read_verified_biokey_secret_cancellable(
+    transport: &dyn BioKeyTransport,
+    min_score: u16,
+    allowed_slots: &[u16],
+    cancel: &AtomicBool,
+) -> Result<(Zeroizing<[u8; 32]>, u16, u16), DaemonError> {
+    let (matched, secret) =
+        transport.identify_and_read_secret_cancellable(min_score, allowed_slots, cancel)?;
     Ok((secret, matched.slot_id, matched.score))
 }
 
@@ -621,7 +629,6 @@ impl DaemonCore {
         Ok(info)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn complete_biokey_bind(
         &mut self,
         port_path: &str,
@@ -629,8 +636,6 @@ impl DaemonCore {
         label: &str,
         min_score: u16,
         device: BioKeyDeviceInfo,
-        matched_slot: u16,
-        score: u16,
         hardware_secret: &[u8; 32],
     ) -> Result<BioKeyBindResult, DaemonError> {
         let slot_id = format!("biokey:{port_path}");
@@ -639,11 +644,7 @@ impl DaemonCore {
         } else {
             label.trim().to_string()
         };
-        let bound_slots = if device.slots.is_empty() {
-            vec![matched_slot]
-        } else {
-            device.slots.clone()
-        };
+        let bound_slots = device.slots.clone();
         let slot =
             self.enroll_quick_unlock_hardware(&slot_id, &display_label, "biokey", hardware_secret)?;
         self.biokey_bindings.insert(
@@ -661,8 +662,6 @@ impl DaemonCore {
         Ok(BioKeyBindResult {
             slot,
             device,
-            matched_slot,
-            score,
             bound_slots,
         })
     }
@@ -682,17 +681,8 @@ impl DaemonCore {
         if self.active_composite.is_none() {
             return Err(DaemonError::VaultLocked);
         }
-        let (device, matched, secret) = bind_biokey_secret(transport, min_score)?;
-        self.complete_biokey_bind(
-            port_path,
-            baud_rate,
-            label,
-            min_score,
-            device,
-            matched.slot_id,
-            matched.score,
-            &secret,
-        )
+        let (device, secret) = bind_biokey_secret(transport)?;
+        self.complete_biokey_bind(port_path, baud_rate, label, min_score, device, &secret)
     }
 
     pub fn unlock_biokey_with_transport(
@@ -785,6 +775,11 @@ impl DaemonCore {
 
     pub fn lock_with_options(&mut self, reason: &str, clear_ssh_override: Option<bool>) {
         let should_clear = clear_ssh_override.unwrap_or(self.config.clear_ssh_agent_on_lock);
+        let already_locked = self.open_db.is_none() && self.active_composite.is_none();
+        let has_ssh = !self.loaded_system_ssh_blobs.is_empty();
+        if already_locked && (!should_clear || !has_ssh) {
+            return;
+        }
         if should_clear {
             self.clear_system_ssh_agent_keys();
         }

@@ -6,9 +6,9 @@ use crate::clipboard::{clear_clipboard_if_ours, copy_concealed_with_auto_clear};
 use crate::error::DaemonError;
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
-    bind_biokey_secret, read_verified_biokey_secret, AgentLease, BackupStatusDto, BioKeyBindResult,
-    DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput, EntrySshPolicyInput,
-    EntrySummaryDto, GroupNodeDto, LoadedSshEntryDto, SyncStatusDto,
+    bind_biokey_secret, read_verified_biokey_secret_cancellable, AgentLease, BackupStatusDto,
+    BioKeyBindResult, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput,
+    EntrySshPolicyInput, EntrySummaryDto, GroupNodeDto, LoadedSshEntryDto, SyncStatusDto,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -21,13 +21,16 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use wire_pass_bio::biokey::{
-    resolve_biokey_port_for_unlock, BioKeyDeviceInfo, BioKeyEnrollResult, BioKeyLedColor,
-    BioKeyLedMode, BioKeyTransport, SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
+    discover_biokey_devices, resolve_biokey_port_for_unlock, BioKeyDeviceInfo, BioKeyEnrollResult,
+    BioKeyLedColor, BioKeyLedMode, BioKeyTransport, SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
+    BIOKEY_USB_PID, BIOKEY_USB_VID,
 };
+use wire_pass_bio::error::BioError;
 use wire_pass_bio::platform::verify_native_os_biometric;
 use wire_pass_bio::provider::DetectedBiometricDevice;
 use wire_pass_core::kdbx_model::MergeReport;
@@ -43,6 +46,27 @@ use wire_pass_sync::{
 pub struct AppState {
     pub daemon: Arc<Mutex<DaemonCore>>,
     pub bearer_token: Arc<String>,
+    pub biokey_active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
+    pub biokey_serial_lock: Arc<Mutex<()>>,
+}
+
+impl AppState {
+    pub fn new(daemon: Arc<Mutex<DaemonCore>>, bearer_token: Arc<String>) -> Self {
+        Self {
+            daemon,
+            bearer_token,
+            biokey_active_cancel: Arc::new(StdMutex::new(None)),
+            biokey_serial_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn cancel_active_biokey(&self) {
+        if let Ok(guard) = self.biokey_active_cancel.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -395,6 +419,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/bio/biokey/bind", post(handle_bio_biokey_bind))
         .route("/v1/bio/biokey/unlock", post(handle_bio_biokey_unlock))
+        .route("/v1/bio/biokey/cancel", post(handle_bio_biokey_cancel))
         .route("/v1/tools/genpass", post(handle_genpass))
         .route(
             "/v1/tools/clipboard",
@@ -438,15 +463,43 @@ async fn handle_unlock(
     Json(req): Json<UnlockRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
+    st.cancel_active_biokey();
+    let enable_quick = req.enable_quick_unlock.unwrap_or(true);
+    {
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .unlock_with_options(
+                req.master_password.as_deref(),
+                req.keyfile_path.as_deref(),
+                enable_quick,
+                req.read_only.unwrap_or(false),
+            )
+            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    }
+    if enable_quick {
+        let biokey_port = discover_biokey_devices()
+            .into_iter()
+            .find(|d| d.vendor_id == Some(BIOKEY_USB_VID) && d.product_id == Some(BIOKEY_USB_PID))
+            .map(|d| d.path);
+        if let Some(port_path) = biokey_port {
+            let _serial_guard = st.biokey_serial_lock.lock().await;
+            let transport = SerialBioKeyTransport::new(port_path.clone(), BIOKEY_DEFAULT_BAUD);
+            if let Ok(Ok((device, secret))) =
+                tokio::task::spawn_blocking(move || bind_biokey_secret(&transport)).await
+            {
+                let mut daemon = st.daemon.lock().await;
+                let _ = daemon.complete_biokey_bind(
+                    &port_path,
+                    BIOKEY_DEFAULT_BAUD,
+                    "BioKey",
+                    0,
+                    device,
+                    &secret,
+                );
+            }
+        }
+    }
     let mut daemon = st.daemon.lock().await;
-    daemon
-        .unlock_with_options(
-            req.master_password.as_deref(),
-            req.keyfile_path.as_deref(),
-            req.enable_quick_unlock.unwrap_or(true),
-            req.read_only.unwrap_or(false),
-        )
-        .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
     Ok(Json(daemon.status()))
 }
 
@@ -922,6 +975,8 @@ async fn handle_bio_biokey_probe(
     check_auth(&headers, &st.bearer_token)?;
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
     let info = tokio::task::spawn_blocking(move || transport.probe())
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -941,6 +996,8 @@ async fn handle_bio_biokey_led(
     let speed = req.speed.unwrap_or(0x80);
     let color = req.color;
     let count = req.count.unwrap_or(2);
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
     tokio::task::spawn_blocking(move || transport.set_aura_led(mode, speed, color, count))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -957,6 +1014,8 @@ async fn handle_bio_biokey_enroll_finger(
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let slot_id = req.slot_id;
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
     let enrolled = tokio::task::spawn_blocking(move || transport.auto_enroll(slot_id))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -973,6 +1032,8 @@ async fn handle_bio_biokey_delete_finger(
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let slot_id = req.slot_id;
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
     let info = tokio::task::spawn_blocking(move || transport.delete_slot(slot_id))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -994,30 +1055,31 @@ async fn handle_bio_biokey_bind(
     }
     let port_path = req.port_path.trim().to_string();
     let baud_rate = req.baud_rate.unwrap_or(BIOKEY_DEFAULT_BAUD);
-    let min_score = req.min_score.unwrap_or(50);
+    let min_score = req.min_score.unwrap_or(0);
     let transport =
         build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
-    let (device, matched, secret) =
-        tokio::task::spawn_blocking(move || bind_biokey_secret(&transport, min_score))
-            .await
-            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
+    let (device, secret) = tokio::task::spawn_blocking(move || bind_biokey_secret(&transport))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let mut daemon = st.daemon.lock().await;
     let label = req.label.unwrap_or_else(|| "BioKey".to_string());
     let bound = daemon
-        .complete_biokey_bind(
-            &port_path,
-            baud_rate,
-            &label,
-            min_score,
-            device,
-            matched.slot_id,
-            matched.score,
-            &secret,
-        )
+        .complete_biokey_bind(&port_path, baud_rate, &label, min_score, device, &secret)
         .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(bound))
+}
+
+async fn handle_bio_biokey_cancel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    st.cancel_active_biokey();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn handle_bio_biokey_unlock(
@@ -1056,16 +1118,43 @@ async fn handle_bio_biokey_unlock(
     let min_score = req
         .min_score
         .or_else(|| binding.as_ref().map(|b| b.min_score))
-        .unwrap_or(50);
+        .unwrap_or(0);
     let allowed_slots = binding.map(|b| b.bound_slots).unwrap_or_default();
     let transport =
         build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
-    let (secret, _finger_slot, _score) = tokio::task::spawn_blocking(move || {
-        read_verified_biokey_secret(&transport, min_score, &allowed_slots)
+
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+        *guard = Some(Arc::clone(&cancel_flag));
+    }
+    let cancel_for_task = Arc::clone(&cancel_flag);
+    let verify_res = tokio::task::spawn_blocking(move || {
+        read_verified_biokey_secret_cancellable(
+            &transport,
+            min_score,
+            &allowed_slots,
+            &cancel_for_task,
+        )
     })
-    .await
-    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+    .await;
+    if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+    let (secret, _finger_slot, _score) = verify_res
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| match e {
+            DaemonError::Bio(BioError::UserCancelled) => {
+                err_resp(StatusCode::REQUEST_TIMEOUT, "biokey_cancelled")
+            }
+            other => err_resp(StatusCode::UNAUTHORIZED, other.to_string()),
+        })?;
 
     let mut daemon = st.daemon.lock().await;
     daemon

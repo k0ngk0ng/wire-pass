@@ -2,6 +2,7 @@ use biokey_r503::frame;
 use ed25519_dalek::{Signer, SigningKey};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
+use std::sync::atomic::AtomicBool;
 use wire_pass_bio::biokey::{
     deduplicate_serial_port_names, select_active_biokey_port, BioKeyConfig, BioKeyLedColor,
     BioKeyLedMode, BioKeyProvider, BioKeySession, MockBioKeyTransport, BIOKEY_DEFAULT_ADDRESS,
@@ -572,6 +573,13 @@ fn biokey_sdk_session_runs_inventory_auto_enroll_identify_notepad_led_and_delete
         Err(BioError::VerificationFailed(_))
     ));
 
+    let cancel_now = AtomicBool::new(true);
+    assert!(matches!(
+        session.identify_cancellable(&cancel_now),
+        Err(BioError::UserCancelled)
+    ));
+
     let inner = session.into_inner();
     assert!(!inner.led_calls.is_empty());
+    assert_eq!(inner.led_calls.last().copied().map(|c| c[0]), Some(4));
 }

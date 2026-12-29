@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub const BIOKEY_USB_VID: u16 = 0xCAFE;
@@ -215,36 +217,129 @@ impl<T: Read + Write> BioKeySession<T> {
     }
 
     pub fn identify(&mut self) -> Result<BioKeyMatchResult, BioError> {
+        let never_cancel = AtomicBool::new(false);
+        self.identify_cancellable(&never_cancel)
+    }
+
+    pub fn identify_cancellable(
+        &mut self,
+        cancel: &AtomicBool,
+    ) -> Result<BioKeyMatchResult, BioError> {
         self.ensure_verified()?;
+        if cancel.load(Ordering::Acquire) {
+            let _ = self.dev.aura_led_config(
+                BioKeyLedMode::AlwaysOff.code(),
+                0,
+                BioKeyLedColor::Blue.code(),
+                0,
+            );
+            return Err(BioError::UserCancelled);
+        }
+        let inv = self.dev.inventory().map_err(map_sdk_error)?;
+        if inv.slots.is_empty() {
+            return Err(map_sdk_error(SdkError::Empty));
+        }
         let _ = self.dev.aura_led_config(
             BioKeyLedMode::Breathing.code(),
             0x80,
             BioKeyLedColor::Blue.code(),
             0,
         );
-        match self.dev.identify() {
-            Ok(hit) => {
+        let start = Instant::now();
+        let mut free = 0u8;
+        while start.elapsed() < Duration::from_secs(12) {
+            if cancel.load(Ordering::Acquire) {
                 let _ = self.dev.aura_led_config(
-                    BioKeyLedMode::Flashing.code(),
-                    0x40,
-                    BioKeyLedColor::Green.code(),
-                    2,
+                    BioKeyLedMode::AlwaysOff.code(),
+                    0,
+                    BioKeyLedColor::Blue.code(),
+                    0,
                 );
-                Ok(BioKeyMatchResult {
-                    slot_id: hit.slot,
-                    score: hit.score,
-                })
+                return Err(BioError::UserCancelled);
             }
-            Err(err) => {
+            std::thread::sleep(Duration::from_millis(75));
+            if cancel.load(Ordering::Acquire) {
+                let _ = self.dev.aura_led_config(
+                    BioKeyLedMode::AlwaysOff.code(),
+                    0,
+                    BioKeyLedColor::Blue.code(),
+                    0,
+                );
+                return Err(BioError::UserCancelled);
+            }
+            match self.dev.get_image_ex() {
+                Err(SdkError::Sensor { ack: 2, .. }) => {
+                    free = free.saturating_add(1);
+                    continue;
+                }
+                Err(SdkError::Sensor { ack: 3 | 7, .. }) if free < 3 => {
+                    free = 0;
+                    continue;
+                }
+                Err(err) => {
+                    let _ = self.dev.aura_led_config(
+                        BioKeyLedMode::Flashing.code(),
+                        0x40,
+                        BioKeyLedColor::Red.code(),
+                        3,
+                    );
+                    return Err(map_sdk_error(err));
+                }
+                Ok(()) if free < 3 => {
+                    free = 0;
+                    continue;
+                }
+                Ok(()) => {}
+            }
+            if let Err(err) = self.dev.gen_char(1) {
                 let _ = self.dev.aura_led_config(
                     BioKeyLedMode::Flashing.code(),
                     0x40,
                     BioKeyLedColor::Red.code(),
                     3,
                 );
-                Err(map_sdk_error(err))
+                return Err(map_sdk_error(err));
+            }
+            match self.dev.search(1, 0, inv.parameters.capacity) {
+                Ok(hit) => {
+                    if !inv.slots.contains(&hit.slot) {
+                        let _ = self.dev.aura_led_config(
+                            BioKeyLedMode::Flashing.code(),
+                            0x40,
+                            BioKeyLedColor::Red.code(),
+                            3,
+                        );
+                        return Err(map_sdk_error(SdkError::Inconsistent));
+                    }
+                    let _ = self.dev.aura_led_config(
+                        BioKeyLedMode::Flashing.code(),
+                        0x40,
+                        BioKeyLedColor::Green.code(),
+                        2,
+                    );
+                    return Ok(BioKeyMatchResult {
+                        slot_id: hit.slot,
+                        score: hit.score,
+                    });
+                }
+                Err(err) => {
+                    let _ = self.dev.aura_led_config(
+                        BioKeyLedMode::Flashing.code(),
+                        0x40,
+                        BioKeyLedColor::Red.code(),
+                        3,
+                    );
+                    return Err(map_sdk_error(err));
+                }
             }
         }
+        let _ = self.dev.aura_led_config(
+            BioKeyLedMode::AlwaysOff.code(),
+            0,
+            BioKeyLedColor::Blue.code(),
+            0,
+        );
+        Err(map_sdk_error(SdkError::Timeout))
     }
 
     pub fn auto_enroll(
@@ -364,42 +459,35 @@ impl<T: Read + Write> BioKeySession<T> {
         Ok(Zeroizing::new(*fallback_secret))
     }
 
-    fn verify_and_bind(
+    fn bind_and_ensure_secret(
         &mut self,
         port_path: &str,
         baud_rate: u32,
-        min_score: u16,
         fallback_secret: &[u8; 32],
-    ) -> Result<(BioKeyDeviceInfo, BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
+    ) -> Result<(BioKeyDeviceInfo, Zeroizing<[u8; 32]>), BioError> {
         let info = self.probe(port_path, baud_rate)?;
         if info.slots.is_empty() {
             return Err(BioError::VerificationFailed(
                 "BioKey fingerprint library is empty; enroll a finger first".into(),
             ));
         }
-        let matched = self.identify()?;
-        if matched.score < min_score {
-            return Err(BioError::VerificationFailed(format!(
-                "BioKey score {} below threshold {}",
-                matched.score, min_score
-            )));
-        }
-        if !info.slots.contains(&matched.slot_id) {
-            return Err(BioError::ProtocolError(format!(
-                "BioKey matched slot {} not present in inventory",
-                matched.slot_id
-            )));
-        }
         let secret = self.ensure_notepad_secret_inner(fallback_secret)?;
-        Ok((info, matched, secret))
+        let _ = self.dev.aura_led_config(
+            BioKeyLedMode::Flashing.code(),
+            0x40,
+            BioKeyLedColor::Green.code(),
+            2,
+        );
+        Ok((info, secret))
     }
 
-    fn verify_and_read_secret(
+    fn verify_and_read_secret_cancellable(
         &mut self,
         min_score: u16,
         allowed_slots: &[u16],
+        cancel: &AtomicBool,
     ) -> Result<(BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
-        let matched = self.identify()?;
+        let matched = self.identify_cancellable(cancel)?;
         if matched.score < min_score {
             return Err(BioError::VerificationFailed(format!(
                 "BioKey score {} below threshold {}",
@@ -445,35 +533,21 @@ pub trait BioKeyTransport: Send + Sync {
     fn read_notepad(&self, page: u8) -> Result<[u8; 32], BioError>;
     fn write_notepad(&self, page: u8, data: &[u8; 32]) -> Result<(), BioError>;
 
-    fn bind_verify_and_ensure_secret(
+    fn bind_and_ensure_secret(
         &self,
-        min_score: u16,
         fallback_secret: &[u8; 32],
-    ) -> Result<(BioKeyDeviceInfo, BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
+    ) -> Result<(BioKeyDeviceInfo, Zeroizing<[u8; 32]>), BioError> {
         let info = self.probe()?;
         if info.slots.is_empty() {
             return Err(BioError::VerificationFailed(
                 "BioKey fingerprint library is empty; enroll a finger first".into(),
             ));
         }
-        let matched = self.identify()?;
-        if matched.score < min_score {
-            return Err(BioError::VerificationFailed(format!(
-                "BioKey score {} below threshold {}",
-                matched.score, min_score
-            )));
-        }
-        if !info.slots.contains(&matched.slot_id) {
-            return Err(BioError::ProtocolError(format!(
-                "BioKey matched slot {} not present in inventory",
-                matched.slot_id
-            )));
-        }
         if let Ok(meta) = self.read_notepad(BIOKEY_NOTEPAD_META_PAGE) {
             if &meta[0..8] == BIOKEY_NOTEPAD_MAGIC {
                 let existing = self.read_notepad(BIOKEY_NOTEPAD_SECRET_PAGE)?;
                 if existing.iter().any(|&b| b != 0) {
-                    return Ok((info, matched, Zeroizing::new(existing)));
+                    return Ok((info, Zeroizing::new(existing)));
                 }
             }
         }
@@ -481,14 +555,18 @@ pub trait BioKeyTransport: Send + Sync {
         meta[0..8].copy_from_slice(BIOKEY_NOTEPAD_MAGIC);
         self.write_notepad(BIOKEY_NOTEPAD_SECRET_PAGE, fallback_secret)?;
         self.write_notepad(BIOKEY_NOTEPAD_META_PAGE, &meta)?;
-        Ok((info, matched, Zeroizing::new(*fallback_secret)))
+        Ok((info, Zeroizing::new(*fallback_secret)))
     }
 
-    fn identify_and_read_secret(
+    fn identify_and_read_secret_cancellable(
         &self,
         min_score: u16,
         allowed_slots: &[u16],
+        cancel: &AtomicBool,
     ) -> Result<(BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(BioError::UserCancelled);
+        }
         let matched = self.identify()?;
         if matched.score < min_score {
             return Err(BioError::VerificationFailed(format!(
@@ -510,6 +588,15 @@ pub trait BioKeyTransport: Send + Sync {
         }
         let secret = self.read_notepad(BIOKEY_NOTEPAD_SECRET_PAGE)?;
         Ok((matched, Zeroizing::new(secret)))
+    }
+
+    fn identify_and_read_secret(
+        &self,
+        min_score: u16,
+        allowed_slots: &[u16],
+    ) -> Result<(BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
+        let never = AtomicBool::new(false);
+        self.identify_and_read_secret_cancellable(min_score, allowed_slots, &never)
     }
 }
 
@@ -739,22 +826,22 @@ impl BioKeyTransport for SerialBioKeyTransport {
         session.write_notepad(page, data)
     }
 
-    fn bind_verify_and_ensure_secret(
+    fn bind_and_ensure_secret(
         &self,
-        min_score: u16,
         fallback_secret: &[u8; 32],
-    ) -> Result<(BioKeyDeviceInfo, BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
+    ) -> Result<(BioKeyDeviceInfo, Zeroizing<[u8; 32]>), BioError> {
         let mut session = self.open_session()?;
-        session.verify_and_bind(&self.port_path, self.baud_rate, min_score, fallback_secret)
+        session.bind_and_ensure_secret(&self.port_path, self.baud_rate, fallback_secret)
     }
 
-    fn identify_and_read_secret(
+    fn identify_and_read_secret_cancellable(
         &self,
         min_score: u16,
         allowed_slots: &[u16],
+        cancel: &AtomicBool,
     ) -> Result<(BioKeyMatchResult, Zeroizing<[u8; 32]>), BioError> {
         let mut session = self.open_session()?;
-        session.verify_and_read_secret(min_score, allowed_slots)
+        session.verify_and_read_secret_cancellable(min_score, allowed_slots, cancel)
     }
 }
 

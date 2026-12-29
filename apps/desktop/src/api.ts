@@ -195,8 +195,6 @@ export interface BioKeyEnrollResult {
 export interface BioKeyBindResult {
   slot: QuickUnlockSlotInfo;
   device: BioKeyDeviceInfo;
-  matched_slot: number;
-  score: number;
   bound_slots: number[];
 }
 
@@ -770,10 +768,12 @@ export class DaemonClient {
     slotId: string,
     readOnly = false,
     portPath?: string,
-    baudRate?: number
+    baudRate?: number,
+    signal?: AbortSignal
   ): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/bio/biokey/unlock', {
       method: 'POST',
+      signal,
       body: JSON.stringify({
         slot_id: slotId,
         port_path: portPath ?? null,
@@ -781,6 +781,10 @@ export class DaemonClient {
         read_only: readOnly
       })
     });
+  }
+
+  cancelBioKey(): Promise<void> {
+    return this.request<void>('/v1/bio/biokey/cancel', { method: 'POST' });
   }
 
   cliLeases(): Promise<AgentLease[]> {

@@ -688,10 +688,7 @@ fn start_embedded_daemon(
     let sweep_arc = Arc::clone(&daemon_arc);
     let ssh_arc = Arc::clone(&daemon_arc);
     let state_arc = Arc::clone(&daemon_arc);
-    let app_state = AppState {
-        daemon: daemon_arc,
-        bearer_token: Arc::new(bearer_token.clone()),
-    };
+    let app_state = AppState::new(daemon_arc, Arc::new(bearer_token.clone()));
     let router = build_router(app_state);
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();

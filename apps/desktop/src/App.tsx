@@ -479,6 +479,13 @@ function AppContent({
   const [unlockReadOnly, setUnlockReadOnly] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
   const [unlockingSlotId, setUnlockingSlotId] = useState<string | null>(null);
+  const [windowActive, setWindowActive] = useState(
+    () => typeof document !== 'undefined' && !document.hidden && document.hasFocus()
+  );
+  const [bioKeyWakeSeq, setBioKeyWakeSeq] = useState(0);
+  const bioKeyAbortRef = useRef<AbortController | null>(null);
+  const autoBioKeyWakeHandledRef = useRef<number>(-1);
+  const wasLockedRef = useRef<boolean>(true);
 
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
   const [bioKeyPort, setBioKeyPort] = useState('');
@@ -1164,6 +1171,8 @@ function AppContent({
       } else {
         setShowWizard(false);
         setNav('all');
+        setWindowActive(true);
+        setBioKeyWakeSeq((n) => n + 1);
         window.setTimeout(() => {
           document.getElementById('unlock-pass')?.focus();
         }, 40);
@@ -1238,11 +1247,145 @@ function AppContent({
     notify(t('已清空剪贴板', 'Clipboard cleared'));
   }
 
+  const stopBioKeyListening = useCallback(() => {
+    const ctrl = bioKeyAbortRef.current;
+    bioKeyAbortRef.current = null;
+    if (ctrl) {
+      ctrl.abort();
+      if (token) {
+        void client.cancelBioKey().catch(() => null);
+      }
+    }
+    setUnlockingSlotId(null);
+  }, [client, token]);
+
+  const startBioKeyUnlock = useCallback(
+    async (slot: QuickUnlockSlotInfo, autoTriggered: boolean) => {
+      if (bioKeyAbortRef.current) {
+        return;
+      }
+      const ctrl = new AbortController();
+      bioKeyAbortRef.current = ctrl;
+      setUnlockingSlotId(slot.slot_id);
+      if (!autoTriggered) {
+        setError(null);
+      }
+      try {
+        await client.unlockBioKey(slot.slot_id, unlockReadOnly, undefined, undefined, ctrl.signal);
+        if (bioKeyAbortRef.current === ctrl) {
+          bioKeyAbortRef.current = null;
+        }
+        setUnlockingSlotId(null);
+        await refresh();
+        notify(
+          unlockReadOnly
+            ? t('已只读打开数据库', 'Vault opened in read-only mode')
+            : t('BioKey 指纹解锁成功', 'Unlocked with BioKey')
+        );
+      } catch (err) {
+        if (bioKeyAbortRef.current === ctrl) {
+          bioKeyAbortRef.current = null;
+        }
+        setUnlockingSlotId(null);
+        const msg = err instanceof Error ? err.message : '';
+        const isAbort =
+          ctrl.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          msg.includes('biokey_cancelled');
+        if (isAbort) {
+          return;
+        }
+        const isTimeout = msg.toLowerCase().includes('timed out');
+        if (autoTriggered && isTimeout) {
+          return;
+        }
+        setError(
+          msg ||
+            t('BioKey 指纹解锁失败，请重试或使用主密码', 'BioKey unlock failed. Retry or use master password.')
+        );
+      }
+    },
+    [client, notify, refresh, t, unlockReadOnly]
+  );
+
+  useEffect(() => {
+    const onFocus = () => {
+      setWindowActive(true);
+      setBioKeyWakeSeq((n) => n + 1);
+    };
+    const onBlur = () => {
+      setWindowActive(false);
+      stopBioKeyListening();
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        setWindowActive(false);
+        stopBioKeyListening();
+      } else {
+        setWindowActive(true);
+        setBioKeyWakeSeq((n) => n + 1);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [stopBioKeyListening]);
+
+  useEffect(() => {
+    const locked = Boolean(status?.locked);
+    if (locked && !wasLockedRef.current) {
+      setBioKeyWakeSeq((n) => n + 1);
+    }
+    wasLockedRef.current = locked;
+  }, [status?.locked]);
+
+  useEffect(() => {
+    const isVaultTab =
+      nav === 'all' || nav === 'ai' || nav === 'trash' || nav.startsWith('group:');
+    const biokeySlot = status?.quick_unlock_slots.find((s) => s.provider === 'biokey') ?? null;
+    if (!isVaultTab || showWizard || !status?.locked || !windowActive || !biokeySlot) {
+      if (bioKeyAbortRef.current) {
+        stopBioKeyListening();
+      }
+      return;
+    }
+    if (unlocking || bioKeyAbortRef.current !== null) {
+      return;
+    }
+    if (autoBioKeyWakeHandledRef.current === bioKeyWakeSeq) {
+      return;
+    }
+    autoBioKeyWakeHandledRef.current = bioKeyWakeSeq;
+    void startBioKeyUnlock(biokeySlot, true);
+  }, [
+    nav,
+    showWizard,
+    status?.locked,
+    status?.quick_unlock_slots,
+    windowActive,
+    bioKeyWakeSeq,
+    unlocking,
+    startBioKeyUnlock,
+    stopBioKeyListening
+  ]);
+
+  useEffect(() => {
+    return () => {
+      stopBioKeyListening();
+    };
+  }, [stopBioKeyListening]);
+
   async function handleUnlock() {
     if (!masterPass && !unlockKeyfile.trim()) {
       setError(t('请输入主密码或选择密钥文件', 'Enter a master password or choose a keyfile'));
       return;
     }
+    stopBioKeyListening();
     setUnlocking(true);
     setError(null);
     try {
@@ -1266,21 +1409,19 @@ function AppContent({
   }
 
   async function handleQuickUnlock(slot: QuickUnlockSlotInfo) {
+    if (slot.provider === 'biokey') {
+      if (unlockingSlotId === slot.slot_id) {
+        stopBioKeyListening();
+        return;
+      }
+      await startBioKeyUnlock(slot, false);
+      return;
+    }
     setUnlocking(true);
     setUnlockingSlotId(slot.slot_id);
     setError(null);
     try {
-      if (slot.provider === 'biokey') {
-        notify(
-          t(
-            '先抬手，再将手指放到 BioKey 传感器上…',
-            'Lift, then place finger on BioKey sensor…'
-          )
-        );
-        await client.unlockBioKey(slot.slot_id, unlockReadOnly);
-      } else {
-        await client.quickUnlock(slot.slot_id, undefined, unlockReadOnly);
-      }
+      await client.quickUnlock(slot.slot_id, undefined, unlockReadOnly);
       await refresh();
       notify(
         unlockReadOnly
@@ -1425,25 +1566,23 @@ function AppContent({
       return;
     }
     setBioKeyBusy(true);
-    setBioKeyMsg(
-      t(
-        '先抬手，再将已录手指放到 BioKey 传感器上验证绑定…',
-        'Lift, then place an enrolled finger on BioKey to bind…'
-      )
-    );
+    setError(null);
+    setBioKeyMsg(null);
     try {
       const res = await client.bindBioKey(port, bioKeyBaud, 'BioKey');
       setBioKeyInfo(res.device);
       await refresh();
       setBioKeyMsg(
         t(
-          `绑定完成 · 命中槽位 #${res.matched_slot} · 得分 ${res.score} · 已关联 ${res.bound_slots.length} 个槽位`,
-          `Bound · Matched slot #${res.matched_slot} · Score ${res.score} · Linked ${res.bound_slots.length} slot(s)`
+          `绑定完成 · 已关联 ${res.bound_slots.length} 个指纹槽位`,
+          `Bound · Linked ${res.bound_slots.length} finger slot(s)`
         )
       );
       notify(t('已绑定 BioKey 快速解锁', 'BioKey quick unlock bound'));
     } catch (err) {
-      setBioKeyMsg(err instanceof Error ? err.message : t('绑定 BioKey 失败', 'BioKey binding failed'));
+      const msg = err instanceof Error ? err.message : t('绑定 BioKey 失败', 'BioKey binding failed');
+      setBioKeyMsg(msg);
+      setError(msg);
     } finally {
       setBioKeyBusy(false);
     }
@@ -2991,14 +3130,14 @@ function AppContent({
                       key={slot.slot_id}
                       type="button"
                       className="btn primary full"
-                      disabled={unlocking}
+                      disabled={unlocking && slot.provider !== 'biokey'}
                       onClick={() => void handleQuickUnlock(slot)}
                     >
                       <FingerprintIcon size={16} />
                       <span>
-                        {unlocking && unlockingSlotId === slot.slot_id && slot.provider === 'biokey'
-                          ? t('先抬手，再轻触 BioKey 指纹…', 'Lift, then touch BioKey…')
-                          : t(`生物识别快速解锁 · ${slot.label}`, `Biometric Quick Unlock · ${slot.label}`)}
+                        {unlockingSlotId === slot.slot_id && slot.provider === 'biokey'
+                          ? t('等待 BioKey 指纹 · 点击取消', 'Listening on BioKey · Click to cancel')
+                          : t(`指纹快速解锁 · ${slot.label}`, `Quick Unlock · ${slot.label}`)}
                       </span>
                     </button>
                   ))}
