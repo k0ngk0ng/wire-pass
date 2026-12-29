@@ -1790,6 +1790,16 @@ impl DaemonCore {
                     circuit_tripped: self.rate_limiter.is_tripped(),
                 }
             }
+            BrowserRequest::RequestUnlock => {
+                let state = if self.open_db.is_some() {
+                    "warm".to_string()
+                } else {
+                    "locked".to_string()
+                };
+                self.audit
+                    .record("browser", "browser_request_unlock", "desktop", "ok");
+                BrowserResponse::UnlockRequested { state }
+            }
             BrowserRequest::Lock => {
                 self.lock("browser_requested");
                 BrowserResponse::Locked

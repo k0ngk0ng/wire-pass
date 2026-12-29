@@ -38,6 +38,7 @@ interface PopupMessages {
   notConnected: string;
   blocked: string;
   vaultLockedPrompt: string;
+  unlockButton: string;
 }
 
 const POPUP_MESSAGES: Record<ExtensionLocale, PopupMessages> = {
@@ -57,7 +58,8 @@ const POPUP_MESSAGES: Record<ExtensionLocale, PopupMessages> = {
     totpAria: (title: string) => `Copy TOTP for ${title}`,
     notConnected: 'Not connected to WirePass desktop',
     blocked: 'Blocked',
-    vaultLockedPrompt: 'Vault is locked. Unlock it in WirePass desktop.'
+    vaultLockedPrompt: 'Vault is locked. Unlock it in WirePass desktop.',
+    unlockButton: 'Unlock WirePass'
   },
   zh: {
     sasAria: '会话核验码',
@@ -75,7 +77,8 @@ const POPUP_MESSAGES: Record<ExtensionLocale, PopupMessages> = {
     totpAria: (title: string) => `复制 ${title} 的动态验证码`,
     notConnected: '未连接到 WirePass 桌面端',
     blocked: '已拦截',
-    vaultLockedPrompt: '保险库已锁定，请先在桌面端解锁'
+    vaultLockedPrompt: '保险库已锁定，请先在桌面端解锁',
+    unlockButton: '解锁 WirePass'
   }
 };
 
@@ -210,6 +213,30 @@ async function refreshPopup(): Promise<void> {
     }
   } else {
     originEl.textContent = query.message ?? query.code ?? text.vaultLockedPrompt;
+    if (st.state !== 'warm' && st.status !== 'error') {
+      const unlockBtn = document.createElement('button');
+      unlockBtn.type = 'button';
+      unlockBtn.className = 'candidate-btn';
+      unlockBtn.textContent = text.unlockButton;
+      unlockBtn.addEventListener('click', () => {
+        void sendBg({ type: 'request_unlock' });
+        let tries = 0;
+        const timer = window.setInterval(() => {
+          tries += 1;
+          if (tries > 30) {
+            window.clearInterval(timer);
+            return;
+          }
+          void sendBg({ type: 'status' }).then((nextSt) => {
+            if (nextSt.state === 'warm') {
+              window.clearInterval(timer);
+              void refreshPopup();
+            }
+          });
+        }, 1000);
+      });
+      listEl.appendChild(unlockBtn);
+    }
   }
 }
 

@@ -7,12 +7,14 @@ import {
   buildFillRequest,
   buildOriginQuery,
   buildTotpRequest,
+  buildUnlockRequest,
   computeChromeExtensionIdFromPublicKey,
   computePopoverPosition,
   createEphemeralKeyMaterial,
   detectAutofillTargets,
   extractSafeOrigin,
   findLoginInputs,
+  isClickInsideOverlayHost,
   resolveLocale
 } from '../dist/lib/core.js';
 
@@ -151,4 +153,67 @@ test('store package artifacts exist for Chrome Web Store, Edge Add-ons, and Fire
   assert.equal(storeChromeManifest.key, undefined);
   assert.equal(storeChromeManifest.manifest_version, 3);
   assert.equal(storeChromeManifest.icons['128'], 'icon-128.png');
+});
+
+test('isClickInsideOverlayHost handles Closed Shadow DOM retargeting to host', () => {
+  const overlayHost = { id: 'wirepass-autofill-host' };
+  const pageInput = { id: 'email-input' };
+  const docEl = { id: 'html' };
+  const doc = { id: 'document' };
+
+  assert.equal(
+    isClickInsideOverlayHost(overlayHost, overlayHost, [overlayHost, docEl, doc]),
+    true
+  );
+  assert.equal(
+    isClickInsideOverlayHost(overlayHost, pageInput, [overlayHost, docEl, doc]),
+    true
+  );
+  assert.equal(
+    isClickInsideOverlayHost(overlayHost, pageInput, [pageInput, docEl, doc]),
+    false
+  );
+  assert.equal(isClickInsideOverlayHost(null, overlayHost, [overlayHost]), false);
+});
+
+test('buildUnlockRequest builds desktop unlock summon payload', () => {
+  assert.deepEqual(buildUnlockRequest(), { op: 'request_unlock' });
+});
+
+test('detectAutofillTargets and findLoginInputs handle Chinese SPA email/password inputs without form element', () => {
+  const inputs = [
+    {
+      type: 'text',
+      name: '',
+      autocomplete: '',
+      visible: true,
+      formKey: '__doc__',
+      disabled: false,
+      readOnly: false,
+      placeholder: '输入邮箱',
+      ariaLabel: ''
+    },
+    {
+      type: 'password',
+      name: '',
+      autocomplete: '',
+      visible: true,
+      formKey: '__doc__',
+      disabled: false,
+      readOnly: false,
+      placeholder: '输入密码',
+      ariaLabel: ''
+    }
+  ];
+  const targets = detectAutofillTargets(inputs);
+  assert.deepEqual(
+    targets.map((t) => [t.input.placeholder, t.role]),
+    [
+      ['输入邮箱', 'username'],
+      ['输入密码', 'password']
+    ]
+  );
+  const matched = findLoginInputs(inputs, '__doc__');
+  assert.equal(matched.username?.placeholder, '输入邮箱');
+  assert.equal(matched.password?.placeholder, '输入密码');
 });

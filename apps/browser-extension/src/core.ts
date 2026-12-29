@@ -18,6 +18,10 @@ export interface TotpRequestPayload {
   entry_id: string;
 }
 
+export interface UnlockRequestPayload {
+  op: 'request_unlock';
+}
+
 export interface LoginInputDescriptor {
   type: string;
   name: string;
@@ -152,6 +156,23 @@ export function buildTotpRequest(rawUrl: string, entryId: string): TotpRequestPa
   };
 }
 
+export function buildUnlockRequest(): UnlockRequestPayload {
+  return {
+    op: 'request_unlock'
+  };
+}
+
+export function isClickInsideOverlayHost(
+  host: EventTarget | null,
+  target: EventTarget | null,
+  composedPath: readonly EventTarget[]
+): boolean {
+  if (!host) {
+    return false;
+  }
+  return target === host || composedPath.includes(host);
+}
+
 export async function createEphemeralKeyMaterial(): Promise<EphemeralKeyMaterial> {
   const raw = new Uint8Array(32);
   const nonce = new Uint8Array(16);
@@ -176,7 +197,7 @@ export async function computeChromeExtensionIdFromPublicKey(publicKeyB64: string
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   let id = '';
   for (let i = 0; i < 16; i += 1) {
-    const b = digest[i];
+    const b = digest[i] ?? 0;
     id += String.fromCharCode(97 + (b >> 4));
     id += String.fromCharCode(97 + (b & 0x0f));
   }
@@ -249,7 +270,7 @@ export function detectAutofillTargets<T extends LoginInputDescriptor>(
   const eligible: Array<{ input: T; formKey: string; index: number }> = [];
   for (let i = 0; i < inputs.length; i += 1) {
     const input = inputs[i];
-    if (!input.visible || input.disabled || input.readOnly) {
+    if (!input || !input.visible || input.disabled || input.readOnly) {
       continue;
     }
     const type = input.type.toLowerCase();
@@ -301,7 +322,7 @@ export function detectAutofillTargets<T extends LoginInputDescriptor>(
     if (firstPwPos > 0) {
       for (let i = firstPwPos - 1; i >= 0; i -= 1) {
         const prev = formItems[i];
-        if (!assigned.has(prev.index) && isGenericUsernameCandidate(prev.input)) {
+        if (prev && !assigned.has(prev.index) && isGenericUsernameCandidate(prev.input)) {
           assigned.set(prev.index, {
             input: prev.input,
             role: 'username',

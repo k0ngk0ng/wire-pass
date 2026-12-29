@@ -5,6 +5,7 @@ import {
   ExtensionLocale,
   extractSafeOrigin,
   findLoginInputs,
+  isClickInsideOverlayHost,
   LoginInputDescriptor,
   resolveLocale
 } from './core';
@@ -46,6 +47,7 @@ interface InlineCopy {
   unlocked: string;
   locked: string;
   loading: string;
+  unlockAction: string;
   retry: string;
   fill: string;
   totp: string;
@@ -62,6 +64,7 @@ const INLINE_COPY: Record<ExtensionLocale, InlineCopy> = {
     unlocked: 'Unlocked',
     locked: 'Locked',
     loading: 'Loading credentials…',
+    unlockAction: 'Unlock WirePass',
     retry: 'Retry',
     fill: 'Fill',
     totp: '2FA',
@@ -76,6 +79,7 @@ const INLINE_COPY: Record<ExtensionLocale, InlineCopy> = {
     unlocked: '已解锁',
     locked: '已锁定',
     loading: '正在获取匹配账号…',
+    unlockAction: '解锁 WirePass',
     retry: '重试',
     fill: '填充',
     totp: '验证码',
@@ -289,6 +293,24 @@ const SHADOW_STYLES = `
   align-items: center;
   gap: 8px;
 }
+.wp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.wp-unlock {
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid #3b82f6;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wp-unlock:hover {
+  background: #1d4ed8;
+}
 .wp-retry {
   padding: 5px 12px;
   border-radius: 7px;
@@ -355,13 +377,29 @@ function collectDomDescriptors(): DomInputDescriptor[] {
 }
 
 function setReactSafeValue(input: HTMLInputElement, value: string): void {
+  try {
+    input.focus({ preventScroll: true });
+  } catch {
+    input.focus();
+  }
   const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   if (descriptor?.set) {
     descriptor.set.call(input, value);
   } else {
     input.value = value;
   }
-  input.dispatchEvent(new Event('input', { bubbles: true }));
+  try {
+    input.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        composed: true,
+        inputType: 'insertText',
+        data: value
+      })
+    );
+  } catch {
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
   input.dispatchEvent(new Event('change', { bubbles: true }));
   input.dispatchEvent(new Event('blur', { bubbles: true }));
   const prevShadow = input.style.boxShadow;
@@ -430,13 +468,44 @@ interface AttachedTrigger {
   button: HTMLButtonElement;
 }
 
+let overlayHost: HTMLDivElement | null = null;
 let shadowRoot: ShadowRoot | null = null;
 let triggersLayer: HTMLDivElement | null = null;
 let popoverEl: HTMLDivElement | null = null;
 const attached = new Map<HTMLInputElement, AttachedTrigger>();
 let activeTarget: AttachedTrigger | null = null;
 let scanTimer: number | null = null;
+let unlockPollTimer: number | null = null;
 let repositionScheduled = false;
+
+function stopUnlockPolling(): void {
+  if (unlockPollTimer !== null) {
+    window.clearInterval(unlockPollTimer);
+    unlockPollTimer = null;
+  }
+}
+
+function startUnlockPolling(target: AttachedTrigger): void {
+  stopUnlockPolling();
+  let attempts = 0;
+  unlockPollTimer = window.setInterval(() => {
+    if (!popoverEl || activeTarget !== target || attempts >= 30) {
+      stopUnlockPolling();
+      return;
+    }
+    attempts += 1;
+    void sendBg({ type: 'inline_query', promptUnlock: false }).then((resp) => {
+      if (!popoverEl || activeTarget !== target) {
+        stopUnlockPolling();
+        return;
+      }
+      if (resp.status === 'origin_matches') {
+        stopUnlockPolling();
+        renderPopoverContent(resp, target);
+      }
+    });
+  }, 1000);
+}
 
 function ensureOverlay(): ShadowRoot {
   if (shadowRoot) {
@@ -455,12 +524,14 @@ function ensureOverlay(): ShadowRoot {
   shadow.appendChild(layer);
 
   document.documentElement.appendChild(host);
+  overlayHost = host;
   shadowRoot = shadow;
   triggersLayer = layer;
   return shadow;
 }
 
 function closePopover(): void {
+  stopUnlockPolling();
   if (popoverEl) {
     popoverEl.remove();
     popoverEl = null;
@@ -604,16 +675,23 @@ function renderPopoverContent(resp: InlineBgResponse | null, target: AttachedTri
         tag.textContent = copy.fill;
 
         fillBtn.append(meta, tag);
+        let filling = false;
         fillBtn.addEventListener('click', (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          if (!ev.isTrusted) {
+          if (!ev.isTrusted || filling) {
             return;
           }
+          filling = true;
           void sendBg({ type: 'inline_fill', entryId: item.entry_id }).then((fillRes) => {
+            filling = false;
             if (fillRes.status === 'fill_credential') {
               applyFillToPage(fillRes, target.formKey, target.input, target.role);
               closePopover();
+            } else if (fillRes.status === 'locked') {
+              void sendBg({ type: 'inline_unlock' });
+              renderPopoverContent(fillRes, target);
+              startUnlockPolling(target);
             } else {
               renderPopoverContent(fillRes, target);
             }
@@ -660,6 +738,24 @@ function renderPopoverContent(resp: InlineBgResponse | null, target: AttachedTri
       resp.status === 'locked'
         ? copy.lockedHint
         : resp.message || copy.disconnectedHint;
+    const actions = document.createElement('div');
+    actions.className = 'wp-actions';
+    if (resp.status === 'locked') {
+      const unlockBtn = document.createElement('button');
+      unlockBtn.type = 'button';
+      unlockBtn.className = 'wp-unlock';
+      unlockBtn.textContent = copy.unlockAction;
+      unlockBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.isTrusted) {
+          return;
+        }
+        void sendBg({ type: 'inline_unlock' });
+        startUnlockPolling(target);
+      });
+      actions.appendChild(unlockBtn);
+    }
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'wp-retry';
@@ -670,9 +766,10 @@ function renderPopoverContent(resp: InlineBgResponse | null, target: AttachedTri
       if (!ev.isTrusted) {
         return;
       }
-      void openPopoverFor(target);
+      void openPopoverFor(target, resp.status !== 'locked');
     });
-    empty.append(msg, retryBtn);
+    actions.appendChild(retryBtn);
+    empty.append(msg, actions);
     body.appendChild(empty);
   }
 
@@ -680,8 +777,9 @@ function renderPopoverContent(resp: InlineBgResponse | null, target: AttachedTri
   positionPopover();
 }
 
-async function openPopoverFor(target: AttachedTrigger): Promise<void> {
+async function openPopoverFor(target: AttachedTrigger, promptUnlock = true): Promise<void> {
   const shadow = ensureOverlay();
+  stopUnlockPolling();
   if (activeTarget && activeTarget !== target) {
     activeTarget.button.classList.remove('active');
   }
@@ -693,12 +791,18 @@ async function openPopoverFor(target: AttachedTrigger): Promise<void> {
     popoverEl.className = 'wp-popover';
     popoverEl.setAttribute('role', 'dialog');
     popoverEl.setAttribute('aria-label', copy.buttonAria);
+    popoverEl.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
     shadow.appendChild(popoverEl);
   }
   renderPopoverContent(null, target);
-  const resp = await sendBg({ type: 'inline_query' });
+  const resp = await sendBg({ type: 'inline_query', promptUnlock });
   if (activeTarget === target && popoverEl) {
     renderPopoverContent(resp, target);
+    if (resp.status === 'locked') {
+      startUnlockPolling(target);
+    }
   }
 }
 
@@ -820,10 +924,11 @@ if (extractSafeOrigin(window.location.href)) {
       if (!popoverEl) {
         return;
       }
-      const path = ev.composedPath();
-      const clickedOverlay =
-        (popoverEl && path.includes(popoverEl)) ||
-        (activeTarget && path.includes(activeTarget.button));
+      const clickedOverlay = isClickInsideOverlayHost(
+        overlayHost,
+        ev.target,
+        ev.composedPath()
+      );
       if (!clickedOverlay) {
         closePopover();
       }

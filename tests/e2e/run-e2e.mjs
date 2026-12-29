@@ -1671,8 +1671,26 @@ try {
     assert.equal(trailingMsgs[0].candidates[0].username, 'jason');
     assert.equal(trailingMsgs[0].candidates[0].has_totp, true);
 
+    const nmhUnlockRes = await runProcessWithStdin(
+      CLI_BIN,
+      [
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'nmh',
+        'chrome-extension://ebfhgagjkfgagmlbeljhnemameiddeof/'
+      ],
+      encodeNativeMsg({ op: 'request_unlock' })
+    );
+    assert.equal(nmhUnlockRes.code, 0, nmhUnlockRes.stderr);
+    const unlockMsgs = decodeNativeMsgs(nmhUnlockRes.stdout);
+    assert.equal(unlockMsgs[0].status, 'unlock_requested');
+    assert.equal(unlockMsgs[0].state, 'warm');
+
     const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     let headlessVerified = false;
+    let cdpClosedShadowClickVerified = false;
     if (fs.existsSync(chromePath)) {
       const contentJs = fs.readFileSync(path.join(chromeExtDir, 'content.js'), 'utf8');
       const testPort = await findFreePort();
@@ -1683,67 +1701,261 @@ try {
           return;
         }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html><body>
-          <form id="login">
-            <input id="u" name="username" type="text" style="width:220px;height:36px" />
-            <input id="p" name="password" type="password" style="width:220px;height:36px" />
-            <input id="o" name="otp" autocomplete="one-time-code" type="text" style="width:220px;height:36px" />
-          </form>
-          <div id="probe"></div>
+        res.end(`<!doctype html><html><body style="margin:0;height:100vh;">
+          <div id="spa-login">
+            <input id="u" type="text" placeholder="输入邮箱" style="position:fixed;left:40px;top:40px;width:300px;height:40px;box-sizing:border-box;" />
+            <input id="p" type="password" placeholder="输入密码" style="position:fixed;left:40px;top:96px;width:300px;height:40px;box-sizing:border-box;" />
+          </div>
           <script>
-            let fillListener = null;
+            window.__vaultLocked = true;
+            window.__messages = [];
+            window.__events = { uInput: 0, uChange: 0, pInput: 0, pChange: 0 };
+            document.getElementById('u').addEventListener('input', () => { window.__events.uInput += 1; });
+            document.getElementById('u').addEventListener('change', () => { window.__events.uChange += 1; });
+            document.getElementById('p').addEventListener('input', () => { window.__events.pInput += 1; });
+            document.getElementById('p').addEventListener('change', () => { window.__events.pChange += 1; });
             window.chrome = {
               runtime: {
                 lastError: null,
-                sendMessage(_msg, cb) { cb && cb({ status: 'origin_matches', candidates: [] }); },
-                onMessage: { addListener(fn) { fillListener = fn; } }
+                sendMessage(msg, cb) {
+                  window.__messages.push(msg);
+                  if (msg.type === 'inline_query') {
+                    if (window.__vaultLocked) {
+                      cb && cb({
+                        status: 'locked',
+                        vault_state: 'locked',
+                        unlock_requested: Boolean(msg.promptUnlock),
+                        candidates: []
+                      });
+                    } else {
+                      cb && cb({
+                        status: 'origin_matches',
+                        vault_state: 'warm',
+                        candidates: [
+                          {
+                            entry_id: 'entry-wd-1',
+                            title: 'WestData',
+                            username: 'chenj65535@gmail.com',
+                            has_totp: false,
+                            requires_biometric: false
+                          }
+                        ]
+                      });
+                    }
+                    return;
+                  }
+                  if (msg.type === 'inline_unlock') {
+                    cb && cb({ status: 'unlock_requested', state: window.__vaultLocked ? 'locked' : 'warm' });
+                    return;
+                  }
+                  if (msg.type === 'inline_fill' && msg.entryId === 'entry-wd-1') {
+                    cb && cb({
+                      status: 'fill_credential',
+                      username: 'chenj65535@gmail.com',
+                      password: 'filled-secret-value'
+                    });
+                    return;
+                  }
+                  cb && cb({ status: 'error', message: 'unexpected' });
+                },
+                onMessage: { addListener() {} }
               }
             };
           </script>
           <script src="/content.js"></script>
-          <script>
-            setTimeout(() => {
-              const host = document.getElementById('wirepass-autofill-host');
-              const closedOk = Boolean(host && host.shadowRoot === null);
-              if (fillListener) {
-                fillListener({
-                  type: 'wire_pass_apply_fill',
-                  origin: window.location.origin,
-                  username: 'jason@wirepass.dev',
-                  password: 'filled-secret-value',
-                  totp: '654321'
-                }, {}, () => {});
-              }
-              document.getElementById('probe').textContent = JSON.stringify({
-                closedOk,
-                u: document.getElementById('u').value,
-                p: document.getElementById('p').value,
-                o: document.getElementById('o').value
-              });
-            }, 250);
-          </script>
         </body></html>`);
       });
       await new Promise((resolve) => loginServer.listen(testPort, '127.0.0.1', resolve));
+      const cdpPort = await findFreePort();
+      const cdpUserDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wirepass-cdp-'));
+      const chromeProc = spawn(
+        chromePath,
+        [
+          '--headless=new',
+          '--disable-gpu',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--window-size=900,700',
+          `--user-data-dir=${cdpUserDir}`,
+          `--remote-debugging-port=${cdpPort}`,
+          `http://127.0.0.1:${testPort}/login`
+        ],
+        { stdio: 'ignore' }
+      );
       try {
-        const { stdout: domOut } = await execFileAsync(
-          chromePath,
-          [
-            '--headless=new',
-            '--disable-gpu',
-            '--virtual-time-budget=1500',
-            '--dump-dom',
-            `http://127.0.0.1:${testPort}/login`
-          ],
-          { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }
+        const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        let wsUrl = null;
+        for (let i = 0; i < 40; i += 1) {
+          await waitMs(150);
+          try {
+            const listRes = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
+            const targets = await listRes.json();
+            const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+            if (page) {
+              wsUrl = page.webSocketDebuggerUrl;
+              break;
+            }
+          } catch {
+            continue;
+          }
+        }
+        assert.ok(wsUrl, 'CDP debugger page target must be reachable');
+
+        const ws = new WebSocket(wsUrl);
+        await new Promise((resolve, reject) => {
+          ws.addEventListener('open', resolve, { once: true });
+          ws.addEventListener('error', reject, { once: true });
+        });
+        let cdpSeq = 0;
+        const cdpCall = (method, params = {}) =>
+          new Promise((resolve, reject) => {
+            cdpSeq += 1;
+            const id = cdpSeq;
+            const onMsg = (ev) => {
+              const data = JSON.parse(String(ev.data));
+              if (data.id === id) {
+                ws.removeEventListener('message', onMsg);
+                if (data.error) {
+                  reject(new Error(data.error.message));
+                } else {
+                  resolve(data.result);
+                }
+              }
+            };
+            ws.addEventListener('message', onMsg);
+            ws.send(JSON.stringify({ id, method, params }));
+          });
+        const evalExpr = async (expression) => {
+          const out = await cdpCall('Runtime.evaluate', {
+            expression,
+            returnByValue: true,
+            awaitPromise: true
+          });
+          return out.result?.value;
+        };
+        const trustedClick = async (x, y) => {
+          await cdpCall('Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x,
+            y
+          });
+          await cdpCall('Input.dispatchMouseEvent', {
+            type: 'mousePressed',
+            x,
+            y,
+            button: 'left',
+            clickCount: 1
+          });
+          await cdpCall('Input.dispatchMouseEvent', {
+            type: 'mouseReleased',
+            x,
+            y,
+            button: 'left',
+            clickCount: 1
+          });
+        };
+
+        const findShadowNodeId = (node, className) => {
+          const attrs = node.attributes || [];
+          for (let i = 0; i < attrs.length; i += 2) {
+            if (attrs[i] === 'class' && String(attrs[i + 1]).split(/\s+/).includes(className)) {
+              return node.nodeId;
+            }
+          }
+          for (const sr of node.shadowRoots || []) {
+            const hit = findShadowNodeId(sr, className);
+            if (hit) {
+              return hit;
+            }
+          }
+          for (const child of node.children || []) {
+            const hit = findShadowNodeId(child, className);
+            if (hit) {
+              return hit;
+            }
+          }
+          return null;
+        };
+        const getClosedShadowCenter = async (className) => {
+          const doc = await cdpCall('DOM.getDocument', { depth: -1, pierce: true });
+          const nodeId = findShadowNodeId(doc.root, className);
+          assert.ok(nodeId, `expected Closed Shadow DOM element .${className}`);
+          const box = await cdpCall('DOM.getBoxModel', { nodeId });
+          const q = box.model.border;
+          return {
+            x: (q[0] + q[2] + q[4] + q[6]) / 4,
+            y: (q[1] + q[3] + q[5] + q[7]) / 4
+          };
+        };
+
+        await waitMs(350);
+        const closedOk = await evalExpr(
+          "(() => { const h = document.getElementById('wirepass-autofill-host'); return Boolean(h && h.shadowRoot === null); })()"
         );
-        assert.ok(domOut.includes('wirepass-autofill-host'), 'inline Closed Shadow DOM host injected');
-        assert.ok(domOut.includes('"closedOk":true'), 'Shadow DOM must be closed to page JS');
-        assert.ok(domOut.includes('"u":"jason@wirepass.dev"'), 'username autofilled');
-        assert.ok(domOut.includes('"p":"filled-secret-value"'), 'password autofilled');
-        assert.ok(domOut.includes('"o":"654321"'), 'TOTP autofilled');
+        assert.equal(closedOk, true, 'Shadow DOM must be closed to page JS');
+
+        const triggerPt = await getClosedShadowCenter('wp-trigger');
+        await trustedClick(triggerPt.x, triggerPt.y);
+        await waitMs(200);
+        const afterLockedClick = await evalExpr('window.__messages');
+        assert.ok(
+          afterLockedClick.some((m) => m.type === 'inline_query' && m.promptUnlock === true),
+          'clicking shield while locked must prompt desktop unlock'
+        );
+
+        const unlockPt = await getClosedShadowCenter('wp-unlock');
+        await trustedClick(unlockPt.x, unlockPt.y);
+        await waitMs(200);
+        const afterUnlockBtnClick = await evalExpr('window.__messages');
+        assert.ok(
+          afterUnlockBtnClick.some((m) => m.type === 'inline_unlock'),
+          'clicking Unlock WirePass inside Closed Shadow DOM must fire inline_unlock'
+        );
+
+        await evalExpr('window.__vaultLocked = false');
+        await waitMs(1300);
+        const afterAutoPoll = await evalExpr('window.__messages');
+        assert.ok(
+          afterAutoPoll.some((m) => m.type === 'inline_query' && m.promptUnlock === false),
+          'locked popover must auto-poll until vault unlocks'
+        );
+
+        const fillPt = await getClosedShadowCenter('wp-item');
+        await trustedClick(fillPt.x, fillPt.y);
+        await waitMs(250);
+        const fillResult = await evalExpr(`({
+          u: document.getElementById('u').value,
+          p: document.getElementById('p').value,
+          events: window.__events,
+          fillCalls: window.__messages.filter((m) => m.type === 'inline_fill').length
+        })`);
+        assert.equal(fillResult.fillCalls, 1, 'clicking Fill inside Closed Shadow DOM must send inline_fill');
+        assert.equal(fillResult.u, 'chenj65535@gmail.com', 'email input must be autofilled');
+        assert.equal(fillResult.p, 'filled-secret-value', 'password input must be autofilled');
+        assert.ok(fillResult.events.uInput >= 1 && fillResult.events.uChange >= 1);
+        assert.ok(fillResult.events.pInput >= 1 && fillResult.events.pChange >= 1);
+
+        await trustedClick(triggerPt.x, triggerPt.y);
+        await waitMs(150);
+        await trustedClick(600, 300);
+        await waitMs(150);
+        await trustedClick(fillPt.x, fillPt.y);
+        await waitMs(150);
+        const fillCallsAfterOutsideClick = await evalExpr(
+          "window.__messages.filter((m) => m.type === 'inline_fill').length"
+        );
+        assert.equal(
+          fillCallsAfterOutsideClick,
+          1,
+          'clicking outside overlay must close popover so subsequent clicks do not fill'
+        );
+
+        ws.close();
         headlessVerified = true;
+        cdpClosedShadowClickVerified = true;
       } finally {
+        chromeProc.kill('SIGKILL');
+        fs.rmSync(cdpUserDir, { recursive: true, force: true });
         loginServer.closeAllConnections?.();
         loginServer.close();
       }
@@ -1752,7 +1964,9 @@ try {
     return {
       deterministicChromeKeyVerified: true,
       nmhTrailingArgsVerified: true,
-      headlessInlineOverlayAndFillVerified: headlessVerified
+      nmhRequestUnlockVerified: true,
+      headlessInlineOverlayAndFillVerified: headlessVerified,
+      cdpClosedShadowClickVerified
     };
   });
 
@@ -1819,7 +2033,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.14 E2E Verification Report',
+  '# WirePass v0.2.15 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

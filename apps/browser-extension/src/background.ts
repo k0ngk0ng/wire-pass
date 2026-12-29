@@ -2,6 +2,7 @@ import {
   buildFillRequest,
   buildOriginQuery,
   buildTotpRequest,
+  buildUnlockRequest,
   createEphemeralKeyMaterial,
   ExtensionLocale,
   extractSafeOrigin,
@@ -49,10 +50,13 @@ interface ExtensionRequest {
     | 'fill_active'
     | 'totp_active'
     | 'lock'
+    | 'request_unlock'
     | 'inline_query'
     | 'inline_fill'
-    | 'inline_totp';
+    | 'inline_totp'
+    | 'inline_unlock';
   entryId?: string;
+  promptUnlock?: boolean;
 }
 
 function sendNative(payload: DaemonMessage): Promise<Record<string, unknown>> {
@@ -121,10 +125,16 @@ async function handleInlineRequest(
       return st;
     }
     if (st['state'] !== 'warm') {
+      let unlockRequested = false;
+      if (req.promptUnlock) {
+        const unlockResp = await sendNative(buildUnlockRequest() as unknown as DaemonMessage);
+        unlockRequested = unlockResp['status'] === 'unlock_requested';
+      }
       return {
         status: 'locked',
         origin,
         vault_state: 'locked',
+        unlock_requested: unlockRequested,
         candidates: []
       };
     }
@@ -136,6 +146,10 @@ async function handleInlineRequest(
       };
     }
     return query;
+  }
+
+  if (req.type === 'inline_unlock') {
+    return sendNative(buildUnlockRequest() as unknown as DaemonMessage);
   }
 
   if (req.type === 'inline_fill' && req.entryId) {
@@ -163,9 +177,13 @@ async function handleRequest(
   if (
     req.type === 'inline_query' ||
     req.type === 'inline_fill' ||
-    req.type === 'inline_totp'
+    req.type === 'inline_totp' ||
+    req.type === 'inline_unlock'
   ) {
     return handleInlineRequest(req, sender);
+  }
+  if (req.type === 'request_unlock') {
+    return sendNative(buildUnlockRequest() as unknown as DaemonMessage);
   }
   if (req.type === 'status') {
     return sendNative({ op: 'status' });

@@ -1,7 +1,7 @@
 use std::time::Duration;
 use wire_pass_ipc::error::IpcError;
 use wire_pass_ipc::limiter::DomainRateLimiter;
-use wire_pass_ipc::protocol::{BrowserRequest, IpcChannel};
+use wire_pass_ipc::protocol::{BrowserRequest, BrowserResponse, IpcChannel};
 use wire_pass_ipc::session::EphemeralSession;
 use wire_pass_ipc::transport::{read_frame, write_frame};
 
@@ -63,6 +63,23 @@ fn browser_protocol_exposes_only_origin_scoped_requests() {
     let parsed: BrowserRequest = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, req);
     assert_eq!(IpcChannel::Browser.as_str(), "browser");
+
+    let unlock_req = BrowserRequest::RequestUnlock;
+    let unlock_json = serde_json::to_string(&unlock_req).unwrap();
+    assert_eq!(unlock_json, r#"{"op":"request_unlock"}"#);
+    assert_eq!(
+        serde_json::from_str::<BrowserRequest>(&unlock_json).unwrap(),
+        BrowserRequest::RequestUnlock
+    );
+
+    let unlock_resp = BrowserResponse::UnlockRequested {
+        state: "locked".to_string(),
+    };
+    let resp_json = serde_json::to_string(&unlock_resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BrowserResponse>(&resp_json).unwrap(),
+        unlock_resp
+    );
 }
 
 #[tokio::test]

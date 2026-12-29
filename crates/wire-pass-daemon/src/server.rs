@@ -48,6 +48,7 @@ pub struct AppState {
     pub bearer_token: Arc<String>,
     pub biokey_active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
     pub biokey_serial_lock: Arc<Mutex<()>>,
+    pub on_unlock_requested: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl AppState {
@@ -57,6 +58,21 @@ impl AppState {
             bearer_token,
             biokey_active_cancel: Arc::new(StdMutex::new(None)),
             biokey_serial_lock: Arc::new(Mutex::new(())),
+            on_unlock_requested: None,
+        }
+    }
+
+    pub fn with_unlock_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_unlock_requested = Some(Arc::new(callback));
+        self
+    }
+
+    pub fn notify_unlock_requested(&self) {
+        if let Some(cb) = &self.on_unlock_requested {
+            cb();
         }
     }
 
@@ -782,8 +798,15 @@ async fn handle_browser(
     Json(req): Json<BrowserRequest>,
 ) -> Result<Json<BrowserResponse>, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
-    let mut daemon = st.daemon.lock().await;
-    Ok(Json(daemon.handle_browser_request(req)))
+    let should_summon = matches!(req, BrowserRequest::RequestUnlock);
+    let resp = {
+        let mut daemon = st.daemon.lock().await;
+        daemon.handle_browser_request(req)
+    };
+    if should_summon {
+        st.notify_unlock_requested();
+    }
+    Ok(Json(resp))
 }
 
 async fn handle_cli_list(

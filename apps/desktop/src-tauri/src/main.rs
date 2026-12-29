@@ -688,7 +688,15 @@ fn start_embedded_daemon(
     let sweep_arc = Arc::clone(&daemon_arc);
     let ssh_arc = Arc::clone(&daemon_arc);
     let state_arc = Arc::clone(&daemon_arc);
-    let app_state = AppState::new(daemon_arc, Arc::new(bearer_token.clone()));
+    let summon_app = app.clone();
+    let app_state = AppState::new(daemon_arc, Arc::new(bearer_token.clone())).with_unlock_callback(
+        move || {
+            let app_for_main = summon_app.clone();
+            let _ = summon_app.run_on_main_thread(move || {
+                dispatch_window_event(&app_for_main, "wirepass-summon", true);
+            });
+        },
+    );
     let router = build_router(app_state);
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
@@ -1331,6 +1339,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn sync_installed_unpacked_extensions(app: &tauri::AppHandle) {
+    let base = config_dir().join("extensions");
+    for (target, folder) in [
+        ("chrome", "WirePass-Chrome"),
+        ("edge", "WirePass-Edge"),
+        ("firefox", "WirePass-Firefox"),
+        ("safari", "WirePass-Safari"),
+    ] {
+        let dest = base.join(folder);
+        if !dest.is_dir() {
+            continue;
+        }
+        let Ok(src) = resolve_bundled_extension_source(app, target) else {
+            continue;
+        };
+        let src_manifest = fs::read(src.join("manifest.json")).ok();
+        let dst_manifest = fs::read(dest.join("manifest.json")).ok();
+        let src_content = fs::read(src.join("content.js")).ok();
+        let dst_content = fs::read(dest.join("content.js")).ok();
+        if src_manifest == dst_manifest && src_content == dst_content {
+            continue;
+        }
+        let _ = copy_dir_recursive(&src, &dest);
+    }
 }
 
 fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
@@ -2683,6 +2717,7 @@ fn main() {
                 let _ = app.set_menu(menu);
             }
             let _ = setup_tray(handle);
+            sync_installed_unpacked_extensions(handle);
             if let Err(err) = apply_global_shortcut(handle, &prefs.settings.global_summon_shortcut)
             {
                 if let Ok(mut guard) = handle.state::<ManagedDesktopState>().holder.lock() {

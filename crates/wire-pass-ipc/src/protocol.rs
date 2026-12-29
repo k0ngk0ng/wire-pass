@@ -44,6 +44,7 @@ pub enum BrowserRequest {
         origin: String,
         entry_id: Uuid,
     },
+    RequestUnlock,
     Lock,
 }
 
@@ -91,6 +92,9 @@ pub enum BrowserResponse {
         entry_id: Uuid,
         code: String,
         remaining_secs: u64,
+    },
+    UnlockRequested {
+        state: String,
     },
     Locked,
     Error {

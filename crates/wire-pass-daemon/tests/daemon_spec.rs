@@ -723,3 +723,44 @@ fn biokey_bind_and_unlock_uses_sdk_identify_bound_slots_and_notepad_secret() {
     assert!(!daemon.status().locked);
     assert!(daemon.status().read_only);
 }
+
+#[test]
+fn browser_request_unlock_reports_state_audits_and_triggers_desktop_summon_callback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wire_pass_daemon::server::AppState;
+
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+
+    assert_eq!(
+        daemon.handle_browser_request(BrowserRequest::RequestUnlock),
+        BrowserResponse::UnlockRequested {
+            state: "locked".to_string()
+        }
+    );
+    assert!(daemon
+        .audit_events()
+        .iter()
+        .any(|ev| ev.action == "browser_request_unlock" && ev.outcome == "ok"));
+
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+    assert_eq!(
+        daemon.handle_browser_request(BrowserRequest::RequestUnlock),
+        BrowserResponse::UnlockRequested {
+            state: "warm".to_string()
+        }
+    );
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let state = AppState::new(
+        Arc::new(tokio::sync::Mutex::new(daemon)),
+        Arc::new("test-token".to_string()),
+    )
+    .with_unlock_callback(move || {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    state.notify_unlock_requested();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
