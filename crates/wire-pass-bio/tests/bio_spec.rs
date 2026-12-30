@@ -685,6 +685,7 @@ fn biokey_hid_smart_protocol_validates_frames_state_machine_heartbeats_and_fail_
         lease_timeout: Duration::from_millis(400),
         max_wait: Duration::from_secs(2),
         busy_retries: 0,
+        post_match_led_grace: Duration::ZERO,
     };
     let hit =
         wire_pass_bio::biokey_hid::wait_for_match_with_config(&mut mock, &cancel, &cfg, |ev| {
@@ -765,6 +766,7 @@ fn biokey_hid_smart_protocol_validates_frames_state_machine_heartbeats_and_fail_
         lease_timeout: Duration::from_millis(300),
         max_wait: Duration::from_millis(200),
         busy_retries: 0,
+        post_match_led_grace: Duration::ZERO,
     };
     let cancel_err = wire_pass_bio::biokey_hid::wait_for_match_with_config(
         &mut cancel_port,
@@ -781,4 +783,40 @@ fn biokey_hid_smart_protocol_validates_frames_state_machine_heartbeats_and_fail_
     assert!(cancel_port.sent_ops().contains(&BK_PING) || cancel_port.sent_ops().contains(&BK_STOP));
     assert_eq!(cancel_port.sent_ops().last().copied(), Some(BK_STOP));
     let _serial_check = cancel_port.serial();
+}
+
+#[test]
+fn biokey_hid_waits_post_match_led_grace_before_sending_stop() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use wire_pass_bio::biokey_hid::{
+        pack_event_report, BioKeySmartSessionConfig, MockBioKeyHidPort, BK_DOWN, BK_MATCH,
+        BK_READY, BK_STOP,
+    };
+
+    assert!(BioKeySmartSessionConfig::default().post_match_led_grace >= Duration::from_millis(60));
+    let token = 0xCAFE_1234;
+    let frames = VecDeque::from(vec![
+        pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+        pack_event_report(BK_DOWN, 0, 0, token, 2, 0, 0).to_vec(),
+        pack_event_report(BK_MATCH, 0, 0, token, 3, 2, 110).to_vec(),
+    ]);
+    let mut port = MockBioKeyHidPort::new("BOARD-LED", frames);
+    let cancel = AtomicBool::new(false);
+    let cfg = BioKeySmartSessionConfig {
+        token,
+        heartbeat: Duration::from_secs(2),
+        lease_timeout: Duration::from_secs(6),
+        max_wait: Duration::from_secs(2),
+        busy_retries: 0,
+        post_match_led_grace: Duration::from_millis(35),
+    };
+    let started = Instant::now();
+    let hit =
+        wire_pass_bio::biokey_hid::wait_for_match_with_config(&mut port, &cancel, &cfg, |_| {})
+            .unwrap();
+    assert_eq!(hit.slot_id, 2);
+    assert!(started.elapsed() >= Duration::from_millis(30));
+    assert_eq!(port.sent_ops().last().copied(), Some(BK_STOP));
 }

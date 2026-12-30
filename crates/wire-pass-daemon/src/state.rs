@@ -387,7 +387,7 @@ impl DaemonCore {
             last_synced_at: None,
             backup_targets: Vec::new(),
             backup_interval_mins: 30,
-            last_backup_at: None,
+            last_backup_at: Some(Instant::now()),
             last_backup_report: None,
             loaded_system_ssh_blobs: Vec::new(),
             active_system_ssh_socket: None,
@@ -424,8 +424,12 @@ impl DaemonCore {
             last_etag: self.last_sync_etag.clone(),
             last_synced_at: self.last_synced_at.clone(),
             target: self.sync_target.clone(),
-            cloud_folders: discover_cloud_folders(),
+            cloud_folders: Vec::new(),
         }
+    }
+
+    pub fn discover_cloud_folders(&self) -> Vec<CloudFolderInfo> {
+        discover_cloud_folders()
     }
 
     pub fn set_backup_config(
@@ -458,7 +462,7 @@ impl DaemonCore {
             targets: self.backup_targets.clone(),
             interval_mins: self.backup_interval_mins,
             last_report: self.last_backup_report.clone(),
-            cloud_folders: discover_cloud_folders(),
+            cloud_folders: Vec::new(),
         }
     }
 
@@ -486,7 +490,7 @@ impl DaemonCore {
     }
 
     pub fn check_scheduled_backup(&mut self) {
-        if self.backup_interval_mins == 0 {
+        if self.is_locked() || self.backup_interval_mins == 0 {
             return;
         }
         if !self
@@ -496,11 +500,11 @@ impl DaemonCore {
         {
             return;
         }
-        let due = match self.last_backup_at {
-            None => true,
-            Some(last) => last.elapsed() >= Duration::from_secs(self.backup_interval_mins * 60),
+        let Some(last) = self.last_backup_at else {
+            self.last_backup_at = Some(Instant::now());
+            return;
         };
-        if due {
+        if last.elapsed() >= Duration::from_secs(self.backup_interval_mins * 60) {
             let _ = self.run_multi_cloud_backups("scheduler");
         }
     }

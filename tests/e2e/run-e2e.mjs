@@ -1401,12 +1401,28 @@ try {
     assert.equal(stResp.status, 200);
     const stJson = await stResp.json();
     assert.ok(stJson.last_report && stJson.last_report.copied === 2);
+    assert.deepEqual(stJson.cloud_folders, []);
+
+    const syncStResp = await fetch(`${daemonUrl}/v1/sync/status`, {
+      headers: { Authorization: `Bearer ${bearerToken}` }
+    });
+    assert.equal(syncStResp.status, 200);
+    const syncStJson = await syncStResp.json();
+    assert.deepEqual(syncStJson.cloud_folders, []);
+
+    const cloudFoldersResp = await fetch(`${daemonUrl}/v1/cloud/folders`, {
+      headers: { Authorization: `Bearer ${bearerToken}` }
+    });
+    assert.equal(cloudFoldersResp.status, 200);
+    const cloudFoldersJson = await cloudFoldersResp.json();
+    assert.ok(Array.isArray(cloudFoldersJson));
 
     return {
       timestampNamingVerified: true,
       unchangedSkipped: true,
       autoBackupOnSaveVerified: true,
-      retentionPrunedSafely: true
+      retentionPrunedSafely: true,
+      deferredCloudDiscoveryVerified: true
     };
   });
 
@@ -2100,7 +2116,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.17 E2E Verification Report',
+  '# WirePass v0.2.18 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

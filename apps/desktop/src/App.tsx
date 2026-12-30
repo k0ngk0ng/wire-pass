@@ -2414,6 +2414,9 @@ function AppContent({
         onPickKdbx={async () =>
           tauriInvoke ? tauriInvoke<string | null>('pick_kdbx_file') : null
         }
+        onScanCloudKdbx={async () =>
+          tauriInvoke ? tauriInvoke<string[]>('discover_cloud_kdbx_files') : []
+        }
         onSaveKdbx={async () =>
           tauriInvoke ? tauriInvoke<string | null>('save_kdbx_file') : null
         }
@@ -2801,6 +2804,7 @@ function AppContent({
             onPickBackupFolder={async () =>
               tauriInvoke ? tauriInvoke<string | null>('pick_backup_folder') : null
             }
+            onScanCloudFolders={async () => client.discoverCloudFolders()}
             onCheckUpdate={() => handleCheckUpdate(false)}
             onInstallUpdate={handleInstallUpdate}
             onOpenReleasePage={handleOpenReleasePage}

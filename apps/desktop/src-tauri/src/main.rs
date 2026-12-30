@@ -33,7 +33,7 @@ use wire_pass_sync::backup::BackupTargetConfig;
 use wire_pass_sync::updater::{
     check_for_update, download_and_verify_update, validate_download_url, UpdateCheckResult,
 };
-use wire_pass_sync::{discover_cloud_databases, discover_cloud_folders, SyncTarget};
+use wire_pass_sync::{discover_cloud_databases, SyncTarget};
 
 #[global_allocator]
 static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
@@ -258,21 +258,21 @@ fn write_prefs(prefs: &DesktopPrefs) -> Result<(), String> {
     write_restricted(&prefs_path(), &text)
 }
 
-fn discover_kdbx_files() -> (String, Vec<String>) {
-    let folders = discover_cloud_folders();
-    let dbs = discover_cloud_databases();
-    let found: Vec<String> = dbs.into_iter().map(|d| d.path).collect();
-    let default_dir = folders.first().map(|f| PathBuf::from(&f.path));
-    let default_path = default_dir
-        .unwrap_or_else(|| {
-            dirs::data_local_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("wire-pass")
-        })
+fn default_local_db_path() -> String {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wire-pass")
         .join("WirePass.kdbx")
         .to_string_lossy()
-        .into_owned();
-    (default_path, found)
+        .into_owned()
+}
+
+#[tauri::command]
+fn discover_cloud_kdbx_files() -> Vec<String> {
+    discover_cloud_databases()
+        .into_iter()
+        .map(|d| d.path)
+        .collect()
 }
 
 fn focus_main_window(app: &tauri::AppHandle) {
@@ -819,7 +819,8 @@ fn bootstrap_desktop(
     app: tauri::AppHandle,
     state: tauri::State<'_, ManagedDesktopState>,
 ) -> Result<BootstrapResponse, String> {
-    let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    let default_db_path = default_local_db_path();
+    let suggested_kdbx_files = Vec::new();
     let prefs = load_prefs();
     let shortcut_conflict = state
         .holder
@@ -924,7 +925,8 @@ fn create_and_start_kdbx(
         kf_opt.as_ref().map(PathBuf::from),
         Some(master_password),
     )?;
-    let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    let default_db_path = default_local_db_path();
+    let suggested_kdbx_files = Vec::new();
     let shortcut_conflict = state
         .holder
         .lock()
@@ -977,7 +979,8 @@ fn open_and_start_kdbx(
         kf_opt.as_ref().map(PathBuf::from),
         None,
     )?;
-    let (default_db_path, suggested_kdbx_files) = discover_kdbx_files();
+    let default_db_path = default_local_db_path();
+    let suggested_kdbx_files = Vec::new();
     let shortcut_conflict = state
         .holder
         .lock()
@@ -2825,6 +2828,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap_desktop,
+            discover_cloud_kdbx_files,
             create_and_start_kdbx,
             open_and_start_kdbx,
             generate_local_keyfile,

@@ -671,6 +671,10 @@ export class DaemonClient {
     return this.request<BackupStatusDto>('/v1/backups/status');
   }
 
+  discoverCloudFolders(): Promise<CloudFolderInfo[]> {
+    return this.request<CloudFolderInfo[]>('/v1/cloud/folders');
+  }
+
   saveBackupConfig(targets: BackupTargetConfig[], intervalMins: number): Promise<BackupStatusDto> {
     return this.request<BackupStatusDto>('/v1/backups/config', {
       method: 'POST',

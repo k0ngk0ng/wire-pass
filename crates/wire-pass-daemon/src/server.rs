@@ -42,8 +42,8 @@ use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOp
 use wire_pass_ipc::protocol::{BrowserRequest, BrowserResponse};
 use wire_pass_sync::backup::{BackupRunReport, BackupTargetConfig};
 use wire_pass_sync::{
-    sync_database_with_remote, test_sync_connection, ConnectionProbe, RemoteSyncResult, SyncAction,
-    SyncTarget,
+    sync_database_with_remote, test_sync_connection, CloudFolderInfo, ConnectionProbe,
+    RemoteSyncResult, SyncAction, SyncTarget,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -488,6 +488,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/backups/status", get(handle_backup_status))
         .route("/v1/backups/config", post(handle_backup_config))
         .route("/v1/backups/run", post(handle_backup_run))
+        .route("/v1/cloud/folders", get(handle_cloud_folders))
         .route("/v1/browser", post(handle_browser))
         .route("/v1/cli/entries", get(handle_cli_list))
         .route("/v1/cli/run", post(handle_cli_run))
@@ -1890,6 +1891,15 @@ async fn handle_backup_status(
     check_auth(&headers, &st.bearer_token)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.backup_status()))
+}
+
+async fn handle_cloud_folders(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CloudFolderInfo>>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let daemon = st.daemon.lock().await;
+    Ok(Json(daemon.discover_cloud_folders()))
 }
 
 async fn handle_backup_config(

@@ -26,6 +26,7 @@ export interface WizardProps {
   browsers: BrowserIntegrationStatus[];
   cliStatus: CliAndSkillStatus | null;
   onPickKdbx: () => Promise<string | null>;
+  onScanCloudKdbx?: () => Promise<string[]>;
   onSaveKdbx: () => Promise<string | null>;
   onPickKeyfile: () => Promise<string | null>;
   onGenerateKeyfile: () => Promise<string | null>;
@@ -78,6 +79,7 @@ export function SetupWizard({
   browsers,
   cliStatus,
   onPickKdbx,
+  onScanCloudKdbx,
   onSaveKdbx,
   onPickKeyfile,
   onGenerateKeyfile,
@@ -94,6 +96,8 @@ export function SetupWizard({
     suggestedKdbxFiles.length > 0 ? 'open' : 'create'
   );
   const [dbPath, setDbPath] = useState(initialDbPath);
+  const [discoveredFiles, setDiscoveredFiles] = useState<string[]>(suggestedKdbxFiles);
+  const [scanningCloud, setScanningCloud] = useState(false);
   const [keyfilePath, setKeyfilePath] = useState('');
   const [dbName, setDbName] = useState('WirePass');
   const [masterPass, setMasterPass] = useState('');
@@ -107,6 +111,31 @@ export function SetupWizard({
       setDbPath(initialDbPath);
     }
   }, [dbPath, initialDbPath]);
+
+  useEffect(() => {
+    if (suggestedKdbxFiles.length > 0) {
+      setDiscoveredFiles(suggestedKdbxFiles);
+    }
+  }, [suggestedKdbxFiles]);
+
+  async function handleScanCloudKdbx() {
+    if (!onScanCloudKdbx) {
+      return;
+    }
+    setScanningCloud(true);
+    setStepErr(null);
+    try {
+      const files = await onScanCloudKdbx();
+      setDiscoveredFiles(files);
+      if (files.length === 0) {
+        setStepErr(t('未在网盘目录中发现数据库文件', 'No database files found in cloud drives'));
+      }
+    } catch {
+      setStepErr(t('扫描网盘目录失败', 'Failed to scan cloud drives'));
+    } finally {
+      setScanningCloud(false);
+    }
+  }
 
   const strength = measureStrength(masterPass, t);
 
@@ -221,9 +250,9 @@ export function SetupWizard({
               </button>
             </div>
 
-            {mode === 'open' && suggestedKdbxFiles.length > 0 && (
+            {mode === 'open' && discoveredFiles.length > 0 && (
               <div className="chip-row" aria-label={t('已发现的数据库', 'Detected Databases')}>
-                {suggestedKdbxFiles.map((file) => (
+                {discoveredFiles.map((file) => (
                   <button
                     key={file}
                     type="button"
@@ -251,18 +280,33 @@ export function SetupWizard({
                   onChange={(e) => setDbPath(e.target.value)}
                 />
                 {isTauri && (
-                  <button
-                    type="button"
-                    className="btn ghost"
-                    onClick={() =>
-                      void (mode === 'open' ? onPickKdbx() : onSaveKdbx()).then((p) => {
-                        if (p) setDbPath(p);
-                      })
-                    }
-                  >
-                    <FolderIcon size={14} />
-                    <span>{t('浏览', 'Browse')}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() =>
+                        void (mode === 'open' ? onPickKdbx() : onSaveKdbx()).then((p) => {
+                          if (p) setDbPath(p);
+                        })
+                      }
+                    >
+                      <FolderIcon size={14} />
+                      <span>{t('浏览', 'Browse')}</span>
+                    </button>
+                    {mode === 'open' && onScanCloudKdbx && (
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        disabled={scanningCloud}
+                        onClick={() => void handleScanCloudKdbx()}
+                      >
+                        <GlobeIcon size={14} />
+                        <span>
+                          {scanningCloud ? t('扫描中…', 'Scanning…') : t('扫描网盘', 'Scan Cloud')}
+                        </span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>

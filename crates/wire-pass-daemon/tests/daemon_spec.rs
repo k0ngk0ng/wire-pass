@@ -812,3 +812,37 @@ fn biokey_hid_smart_bind_and_unlock_enforces_slots_score_and_dual_mode_metadata(
         .iter()
         .any(|ev| ev.action == "biokey_hid_unlock" && ev.outcome == "ok"));
 }
+
+#[test]
+fn sync_and_backup_status_defer_cloud_folder_discovery_until_requested() {
+    let (_dir, daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    assert!(daemon.sync_status().cloud_folders.is_empty());
+    assert!(daemon.backup_status().cloud_folders.is_empty());
+    let _explicit = daemon.discover_cloud_folders();
+}
+
+#[test]
+fn scheduled_backup_does_not_fire_on_startup_or_while_locked() {
+    let (dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    let backup_dir = dir.path().join("cloud-backup");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    daemon.set_backup_config(
+        vec![wire_pass_sync::backup::BackupTargetConfig {
+            path: backup_dir.to_string_lossy().into_owned(),
+            enabled: true,
+            label: "Test Cloud".to_string(),
+            max_keep: 5,
+        }],
+        Some(30),
+    );
+    daemon.check_scheduled_backup();
+    assert!(daemon.backup_status().last_report.is_none());
+    assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 0);
+
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+    daemon.check_scheduled_backup();
+    assert!(daemon.backup_status().last_report.is_none());
+    assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 0);
+}

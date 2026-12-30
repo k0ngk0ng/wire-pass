@@ -6,6 +6,7 @@ import {
   BrowserExtensionInstallResult,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
+  CloudFolderInfo,
   ConnectionProbe,
   RemoteSyncResult,
   SyncStatusDto,
@@ -346,6 +347,7 @@ interface SettingsPageProps {
   onSaveBackupConfig: (targets: BackupTargetConfig[], intervalMins: number) => Promise<void>;
   onRunBackup: () => Promise<BackupRunReport>;
   onPickBackupFolder: () => Promise<string | null>;
+  onScanCloudFolders: () => Promise<CloudFolderInfo[]>;
   onCheckUpdate: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
   onOpenReleasePage: (url: string) => Promise<void>;
@@ -441,6 +443,7 @@ export function SettingsPage({
   onSaveBackupConfig,
   onRunBackup,
   onPickBackupFolder,
+  onScanCloudFolders,
   onCheckUpdate,
   onInstallUpdate,
   onOpenReleasePage,
@@ -487,9 +490,25 @@ export function SettingsPage({
   const [backupInterval, setBackupInterval] = useState<number>(backupStatus?.interval_mins ?? 30);
   const [customBackupPath, setCustomBackupPath] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
+  const [cloudFolders, setCloudFolders] = useState<CloudFolderInfo[]>([]);
+  const [cloudScanned, setCloudScanned] = useState(false);
+  const [scanningCloud, setScanningCloud] = useState(false);
   const [backupReport, setBackupReport] = useState<BackupRunReport | null>(
     backupStatus?.last_report ?? null
   );
+
+  async function handleScanCloudFolders() {
+    setScanningCloud(true);
+    try {
+      const folders = await onScanCloudFolders();
+      setCloudFolders(folders);
+      setCloudScanned(true);
+    } catch {
+      setCloudScanned(true);
+    } finally {
+      setScanningCloud(false);
+    }
+  }
 
   useEffect(() => {
     if (!backupStatus) {
@@ -757,7 +776,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
                         : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
-                      : 'v0.2.17'}
+                      : 'v0.2.18'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -1001,11 +1020,24 @@ export function SettingsPage({
                 </div>
               </div>
 
-              {backupStatus && backupStatus.cloud_folders.length > 0 && (
-                <div className="setting-block">
-                  <span className="field-label">{t('发现的网盘目录', 'Detected cloud folders')}</span>
+              <div className="setting-block">
+                <div className="section-head">
+                  <span className="field-label">{t('网盘目录', 'Cloud Folders')}</span>
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    disabled={backupBusy || scanningCloud}
+                    onClick={() => void handleScanCloudFolders()}
+                  >
+                    <RefreshIcon size={13} />
+                    <span>
+                      {scanningCloud ? t('扫描中…', 'Scanning…') : t('扫描网盘目录', 'Scan Cloud Folders')}
+                    </span>
+                  </button>
+                </div>
+                {cloudFolders.length > 0 && (
                   <div className="choice-row">
-                    {backupStatus.cloud_folders.map((folder) => {
+                    {cloudFolders.map((folder) => {
                       const targetPath = appendWirepassFolder(folder.path);
                       const isPrimary =
                         dbParentDir.length > 0 &&
@@ -1027,8 +1059,13 @@ export function SettingsPage({
                       );
                     })}
                   </div>
-                </div>
-              )}
+                )}
+                {cloudScanned && cloudFolders.length === 0 && (
+                  <span className="badge">
+                    {t('未检测到本地网盘目录', 'No local cloud folders detected')}
+                  </span>
+                )}
+              </div>
 
               <div className="input-row">
                 <input
@@ -1586,17 +1623,26 @@ export function SettingsPage({
             </div>
 
             <div className="panel">
-              <div className="title-with-icon">
-                <FolderIcon size={16} />
-                <h2>{t('网盘与共享目录', 'Cloud & Shared Folders')}</h2>
-              </div>
-              <div className="chip-row">
-                {(syncStatus?.cloud_folders ?? []).length === 0 ? (
-                  <span className="badge">
-                    {t('未检测到本地网盘目录', 'No local cloud folders detected')}
+              <div className="section-head">
+                <div className="title-with-icon">
+                  <FolderIcon size={16} />
+                  <h2>{t('网盘与共享目录', 'Cloud & Shared Folders')}</h2>
+                </div>
+                <button
+                  type="button"
+                  className="btn ghost compact-btn"
+                  disabled={scanningCloud}
+                  onClick={() => void handleScanCloudFolders()}
+                >
+                  <RefreshIcon size={13} />
+                  <span>
+                    {scanningCloud ? t('扫描中…', 'Scanning…') : t('扫描网盘目录', 'Scan Cloud Folders')}
                   </span>
-                ) : (
-                  (syncStatus?.cloud_folders ?? []).map((f) => (
+                </button>
+              </div>
+              {cloudFolders.length > 0 ? (
+                <div className="chip-row">
+                  {cloudFolders.map((f) => (
                     <button
                       key={f.path}
                       type="button"
@@ -1610,9 +1656,15 @@ export function SettingsPage({
                       <FolderIcon size={12} />
                       <span>{f.label}</span>
                     </button>
-                  ))
-                )}
-              </div>
+                  ))}
+                </div>
+              ) : cloudScanned ? (
+                <div className="chip-row">
+                  <span className="badge">
+                    {t('未检测到本地网盘目录', 'No local cloud folders detected')}
+                  </span>
+                </div>
+              ) : null}
               {isTauri && (
                 <div className="input-row">
                   <input

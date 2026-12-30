@@ -34,6 +34,7 @@ pub const BK_QUALITY: u8 = 137;
 
 pub const BIOKEY_HID_HEARTBEAT: Duration = Duration::from_secs(2);
 pub const BIOKEY_HID_LEASE_TIMEOUT: Duration = Duration::from_secs(6);
+pub const BIOKEY_HID_POST_MATCH_LED_GRACE: Duration = Duration::from_millis(80);
 pub const BIOKEY_HID_READ_POLL_MS: i32 = 100;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +90,7 @@ pub struct BioKeySmartSessionConfig {
     pub lease_timeout: Duration,
     pub max_wait: Duration,
     pub busy_retries: u8,
+    pub post_match_led_grace: Duration,
 }
 
 impl Default for BioKeySmartSessionConfig {
@@ -99,6 +101,7 @@ impl Default for BioKeySmartSessionConfig {
             lease_timeout: BIOKEY_HID_LEASE_TIMEOUT,
             max_wait: Duration::from_secs(60),
             busy_retries: 4,
+            post_match_led_grace: BIOKEY_HID_POST_MATCH_LED_GRACE,
         }
     }
 }
@@ -661,6 +664,9 @@ where
         }
     };
 
+    if result.is_ok() && !cfg.post_match_led_grace.is_zero() {
+        std::thread::sleep(cfg.post_match_led_grace);
+    }
     let _ = port.write_report(&pack_control_report(BK_STOP, token));
     result
 }
