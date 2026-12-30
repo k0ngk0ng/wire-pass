@@ -172,6 +172,9 @@ export interface BioKeyHidEndpoint {
   path: string;
   serial: string;
   product: string;
+  release_number: number;
+  firmware_version: string;
+  supports_smart_ring_led: boolean;
 }
 
 export interface BioKeyHidLiveStatus {

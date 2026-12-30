@@ -27,12 +27,13 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use wire_pass_bio::biokey::{
     discover_biokey_devices, resolve_biokey_port_for_unlock, BioKeyDeviceInfo, BioKeyEnrollResult,
-    BioKeyLedColor, BioKeyLedMode, BioKeyTransport, SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
-    BIOKEY_USB_PID, BIOKEY_USB_VID,
+    BioKeyLedColor, BioKeyLedMode, BioKeyMatchResult, BioKeyTransport, SerialBioKeyTransport,
+    BIOKEY_DEFAULT_BAUD, BIOKEY_USB_PID, BIOKEY_USB_VID,
 };
 use wire_pass_bio::biokey_hid::{
     discover_biokey_hid_endpoints, resolve_biokey_unlock_mode, wait_for_match_cancellable,
-    BioKeyHidEndpoint, BioKeyMode, BioKeySmartEvent,
+    wait_for_match_cancellable_with_grace, wait_for_match_with_config, BioKeyHidEndpoint,
+    BioKeyHidPort, BioKeyMode, BioKeySmartEvent, BioKeySmartSessionConfig, HidApiSmartPort,
 };
 use wire_pass_bio::error::BioError;
 use wire_pass_bio::platform::verify_native_os_biometric;
@@ -1603,6 +1604,125 @@ async fn handle_bio_biokey_unlock(
             ));
         }
         st.cancel_active_biokey();
+        if !uses_notepad_secret {
+            let serial_guard = Arc::clone(&st.biokey_serial_lock).lock_owned().await;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+                *guard = Some(Arc::clone(&cancel_flag));
+            }
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: true,
+                mode: BioKeyMode::Hid,
+                state: "starting".to_string(),
+                serial: target_hid_serial.clone(),
+                slot: None,
+                score: None,
+                message: None,
+            });
+            let status_store = Arc::clone(&st.biokey_hid_status);
+            let active_cancel_store = Arc::clone(&st.biokey_active_cancel);
+            let cancel_for_task = Arc::clone(&cancel_flag);
+            let serial_for_task = target_hid_serial.clone();
+            let (match_tx, match_rx) =
+                tokio::sync::oneshot::channel::<Result<(String, BioKeyMatchResult), BioError>>();
+            tokio::task::spawn_blocking(move || {
+                let _guard = serial_guard;
+                let mut tx = Some(match_tx);
+                let run_res = match HidApiSmartPort::open(serial_for_task.as_deref()) {
+                    Ok(mut port) => {
+                        let actual_serial = port.serial().to_string();
+                        let cfg = BioKeySmartSessionConfig {
+                            max_wait: std::time::Duration::from_secs(60),
+                            ..BioKeySmartSessionConfig::default()
+                        };
+                        wait_for_match_with_config(&mut port, &cancel_for_task, &cfg, |ev| {
+                            update_live_from_event(&status_store, Some(actual_serial.clone()), ev);
+                            if let BioKeySmartEvent::Matched { slot, score } = ev {
+                                if let Some(sender) = tx.take() {
+                                    let _ = sender.send(Ok((
+                                        actual_serial.clone(),
+                                        BioKeyMatchResult {
+                                            slot_id: *slot,
+                                            score: *score,
+                                        },
+                                    )));
+                                }
+                            }
+                        })
+                        .map(|hit| (actual_serial, hit))
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(run_res);
+                }
+                if let Ok(mut guard) = active_cancel_store.lock() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &cancel_for_task))
+                    {
+                        *guard = None;
+                    }
+                }
+            });
+            let (matched_serial, matched) = match match_rx
+                .await
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                Ok(ok) => ok,
+                Err(BioError::UserCancelled) => {
+                    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                        active: false,
+                        mode: BioKeyMode::Hid,
+                        state: "idle".to_string(),
+                        serial: None,
+                        slot: None,
+                        score: None,
+                        message: None,
+                    });
+                    return Err(err_resp(StatusCode::REQUEST_TIMEOUT, "biokey_cancelled"));
+                }
+                Err(other) => {
+                    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                        active: false,
+                        mode: BioKeyMode::Hid,
+                        state: "error".to_string(),
+                        serial: None,
+                        slot: None,
+                        score: None,
+                        message: Some(other.to_string()),
+                    });
+                    return Err(err_resp(StatusCode::UNAUTHORIZED, other.to_string()));
+                }
+            };
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Hid,
+                state: "matched".to_string(),
+                serial: Some(matched_serial),
+                slot: Some(matched.slot_id),
+                score: Some(matched.score),
+                message: None,
+            });
+            let status = {
+                let mut daemon = st.daemon.lock().await;
+                match daemon.unlock_biokey_hid_verified(
+                    &req.slot_id,
+                    matched.slot_id,
+                    matched.score,
+                    read_only,
+                ) {
+                    Ok(()) => daemon.status(),
+                    Err(e) => {
+                        cancel_flag.store(true, Ordering::Release);
+                        return Err(err_resp(StatusCode::UNAUTHORIZED, e.to_string()));
+                    }
+                }
+            };
+            st.notify_unlocked();
+            return Ok(Json(status));
+        }
+
         let _serial_guard = st.biokey_serial_lock.lock().await;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = st.biokey_active_cancel.lock() {
@@ -1622,10 +1742,11 @@ async fn handle_bio_biokey_unlock(
         let serial_for_task = target_hid_serial.clone();
         let serial_for_cb = target_hid_serial.clone();
         let hid_res = tokio::task::spawn_blocking(move || {
-            wait_for_match_cancellable(
+            wait_for_match_cancellable_with_grace(
                 serial_for_task.as_deref(),
                 &cancel_for_task,
                 std::time::Duration::from_secs(60),
+                std::time::Duration::from_millis(400),
                 |ev| update_live_from_event(&status_store, serial_for_cb.clone(), ev),
             )
         })
@@ -1677,23 +1798,6 @@ async fn handle_bio_biokey_unlock(
             score: Some(matched.score),
             message: None,
         });
-
-        if !uses_notepad_secret {
-            let status = {
-                let mut daemon = st.daemon.lock().await;
-                daemon
-                    .unlock_biokey_hid_verified(
-                        &req.slot_id,
-                        matched.slot_id,
-                        matched.score,
-                        read_only,
-                    )
-                    .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
-                daemon.status()
-            };
-            st.notify_unlocked();
-            return Ok(Json(status));
-        }
 
         if matched.score < min_score {
             return Err(err_resp(

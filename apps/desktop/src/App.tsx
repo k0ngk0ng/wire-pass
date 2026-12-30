@@ -7,6 +7,7 @@ import {
   BackupStatusDto,
   BackupTargetConfig,
   BioKeyDeviceInfo,
+  BioKeyHidEndpoint,
   BioKeyHidLiveStatus,
   BioKeyMode,
   BrowserExtensionInstallResult,
@@ -499,6 +500,7 @@ function AppContent({
     return saved === 'hid' || saved === 'cdc' || saved === 'auto' ? saved : 'auto';
   });
   const [bioKeyHidLive, setBioKeyHidLive] = useState<BioKeyHidLiveStatus | null>(null);
+  const [bioKeyHidEndpoints, setBioKeyHidEndpoints] = useState<BioKeyHidEndpoint[]>([]);
   const [bioKeySlotInput, setBioKeySlotInput] = useState('');
   const [bioKeyBusy, setBioKeyBusy] = useState(false);
   const [bioKeyInfo, setBioKeyInfo] = useState<BioKeyDeviceInfo | null>(null);
@@ -632,6 +634,14 @@ function AppContent({
       setError(null);
       const devices = await client.biometricDevices().catch(() => []);
       setBioDevices(devices);
+      if (devices.some((d) => d.driver === 'biokey_hid')) {
+        const hidInfo = await client.bioKeyHidStatus().catch(() => null);
+        if (hidInfo) {
+          setBioKeyHidEndpoints(hidInfo.endpoints);
+        }
+      } else {
+        setBioKeyHidEndpoints([]);
+      }
       const [sStat, bStat] = await Promise.all([
         client.syncStatus().catch(() => null),
         client.backupStatus().catch(() => null)
@@ -3001,7 +3011,11 @@ function AppContent({
                     <FingerprintIcon size={16} />
                     <h2>{t('BioKey 指纹', 'BioKey Fingerprint')}</h2>
                     {detectedBioKeyHid && (
-                      <span className="badge ok">{t('HID 智能', 'HID Smart')}</span>
+                      <span className="badge ok">
+                        {bioKeyHidEndpoints[0]?.firmware_version
+                          ? `HID v${bioKeyHidEndpoints[0].firmware_version}`
+                          : t('HID 智能', 'HID Smart')}
+                      </span>
                     )}
                     {bioKeyInfo && (
                       <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>

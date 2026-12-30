@@ -34,7 +34,8 @@ pub const BK_QUALITY: u8 = 137;
 
 pub const BIOKEY_HID_HEARTBEAT: Duration = Duration::from_secs(2);
 pub const BIOKEY_HID_LEASE_TIMEOUT: Duration = Duration::from_secs(6);
-pub const BIOKEY_HID_POST_MATCH_LED_GRACE: Duration = Duration::from_millis(80);
+pub const BIOKEY_HID_POST_MATCH_LED_GRACE: Duration = Duration::from_millis(600);
+pub const BIOKEY_HID_RING_LED_MIN_BCD: u16 = 0x0121;
 pub const BIOKEY_HID_READ_POLL_MS: i32 = 100;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,16 @@ pub struct BioKeyHidEndpoint {
     pub path: String,
     pub serial: String,
     pub product: String,
+    pub release_number: u16,
+    pub firmware_version: String,
+    pub supports_smart_ring_led: bool,
+}
+
+pub fn format_bcd_version(bcd: u16) -> String {
+    let major = ((bcd >> 12) & 0x0f) * 10 + ((bcd >> 8) & 0x0f);
+    let minor = (bcd >> 4) & 0x0f;
+    let patch = bcd & 0x0f;
+    format!("{major}.{minor}.{patch}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,10 +538,16 @@ pub fn discover_biokey_hid_endpoints() -> Vec<BioKeyHidEndpoint> {
             .filter(|s| !s.is_empty())
             .unwrap_or("BioKey")
             .to_string();
+        let release_number = info.release_number();
+        let firmware_version = format_bcd_version(release_number);
+        let supports_smart_ring_led = release_number >= BIOKEY_HID_RING_LED_MIN_BCD;
         found.push(BioKeyHidEndpoint {
             path,
             serial,
             product,
+            release_number,
+            firmware_version,
+            supports_smart_ring_led,
         });
     }
     found
@@ -665,7 +682,16 @@ where
     };
 
     if result.is_ok() && !cfg.post_match_led_grace.is_zero() {
-        std::thread::sleep(cfg.post_match_led_grace);
+        let grace_start = Instant::now();
+        while grace_start.elapsed() < cfg.post_match_led_grace {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let remaining = cfg
+                .post_match_led_grace
+                .saturating_sub(grace_start.elapsed());
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
     }
     let _ = port.write_report(&pack_control_report(BK_STOP, token));
     result
@@ -696,10 +722,11 @@ where
     matched.ok_or_else(|| BioError::VerificationFailed("BioKey HID ended without match".into()))
 }
 
-pub fn wait_for_match_cancellable<F>(
+pub fn wait_for_match_cancellable_with_grace<F>(
     preferred_serial: Option<&str>,
     cancel: &AtomicBool,
     max_wait: Duration,
+    post_match_led_grace: Duration,
     on_event: F,
 ) -> Result<(String, BioKeyMatchResult), BioError>
 where
@@ -709,8 +736,27 @@ where
     let serial = port.serial().to_string();
     let cfg = BioKeySmartSessionConfig {
         max_wait,
+        post_match_led_grace,
         ..BioKeySmartSessionConfig::default()
     };
     let hit = wait_for_match_with_config(&mut port, cancel, &cfg, on_event)?;
     Ok((serial, hit))
+}
+
+pub fn wait_for_match_cancellable<F>(
+    preferred_serial: Option<&str>,
+    cancel: &AtomicBool,
+    max_wait: Duration,
+    on_event: F,
+) -> Result<(String, BioKeyMatchResult), BioError>
+where
+    F: FnMut(&BioKeySmartEvent),
+{
+    wait_for_match_cancellable_with_grace(
+        preferred_serial,
+        cancel,
+        max_wait,
+        BIOKEY_HID_POST_MATCH_LED_GRACE,
+        on_event,
+    )
 }

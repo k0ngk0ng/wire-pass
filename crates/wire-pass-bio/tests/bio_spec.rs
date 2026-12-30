@@ -629,11 +629,17 @@ fn biokey_hid_smart_protocol_validates_frames_state_machine_heartbeats_and_fail_
             path: "hid://one".to_string(),
             serial: "BOARD-A".to_string(),
             product: "BioKey".to_string(),
+            release_number: 0x0121,
+            firmware_version: "1.2.1".to_string(),
+            supports_smart_ring_led: true,
         },
         BioKeyHidEndpoint {
             path: "hid://two".to_string(),
             serial: "BOARD-B".to_string(),
             product: "BioKey".to_string(),
+            release_number: 0x0121,
+            firmware_version: "1.2.1".to_string(),
+            supports_smart_ring_led: true,
         },
     ];
     assert!(choose_biokey_hid_endpoint(&endpoints, None).is_err());
@@ -791,11 +797,14 @@ fn biokey_hid_waits_post_match_led_grace_before_sending_stop() {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use wire_pass_bio::biokey_hid::{
-        pack_event_report, BioKeySmartSessionConfig, MockBioKeyHidPort, BK_DOWN, BK_MATCH,
-        BK_READY, BK_STOP,
+        format_bcd_version, pack_event_report, BioKeySmartSessionConfig, MockBioKeyHidPort,
+        BIOKEY_HID_RING_LED_MIN_BCD, BK_DOWN, BK_MATCH, BK_READY, BK_STOP,
     };
 
-    assert!(BioKeySmartSessionConfig::default().post_match_led_grace >= Duration::from_millis(60));
+    assert_eq!(format_bcd_version(0x0120), "1.2.0");
+    assert_eq!(format_bcd_version(0x0121), "1.2.1");
+    assert_eq!(BIOKEY_HID_RING_LED_MIN_BCD, 0x0121);
+    assert!(BioKeySmartSessionConfig::default().post_match_led_grace >= Duration::from_millis(600));
     let token = 0xCAFE_1234;
     let frames = VecDeque::from(vec![
         pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
@@ -810,13 +819,58 @@ fn biokey_hid_waits_post_match_led_grace_before_sending_stop() {
         lease_timeout: Duration::from_secs(6),
         max_wait: Duration::from_secs(2),
         busy_retries: 0,
-        post_match_led_grace: Duration::from_millis(35),
+        post_match_led_grace: Duration::from_millis(40),
     };
     let started = Instant::now();
     let hit =
         wire_pass_bio::biokey_hid::wait_for_match_with_config(&mut port, &cancel, &cfg, |_| {})
             .unwrap();
     assert_eq!(hit.slot_id, 2);
-    assert!(started.elapsed() >= Duration::from_millis(30));
+    assert!(started.elapsed() >= Duration::from_millis(35));
+    assert_eq!(port.sent_ops().last().copied(), Some(BK_STOP));
+}
+
+#[test]
+fn biokey_hid_post_match_led_grace_exits_early_on_cancel() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use wire_pass_bio::biokey_hid::{
+        pack_event_report, BioKeySmartEvent, BioKeySmartSessionConfig, MockBioKeyHidPort, BK_DOWN,
+        BK_MATCH, BK_READY, BK_STOP,
+    };
+
+    let token = 0xBEEF_4321;
+    let frames = VecDeque::from(vec![
+        pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+        pack_event_report(BK_DOWN, 0, 0, token, 2, 0, 0).to_vec(),
+        pack_event_report(BK_MATCH, 0, 0, token, 3, 4, 125).to_vec(),
+    ]);
+    let mut port = MockBioKeyHidPort::new("BOARD-LED-CANCEL", frames);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let cfg = BioKeySmartSessionConfig {
+        token,
+        heartbeat: Duration::from_secs(2),
+        lease_timeout: Duration::from_secs(6),
+        max_wait: Duration::from_secs(2),
+        busy_retries: 0,
+        post_match_led_grace: Duration::from_secs(2),
+    };
+    let started = Instant::now();
+    let hit =
+        wire_pass_bio::biokey_hid::wait_for_match_with_config(&mut port, &cancel, &cfg, |ev| {
+            if matches!(ev, BioKeySmartEvent::Matched { .. }) {
+                let flag = Arc::clone(&cancel_trigger);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(35));
+                    flag.store(true, Ordering::Release);
+                });
+            }
+        })
+        .unwrap();
+    assert_eq!(hit.slot_id, 4);
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(port.sent_ops().last().copied(), Some(BK_STOP));
 }
