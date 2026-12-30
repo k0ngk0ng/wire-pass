@@ -157,3 +157,29 @@ export function isFilePermissionError(message: string | null | undefined): boole
     lower.includes('os error 13)')
   );
 }
+
+export interface UnlockFocusContext {
+  booting: boolean;
+  showWizard: boolean;
+  isVaultView: boolean;
+  isLocked: boolean;
+  passwordGeneratorOpen: boolean;
+  activeElementId: string | null;
+  force?: boolean;
+}
+
+export function shouldFocusUnlockPassword(ctx: UnlockFocusContext): boolean {
+  if (
+    ctx.booting ||
+    ctx.showWizard ||
+    !ctx.isVaultView ||
+    !ctx.isLocked ||
+    ctx.passwordGeneratorOpen
+  ) {
+    return false;
+  }
+  if (!ctx.force && ctx.activeElementId === 'unlock-kf') {
+    return false;
+  }
+  return true;
+}

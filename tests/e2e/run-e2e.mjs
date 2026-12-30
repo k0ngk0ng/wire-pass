@@ -1158,6 +1158,34 @@ try {
           const lockedUrl = `${uiOrigin}/?daemon=http://127.0.0.1:1&token=&lang=zh`;
           await cdp('Page.navigate', { url: lockedUrl });
           await waitMs(500);
+          const initialLockedFocus = await evalJs('document.activeElement?.id || ""');
+          assert.equal(
+            initialLockedFocus,
+            'unlock-pass',
+            'Locked screen must auto-focus master password input on show'
+          );
+          await evalJs(`(() => {
+            document.activeElement?.blur();
+            window.dispatchEvent(new CustomEvent('wirepass-summon'));
+          })()`);
+          await waitMs(140);
+          const summonLockedFocus = await evalJs('document.activeElement?.id || ""');
+          assert.equal(
+            summonLockedFocus,
+            'unlock-pass',
+            'Global summon shortcut on locked screen must focus master password input'
+          );
+          await evalJs(`(() => {
+            document.activeElement?.blur();
+            window.dispatchEvent(new CustomEvent('wirepass-window-shown'));
+          })()`);
+          await waitMs(140);
+          const shownLockedFocus = await evalJs('document.activeElement?.id || ""');
+          assert.equal(
+            shownLockedFocus,
+            'unlock-pass',
+            'Showing window on locked screen must focus master password input'
+          );
           await evalJs(`document.querySelector('[data-open-password-generator="unlock"]')?.click()`);
           await waitMs(150);
           const lockedGenCheck = await evalJs(`({
@@ -2446,7 +2474,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.23 E2E Verification Report',
+  '# WirePass v0.2.24 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

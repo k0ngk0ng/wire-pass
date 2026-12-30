@@ -84,7 +84,8 @@ import {
   getEntryUrls,
   isFilePermissionError,
   normalizeEntryUrls,
-  searchMatchedFolders
+  searchMatchedFolders,
+  shouldFocusUnlockPassword
 } from './searchHelpers';
 import { PasswordGeneratorModal } from './PasswordGeneratorModal';
 import { UpdateDownloadProgress } from './updateHelpers';
@@ -1518,6 +1519,72 @@ function AppContent({
     nav
   ]);
 
+  const unlockFocusStateRef = useRef({
+    booting: false,
+    showWizard: false,
+    isVaultView: true,
+    isLocked: true,
+    passwordGeneratorOpen: false
+  });
+  unlockFocusStateRef.current = {
+    booting,
+    showWizard,
+    isVaultView,
+    isLocked: !status || status.locked,
+    passwordGeneratorOpen: pwGenState.open
+  };
+  const unlockFocusTimersRef = useRef<number[]>([]);
+
+  const scheduleUnlockPasswordFocus = useCallback((force = false) => {
+    for (const id of unlockFocusTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    unlockFocusTimersRef.current = [];
+    const attempt = () => {
+      const activeId = document.activeElement instanceof HTMLElement ? document.activeElement.id : null;
+      if (
+        !shouldFocusUnlockPassword({
+          ...unlockFocusStateRef.current,
+          activeElementId: activeId,
+          force
+        })
+      ) {
+        return;
+      }
+      const el = document.getElementById('unlock-pass') as HTMLInputElement | null;
+      if (!el) {
+        return;
+      }
+      el.focus({ preventScroll: true });
+      const end = el.value.length;
+      try {
+        el.setSelectionRange(end, end);
+      } catch {
+        return;
+      }
+    };
+    window.requestAnimationFrame(attempt);
+    unlockFocusTimersRef.current.push(
+      window.setTimeout(attempt, 60),
+      window.setTimeout(attempt, 160)
+    );
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const id of unlockFocusTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      unlockFocusTimersRef.current = [];
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!booting && !showWizard && isVaultView && (!status || status.locked) && !pwGenState.open) {
+      scheduleUnlockPasswordFocus(true);
+    }
+  }, [booting, showWizard, isVaultView, status, pwGenState.open, scheduleUnlockPasswordFocus]);
+
   useEffect(() => {
     const onSummon = () => {
       if (status && !status.locked) {
@@ -1525,13 +1592,28 @@ function AppContent({
         setQuickPickOpen(true);
       } else {
         setShowWizard(false);
+        setPwGenState({ open: false });
         setNav('all');
         setWindowActive(true);
         setBioKeyWakeSeq((n) => n + 1);
-        window.setTimeout(() => {
-          document.getElementById('unlock-pass')?.focus();
-        }, 40);
+        unlockFocusStateRef.current = {
+          ...unlockFocusStateRef.current,
+          showWizard: false,
+          isVaultView: true,
+          isLocked: true,
+          passwordGeneratorOpen: false
+        };
+        scheduleUnlockPasswordFocus(true);
       }
+    };
+    const onWindowShown = () => {
+      setWindowActive(true);
+      setBioKeyWakeSeq((n) => n + 1);
+      scheduleUnlockPasswordFocus(true);
+    };
+    const onWindowFocused = () => {
+      setWindowActive(true);
+      scheduleUnlockPasswordFocus(false);
     };
     const onOpenSettings = () => {
       setShowWizard(false);
@@ -1567,6 +1649,8 @@ function AppContent({
     const onEntryClone = runIfEntryReady('clone_entry');
     window.addEventListener('wirepass-summon', onSummon);
     window.addEventListener('wirepass-quick-pick', onSummon);
+    window.addEventListener('wirepass-window-shown', onWindowShown);
+    window.addEventListener('wirepass-window-focused', onWindowFocused);
     window.addEventListener('wirepass-open-settings', onOpenSettings);
     window.addEventListener('wirepass-open-generator', onOpenGenerator);
     window.addEventListener('wirepass-new-entry', onNewEntry);
@@ -1582,6 +1666,8 @@ function AppContent({
     return () => {
       window.removeEventListener('wirepass-summon', onSummon);
       window.removeEventListener('wirepass-quick-pick', onSummon);
+      window.removeEventListener('wirepass-window-shown', onWindowShown);
+      window.removeEventListener('wirepass-window-focused', onWindowFocused);
       window.removeEventListener('wirepass-open-settings', onOpenSettings);
       window.removeEventListener('wirepass-open-generator', onOpenGenerator);
       window.removeEventListener('wirepass-new-entry', onNewEntry);
@@ -1595,7 +1681,15 @@ function AppContent({
       window.removeEventListener('wirepass-entry-edit', onEntryEdit);
       window.removeEventListener('wirepass-entry-clone', onEntryClone);
     };
-  }, [status, openCreateForm, handleLock, refresh, entryShortcutReady, openPasswordGenerator]);
+  }, [
+    status,
+    openCreateForm,
+    handleLock,
+    refresh,
+    entryShortcutReady,
+    openPasswordGenerator,
+    scheduleUnlockPasswordFocus
+  ]);
 
   async function handleCopy(text: string, label?: string, concealed = false) {
     if (concealed && !text) {
@@ -1732,6 +1826,7 @@ function AppContent({
     const onFocus = () => {
       setWindowActive(true);
       setBioKeyWakeSeq((n) => n + 1);
+      scheduleUnlockPasswordFocus(false);
     };
     const onBlur = () => {
       setWindowActive(false);
@@ -1744,6 +1839,7 @@ function AppContent({
       } else {
         setWindowActive(true);
         setBioKeyWakeSeq((n) => n + 1);
+        scheduleUnlockPasswordFocus(false);
       }
     };
     window.addEventListener('focus', onFocus);
@@ -1754,7 +1850,7 @@ function AppContent({
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [stopBioKeyListening]);
+  }, [stopBioKeyListening, scheduleUnlockPasswordFocus]);
 
   useEffect(() => {
     const locked = Boolean(status?.locked);
@@ -3848,6 +3944,7 @@ function AppContent({
                       id="unlock-pass"
                       className="input"
                       type={showMasterPass ? 'text' : 'password'}
+                      autoFocus
                       spellCheck={false}
                       autoCorrect="off"
                       autoCapitalize="off"

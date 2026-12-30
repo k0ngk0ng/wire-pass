@@ -93,6 +93,18 @@ fn run_save_panel_on_main(mtm: MainThreadMarker, opts: SavePanelOptions) -> Opti
     }
 }
 
+pub fn activate_app(app: &tauri::AppHandle) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).activate();
+        return;
+    }
+    let _ = app.run_on_main_thread(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).activate();
+        }
+    });
+}
+
 pub async fn pick_open_path(
     app: &tauri::AppHandle,
     opts: OpenPanelOptions,

@@ -10,7 +10,8 @@ import {
   getEntryUrls,
   isFilePermissionError,
   normalizeEntryUrls,
-  searchMatchedFolders
+  searchMatchedFolders,
+  shouldFocusUnlockPassword
 } from '../src/searchHelpers.ts';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -259,5 +260,87 @@ test('macOS desktop bundle uses native NSOpenPanel, Info.plist usage description
   assert.ok(
     mainRs.includes('open_macos_privacy_settings'),
     'Tauri backend must expose open_macos_privacy_settings command'
+  );
+  assert.ok(
+    mainRs.includes('wirepass-window-shown'),
+    'Tauri backend must emit wirepass-window-shown when showing the window'
+  );
+  assert.ok(
+    mainRs.includes('wirepass-window-focused'),
+    'Tauri backend must emit wirepass-window-focused on WindowEvent::Focused'
+  );
+});
+
+test('shouldFocusUnlockPassword focuses master password box only on visible locked vault view', () => {
+  assert.equal(
+    shouldFocusUnlockPassword({
+      booting: false,
+      showWizard: false,
+      isVaultView: true,
+      isLocked: true,
+      passwordGeneratorOpen: false,
+      activeElementId: null
+    }),
+    true
+  );
+  assert.equal(
+    shouldFocusUnlockPassword({
+      booting: false,
+      showWizard: false,
+      isVaultView: true,
+      isLocked: true,
+      passwordGeneratorOpen: false,
+      activeElementId: 'unlock-kf',
+      force: false
+    }),
+    false
+  );
+  assert.equal(
+    shouldFocusUnlockPassword({
+      booting: false,
+      showWizard: false,
+      isVaultView: true,
+      isLocked: true,
+      passwordGeneratorOpen: false,
+      activeElementId: 'unlock-kf',
+      force: true
+    }),
+    true
+  );
+  assert.equal(
+    shouldFocusUnlockPassword({
+      booting: false,
+      showWizard: false,
+      isVaultView: true,
+      isLocked: false,
+      passwordGeneratorOpen: false,
+      activeElementId: null,
+      force: true
+    }),
+    false
+  );
+  assert.equal(
+    shouldFocusUnlockPassword({
+      booting: false,
+      showWizard: false,
+      isVaultView: false,
+      isLocked: true,
+      passwordGeneratorOpen: false,
+      activeElementId: null,
+      force: true
+    }),
+    false
+  );
+  assert.equal(
+    shouldFocusUnlockPassword({
+      booting: false,
+      showWizard: false,
+      isVaultView: true,
+      isLocked: true,
+      passwordGeneratorOpen: true,
+      activeElementId: null,
+      force: true
+    }),
+    false
   );
 });

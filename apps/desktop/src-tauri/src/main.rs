@@ -284,11 +284,15 @@ fn discover_cloud_kdbx_files() -> Vec<String> {
 
 fn focus_main_window(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
-    let _ = app.show();
+    {
+        let _ = app.show();
+        macos_dialog::activate_app(app);
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = win.eval("window.dispatchEvent(new CustomEvent('wirepass-window-shown'));");
     }
 }
 
@@ -3196,8 +3200,8 @@ fn main() {
             spawn_security_watcher(handle.clone());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 clear_pending_browser_unlock(window.app_handle());
                 let prefs = load_prefs();
                 if prefs.settings.minimize_to_tray_on_close {
@@ -3208,6 +3212,13 @@ fn main() {
                     }
                 }
             }
+            WindowEvent::Focused(true) => {
+                if let Some(win) = window.app_handle().get_webview_window("main") {
+                    let _ = win
+                        .eval("window.dispatchEvent(new CustomEvent('wirepass-window-focused'));");
+                }
+            }
+            _ => {}
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open-settings" => {
@@ -3297,10 +3308,16 @@ fn main() {
         .build(tauri::generate_context!());
 
     if let Ok(built) = app {
-        built.run(|handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        built.run(|handle, event| match event {
+            tauri::RunEvent::Exit => {
                 lock_embedded_daemon_sync(handle, "app_exit");
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                clear_pending_browser_unlock(handle);
+                focus_main_window(handle);
+            }
+            _ => {}
         });
     }
 }
