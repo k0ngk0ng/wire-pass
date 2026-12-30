@@ -19,6 +19,8 @@ pub enum DeviceTransport {
     UsbHidFido2,
     #[serde(rename = "biokey_cdc")]
     BioKeyCdc,
+    #[serde(rename = "biokey_hid")]
+    BioKeyHid,
     UsbRawSensor,
     ExternalPlugin,
     MobileCompanion,
@@ -31,6 +33,8 @@ pub struct DetectedBiometricDevice {
     pub vendor_id: Option<u16>,
     pub product_id: Option<u16>,
     pub path: String,
+    #[serde(default)]
+    pub serial_number: Option<String>,
     pub transport: DeviceTransport,
     pub trust_boundary: TrustBoundary,
     pub driver: DeviceDriverKind,

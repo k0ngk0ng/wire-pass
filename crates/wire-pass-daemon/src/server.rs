@@ -30,6 +30,10 @@ use wire_pass_bio::biokey::{
     BioKeyLedColor, BioKeyLedMode, BioKeyTransport, SerialBioKeyTransport, BIOKEY_DEFAULT_BAUD,
     BIOKEY_USB_PID, BIOKEY_USB_VID,
 };
+use wire_pass_bio::biokey_hid::{
+    discover_biokey_hid_endpoints, resolve_biokey_unlock_mode, wait_for_match_cancellable,
+    BioKeyHidEndpoint, BioKeyMode, BioKeySmartEvent,
+};
 use wire_pass_bio::error::BioError;
 use wire_pass_bio::platform::verify_native_os_biometric;
 use wire_pass_bio::provider::DetectedBiometricDevice;
@@ -42,12 +46,38 @@ use wire_pass_sync::{
     SyncTarget,
 };
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BioKeyHidLiveStatus {
+    pub active: bool,
+    pub mode: BioKeyMode,
+    pub state: String,
+    pub serial: Option<String>,
+    pub slot: Option<u16>,
+    pub score: Option<u16>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BioKeyHidStatusResponse {
+    pub live: BioKeyHidLiveStatus,
+    pub endpoints: Vec<BioKeyHidEndpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BioKeyHidIdentifyResponse {
+    pub serial: String,
+    pub slot_id: u16,
+    pub score: u16,
+    pub events: Vec<BioKeySmartEvent>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub daemon: Arc<Mutex<DaemonCore>>,
     pub bearer_token: Arc<String>,
     pub biokey_active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
     pub biokey_serial_lock: Arc<Mutex<()>>,
+    pub biokey_hid_status: Arc<StdMutex<BioKeyHidLiveStatus>>,
     pub on_unlock_requested: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_unlocked: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -59,9 +89,31 @@ impl AppState {
             bearer_token,
             biokey_active_cancel: Arc::new(StdMutex::new(None)),
             biokey_serial_lock: Arc::new(Mutex::new(())),
+            biokey_hid_status: Arc::new(StdMutex::new(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Auto,
+                state: "idle".to_string(),
+                serial: None,
+                slot: None,
+                score: None,
+                message: None,
+            })),
             on_unlock_requested: None,
             on_unlocked: None,
         }
+    }
+
+    pub fn set_biokey_hid_status(&self, status: BioKeyHidLiveStatus) {
+        if let Ok(mut guard) = self.biokey_hid_status.lock() {
+            *guard = status;
+        }
+    }
+
+    pub fn get_biokey_hid_status(&self) -> BioKeyHidLiveStatus {
+        self.biokey_hid_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn with_unlock_callback<F>(mut self, callback: F) -> Self
@@ -160,11 +212,13 @@ pub struct BioKeyDeleteFingerRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct BioKeyBindRequest {
-    pub port_path: String,
+    pub port_path: Option<String>,
     pub baud_rate: Option<u32>,
     pub password_hex: Option<String>,
     pub label: Option<String>,
     pub min_score: Option<u16>,
+    pub hid_serial: Option<String>,
+    pub mode: Option<BioKeyMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,6 +229,14 @@ pub struct BioKeyUnlockRequest {
     pub password_hex: Option<String>,
     pub min_score: Option<u16>,
     pub read_only: Option<bool>,
+    pub hid_serial: Option<String>,
+    pub mode: Option<BioKeyMode>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BioKeyHidIdentifyRequest {
+    pub serial: Option<String>,
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,6 +514,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bio/biokey/bind", post(handle_bio_biokey_bind))
         .route("/v1/bio/biokey/unlock", post(handle_bio_biokey_unlock))
         .route("/v1/bio/biokey/cancel", post(handle_bio_biokey_cancel))
+        .route(
+            "/v1/bio/biokey/hid/status",
+            get(handle_bio_biokey_hid_status),
+        )
+        .route(
+            "/v1/bio/biokey/hid/identify",
+            post(handle_bio_biokey_hid_identify),
+        )
         .route("/v1/tools/genpass", post(handle_genpass))
         .route(
             "/v1/tools/clipboard",
@@ -510,24 +580,31 @@ async fn handle_unlock(
     }
     st.notify_unlocked();
     if enable_quick {
-        let biokey_port = discover_biokey_devices()
+        let biokey_dev = discover_biokey_devices()
             .into_iter()
-            .find(|d| d.vendor_id == Some(BIOKEY_USB_VID) && d.product_id == Some(BIOKEY_USB_PID))
-            .map(|d| d.path);
-        if let Some(port_path) = biokey_port {
+            .find(|d| d.vendor_id == Some(BIOKEY_USB_VID) && d.product_id == Some(BIOKEY_USB_PID));
+        if let Some(dev) = biokey_dev {
+            let port_path = dev.path;
+            let hid_endpoints = discover_biokey_hid_endpoints();
+            let hid_serial = dev
+                .serial_number
+                .filter(|s| hid_endpoints.iter().any(|ep| &ep.serial == s))
+                .or_else(|| (hid_endpoints.len() == 1).then(|| hid_endpoints[0].serial.clone()));
             let _serial_guard = st.biokey_serial_lock.lock().await;
             let transport = SerialBioKeyTransport::new(port_path.clone(), BIOKEY_DEFAULT_BAUD);
             if let Ok(Ok((device, secret))) =
                 tokio::task::spawn_blocking(move || bind_biokey_secret(&transport)).await
             {
                 let mut daemon = st.daemon.lock().await;
-                let _ = daemon.complete_biokey_bind(
+                let _ = daemon.complete_biokey_bind_with_hid(
                     &port_path,
                     BIOKEY_DEFAULT_BAUD,
                     "BioKey",
                     0,
                     device,
                     &secret,
+                    hid_serial,
+                    BioKeyMode::Auto,
                 );
             }
         }
@@ -1088,6 +1165,220 @@ async fn handle_bio_biokey_delete_finger(
     Ok(Json(info))
 }
 
+fn update_live_from_event(
+    status_store: &Arc<StdMutex<BioKeyHidLiveStatus>>,
+    serial: Option<String>,
+    ev: &BioKeySmartEvent,
+) {
+    let next = match ev {
+        BioKeySmartEvent::Ready => BioKeyHidLiveStatus {
+            active: true,
+            mode: BioKeyMode::Hid,
+            state: "ready".to_string(),
+            serial,
+            slot: None,
+            score: None,
+            message: None,
+        },
+        BioKeySmartEvent::FingerDown => BioKeyHidLiveStatus {
+            active: true,
+            mode: BioKeyMode::Hid,
+            state: "finger_down".to_string(),
+            serial,
+            slot: None,
+            score: None,
+            message: None,
+        },
+        BioKeySmartEvent::Matched { slot, score } => BioKeyHidLiveStatus {
+            active: false,
+            mode: BioKeyMode::Hid,
+            state: "matched".to_string(),
+            serial,
+            slot: Some(*slot),
+            score: Some(*score),
+            message: None,
+        },
+        BioKeySmartEvent::Unmatched => BioKeyHidLiveStatus {
+            active: true,
+            mode: BioKeyMode::Hid,
+            state: "no_match".to_string(),
+            serial,
+            slot: None,
+            score: None,
+            message: None,
+        },
+        BioKeySmartEvent::PoorImage { .. } => BioKeyHidLiveStatus {
+            active: true,
+            mode: BioKeyMode::Hid,
+            state: "poor_image".to_string(),
+            serial,
+            slot: None,
+            score: None,
+            message: None,
+        },
+        BioKeySmartEvent::FingerUp => BioKeyHidLiveStatus {
+            active: true,
+            mode: BioKeyMode::Hid,
+            state: "finger_up".to_string(),
+            serial,
+            slot: None,
+            score: None,
+            message: None,
+        },
+        BioKeySmartEvent::Stopped => BioKeyHidLiveStatus {
+            active: false,
+            mode: BioKeyMode::Hid,
+            state: "idle".to_string(),
+            serial,
+            slot: None,
+            score: None,
+            message: None,
+        },
+    };
+    if let Ok(mut guard) = status_store.lock() {
+        *guard = next;
+    }
+}
+
+async fn handle_bio_biokey_hid_status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<BioKeyHidStatusResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let endpoints = discover_biokey_hid_endpoints();
+    Ok(Json(BioKeyHidStatusResponse {
+        live: st.get_biokey_hid_status(),
+        endpoints,
+    }))
+}
+
+async fn handle_bio_biokey_hid_identify(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BioKeyHidIdentifyRequest>,
+) -> Result<Json<BioKeyHidIdentifyResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    st.cancel_active_biokey();
+    let _serial_guard = st.biokey_serial_lock.lock().await;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+        *guard = Some(Arc::clone(&cancel_flag));
+    }
+    let preferred_serial = req
+        .serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let max_wait = std::time::Duration::from_secs(req.timeout_secs.unwrap_or(30).clamp(3, 120));
+    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+        active: true,
+        mode: BioKeyMode::Hid,
+        state: "starting".to_string(),
+        serial: preferred_serial.clone(),
+        slot: None,
+        score: None,
+        message: None,
+    });
+    let status_store = Arc::clone(&st.biokey_hid_status);
+    let cancel_for_task = Arc::clone(&cancel_flag);
+    let serial_for_cb = preferred_serial.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut events = Vec::new();
+        let (serial, hit) = wait_for_match_cancellable(
+            preferred_serial.as_deref(),
+            &cancel_for_task,
+            max_wait,
+            |ev| {
+                events.push(ev.clone());
+                update_live_from_event(&status_store, serial_for_cb.clone(), ev);
+            },
+        )?;
+        Ok::<(String, u16, u16, Vec<BioKeySmartEvent>), BioError>((
+            serial,
+            hit.slot_id,
+            hit.score,
+            events,
+        ))
+    })
+    .await;
+    if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+    match res.map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+        Ok((serial, slot_id, score, events)) => {
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Hid,
+                state: "matched".to_string(),
+                serial: Some(serial.clone()),
+                slot: Some(slot_id),
+                score: Some(score),
+                message: None,
+            });
+            Ok(Json(BioKeyHidIdentifyResponse {
+                serial,
+                slot_id,
+                score,
+                events,
+            }))
+        }
+        Err(BioError::UserCancelled) => {
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Hid,
+                state: "idle".to_string(),
+                serial: None,
+                slot: None,
+                score: None,
+                message: None,
+            });
+            Err(err_resp(StatusCode::REQUEST_TIMEOUT, "biokey_cancelled"))
+        }
+        Err(BioError::DeviceNotFound(msg)) => {
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Hid,
+                state: "error".to_string(),
+                serial: None,
+                slot: None,
+                score: None,
+                message: Some(msg.clone()),
+            });
+            Err(err_resp(StatusCode::NOT_FOUND, msg))
+        }
+        Err(BioError::DeviceBusy(msg)) => {
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Hid,
+                state: "busy".to_string(),
+                serial: None,
+                slot: None,
+                score: None,
+                message: Some(msg.clone()),
+            });
+            Err(err_resp(StatusCode::CONFLICT, msg))
+        }
+        Err(other) => {
+            st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                active: false,
+                mode: BioKeyMode::Hid,
+                state: "error".to_string(),
+                serial: None,
+                slot: None,
+                score: None,
+                message: Some(other.to_string()),
+            });
+            Err(err_resp(StatusCode::BAD_GATEWAY, other.to_string()))
+        }
+    }
+}
+
 async fn handle_bio_biokey_bind(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1100,22 +1391,110 @@ async fn handle_bio_biokey_bind(
             return Err(err_resp(StatusCode::LOCKED, "vault is locked"));
         }
     }
-    let port_path = req.port_path.trim().to_string();
-    let baud_rate = req.baud_rate.unwrap_or(BIOKEY_DEFAULT_BAUD);
+    let preferred_mode = req.mode.unwrap_or(BioKeyMode::Auto);
     let min_score = req.min_score.unwrap_or(0);
-    let transport =
-        build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
+    let requested_port = req
+        .port_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let hid_endpoints = discover_biokey_hid_endpoints();
+    let requested_hid_serial = req
+        .hid_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (hid_endpoints.len() == 1).then(|| hid_endpoints[0].serial.clone()));
+
+    let cdc_port = requested_port.or_else(|| {
+        discover_biokey_devices()
+            .into_iter()
+            .find(|d| d.vendor_id == Some(BIOKEY_USB_VID) && d.product_id == Some(BIOKEY_USB_PID))
+            .map(|d| d.path)
+    });
+
+    if let Some(port_path) = cdc_port {
+        let baud_rate = req.baud_rate.unwrap_or(BIOKEY_DEFAULT_BAUD);
+        let transport =
+            build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
+        st.cancel_active_biokey();
+        let _serial_guard = st.biokey_serial_lock.lock().await;
+        let (device, secret) = tokio::task::spawn_blocking(move || bind_biokey_secret(&transport))
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+        let mut daemon = st.daemon.lock().await;
+        let label = req.label.unwrap_or_else(|| "BioKey".to_string());
+        let bound = daemon
+            .complete_biokey_bind_with_hid(
+                &port_path,
+                baud_rate,
+                &label,
+                min_score,
+                device,
+                &secret,
+                requested_hid_serial,
+                preferred_mode,
+            )
+            .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(bound));
+    }
+
+    if requested_hid_serial.is_none() && hid_endpoints.is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "BioKey serial port or HID interface required",
+        ));
+    }
     st.cancel_active_biokey();
     let _serial_guard = st.biokey_serial_lock.lock().await;
-    let (device, secret) = tokio::task::spawn_blocking(move || bind_biokey_secret(&transport))
-        .await
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+        *guard = Some(Arc::clone(&cancel_flag));
+    }
+    let status_store = Arc::clone(&st.biokey_hid_status);
+    let cancel_for_task = Arc::clone(&cancel_flag);
+    let serial_for_task = requested_hid_serial.clone();
+    let serial_for_cb = requested_hid_serial.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        wait_for_match_cancellable(
+            serial_for_task.as_deref(),
+            &cancel_for_task,
+            std::time::Duration::from_secs(30),
+            |ev| update_live_from_event(&status_store, serial_for_cb.clone(), ev),
+        )
+    })
+    .await;
+    if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+    let (serial, hit) = verify_res
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-
+        .map_err(|e| match e {
+            BioError::UserCancelled => err_resp(StatusCode::REQUEST_TIMEOUT, "biokey_cancelled"),
+            other => err_resp(StatusCode::BAD_REQUEST, other.to_string()),
+        })?;
+    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+        active: false,
+        mode: BioKeyMode::Hid,
+        state: "matched".to_string(),
+        serial: Some(serial.clone()),
+        slot: Some(hit.slot_id),
+        score: Some(hit.score),
+        message: None,
+    });
     let mut daemon = st.daemon.lock().await;
-    let label = req.label.unwrap_or_else(|| "BioKey".to_string());
+    let label = req.label.unwrap_or_else(|| "BioKey HID".to_string());
     let bound = daemon
-        .complete_biokey_bind(&port_path, baud_rate, &label, min_score, device, &secret)
+        .complete_biokey_hid_bind(&serial, &label, min_score, vec![hit.slot_id])
         .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(bound))
 }
@@ -1126,6 +1505,15 @@ async fn handle_bio_biokey_cancel(
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
     check_auth(&headers, &st.bearer_token)?;
     st.cancel_active_biokey();
+    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+        active: false,
+        mode: BioKeyMode::Auto,
+        state: "idle".to_string(),
+        serial: None,
+        slot: None,
+        score: None,
+        message: None,
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1139,14 +1527,225 @@ async fn handle_bio_biokey_unlock(
         let daemon = st.daemon.lock().await;
         daemon.get_biokey_binding(&req.slot_id)
     };
+    let read_only = req.read_only.unwrap_or(false);
+    let min_score = req
+        .min_score
+        .or_else(|| binding.as_ref().map(|b| b.min_score))
+        .unwrap_or(0);
+    let allowed_slots = binding
+        .as_ref()
+        .map(|b| b.bound_slots.clone())
+        .unwrap_or_default();
+    let uses_notepad_secret = binding
+        .as_ref()
+        .map(|b| b.uses_notepad_secret)
+        .unwrap_or(!req.slot_id.starts_with("biokey-hid:"));
+    let hid_endpoints = discover_biokey_hid_endpoints();
+    let target_hid_serial = req
+        .hid_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| binding.as_ref().and_then(|b| b.hid_serial.clone()))
+        .or_else(|| req.slot_id.strip_prefix("biokey-hid:").map(str::to_string))
+        .or_else(|| (hid_endpoints.len() == 1).then(|| hid_endpoints[0].serial.clone()));
+    let has_matching_hid = match &target_hid_serial {
+        Some(wanted) => hid_endpoints.iter().any(|ep| &ep.serial == wanted),
+        None => !hid_endpoints.is_empty(),
+    };
     let requested_port = req
         .port_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| binding.as_ref().map(|b| b.port_path.clone()))
-        .or_else(|| req.slot_id.strip_prefix("biokey:").map(str::to_string))
+        .or_else(|| {
+            binding
+                .as_ref()
+                .filter(|b| !b.port_path.starts_with("hid://"))
+                .map(|b| b.port_path.clone())
+        })
+        .or_else(|| req.slot_id.strip_prefix("biokey:").map(str::to_string));
+    let has_cdc = requested_port.is_some();
+    let custom_password = req
+        .password_hex
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let baud_rate = req
+        .baud_rate
+        .or_else(|| binding.as_ref().map(|b| b.baud_rate))
+        .unwrap_or(BIOKEY_DEFAULT_BAUD);
+    let custom_baud = baud_rate != BIOKEY_DEFAULT_BAUD;
+    let requested_mode = req
+        .mode
+        .or_else(|| binding.as_ref().map(|b| b.preferred_mode))
+        .unwrap_or(BioKeyMode::Auto);
+    let effective_mode = if !uses_notepad_secret {
+        BioKeyMode::Hid
+    } else {
+        resolve_biokey_unlock_mode(
+            requested_mode,
+            has_matching_hid,
+            has_cdc,
+            custom_password,
+            custom_baud,
+        )
+    };
+
+    if effective_mode == BioKeyMode::Hid {
+        if !has_matching_hid {
+            return Err(err_resp(
+                StatusCode::NOT_FOUND,
+                "no BioKey 1.2 smart HID interface found",
+            ));
+        }
+        st.cancel_active_biokey();
+        let _serial_guard = st.biokey_serial_lock.lock().await;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+            *guard = Some(Arc::clone(&cancel_flag));
+        }
+        st.set_biokey_hid_status(BioKeyHidLiveStatus {
+            active: true,
+            mode: BioKeyMode::Hid,
+            state: "starting".to_string(),
+            serial: target_hid_serial.clone(),
+            slot: None,
+            score: None,
+            message: None,
+        });
+        let status_store = Arc::clone(&st.biokey_hid_status);
+        let cancel_for_task = Arc::clone(&cancel_flag);
+        let serial_for_task = target_hid_serial.clone();
+        let serial_for_cb = target_hid_serial.clone();
+        let hid_res = tokio::task::spawn_blocking(move || {
+            wait_for_match_cancellable(
+                serial_for_task.as_deref(),
+                &cancel_for_task,
+                std::time::Duration::from_secs(60),
+                |ev| update_live_from_event(&status_store, serial_for_cb.clone(), ev),
+            )
+        })
+        .await;
+        if let Ok(mut guard) = st.biokey_active_cancel.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+            {
+                *guard = None;
+            }
+        }
+        let (matched_serial, matched) = match hid_res
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            Ok(ok) => ok,
+            Err(BioError::UserCancelled) => {
+                st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                    active: false,
+                    mode: BioKeyMode::Hid,
+                    state: "idle".to_string(),
+                    serial: None,
+                    slot: None,
+                    score: None,
+                    message: None,
+                });
+                return Err(err_resp(StatusCode::REQUEST_TIMEOUT, "biokey_cancelled"));
+            }
+            Err(other) => {
+                st.set_biokey_hid_status(BioKeyHidLiveStatus {
+                    active: false,
+                    mode: BioKeyMode::Hid,
+                    state: "error".to_string(),
+                    serial: None,
+                    slot: None,
+                    score: None,
+                    message: Some(other.to_string()),
+                });
+                return Err(err_resp(StatusCode::UNAUTHORIZED, other.to_string()));
+            }
+        };
+
+        st.set_biokey_hid_status(BioKeyHidLiveStatus {
+            active: false,
+            mode: BioKeyMode::Hid,
+            state: "matched".to_string(),
+            serial: Some(matched_serial),
+            slot: Some(matched.slot_id),
+            score: Some(matched.score),
+            message: None,
+        });
+
+        if !uses_notepad_secret {
+            let status = {
+                let mut daemon = st.daemon.lock().await;
+                daemon
+                    .unlock_biokey_hid_verified(
+                        &req.slot_id,
+                        matched.slot_id,
+                        matched.score,
+                        read_only,
+                    )
+                    .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+                daemon.status()
+            };
+            st.notify_unlocked();
+            return Ok(Json(status));
+        }
+
+        if matched.score < min_score {
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                format!(
+                    "BioKey HID score {} below threshold {min_score}",
+                    matched.score
+                ),
+            ));
+        }
+        if !allowed_slots.is_empty() && !allowed_slots.contains(&matched.slot_id) {
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                format!(
+                    "BioKey HID slot #{} is not bound to this WirePass database",
+                    matched.slot_id
+                ),
+            ));
+        }
+        let raw_port = requested_port.ok_or_else(|| {
+            err_resp(
+                StatusCode::BAD_REQUEST,
+                "BioKey CDC port_path unavailable for Notepad secret handoff",
+            )
+        })?;
+        let port_path = if req
+            .port_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            raw_port
+        } else {
+            resolve_biokey_port_for_unlock(&raw_port)
+        };
+        let transport =
+            build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
+        let secret = tokio::task::spawn_blocking(move || transport.read_bound_notepad_secret())
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        let status = {
+            let mut daemon = st.daemon.lock().await;
+            daemon
+                .unlock_quick_hardware(&req.slot_id, &secret[..], read_only)
+                .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
+            daemon.status()
+        };
+        st.notify_unlocked();
+        return Ok(Json(status));
+    }
+
+    let raw_port = requested_port
         .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "BioKey port_path unavailable"))?;
     let port_path = if req
         .port_path
@@ -1154,19 +1753,10 @@ async fn handle_bio_biokey_unlock(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty())
     {
-        requested_port
+        raw_port
     } else {
-        resolve_biokey_port_for_unlock(&requested_port)
+        resolve_biokey_port_for_unlock(&raw_port)
     };
-    let baud_rate = req
-        .baud_rate
-        .or_else(|| binding.as_ref().map(|b| b.baud_rate))
-        .unwrap_or(BIOKEY_DEFAULT_BAUD);
-    let min_score = req
-        .min_score
-        .or_else(|| binding.as_ref().map(|b| b.min_score))
-        .unwrap_or(0);
-    let allowed_slots = binding.map(|b| b.bound_slots).unwrap_or_default();
     let transport =
         build_biokey_transport(&port_path, Some(baud_rate), req.password_hex.as_deref())?;
 
@@ -1176,6 +1766,15 @@ async fn handle_bio_biokey_unlock(
     if let Ok(mut guard) = st.biokey_active_cancel.lock() {
         *guard = Some(Arc::clone(&cancel_flag));
     }
+    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+        active: true,
+        mode: BioKeyMode::Cdc,
+        state: "listening".to_string(),
+        serial: None,
+        slot: None,
+        score: None,
+        message: None,
+    });
     let cancel_for_task = Arc::clone(&cancel_flag);
     let verify_res = tokio::task::spawn_blocking(move || {
         read_verified_biokey_secret_cancellable(
@@ -1194,6 +1793,15 @@ async fn handle_bio_biokey_unlock(
             *guard = None;
         }
     }
+    st.set_biokey_hid_status(BioKeyHidLiveStatus {
+        active: false,
+        mode: BioKeyMode::Cdc,
+        state: "idle".to_string(),
+        serial: None,
+        slot: None,
+        score: None,
+        message: None,
+    });
     let (secret, _finger_slot, _score) = verify_res
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| match e {
@@ -1206,7 +1814,7 @@ async fn handle_bio_biokey_unlock(
     let status = {
         let mut daemon = st.daemon.lock().await;
         daemon
-            .unlock_quick_hardware(&req.slot_id, &secret[..], req.read_only.unwrap_or(false))
+            .unlock_quick_hardware(&req.slot_id, &secret[..], read_only)
             .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e.to_string()))?;
         daemon.status()
     };

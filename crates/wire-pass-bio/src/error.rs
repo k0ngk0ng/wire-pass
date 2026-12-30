@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum BioError {
     #[error("biometric device not found: {0}")]
     DeviceNotFound(String),
+    #[error("biometric device busy: {0}")]
+    DeviceBusy(String),
     #[error("biometric verification failed: {0}")]
     VerificationFailed(String),
     #[error("biometric prompt cancelled by user")]

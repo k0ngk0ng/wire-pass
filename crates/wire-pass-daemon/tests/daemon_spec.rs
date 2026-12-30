@@ -771,3 +771,44 @@ fn browser_request_unlock_reports_state_audits_and_triggers_desktop_summon_callb
     state.notify_unlocked();
     assert_eq!(unlock_hits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn biokey_hid_smart_bind_and_unlock_enforces_slots_score_and_dual_mode_metadata() {
+    use wire_pass_bio::biokey_hid::BioKeyMode;
+
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let bound = daemon
+        .complete_biokey_hid_bind("E661410403212345", "BioKey HID", 40, vec![0, 2])
+        .unwrap();
+    assert_eq!(bound.slot.provider, "biokey");
+    assert_eq!(bound.slot.slot_id, "biokey-hid:E661410403212345");
+    let meta = daemon.get_biokey_binding(&bound.slot.slot_id).unwrap();
+    assert_eq!(meta.hid_serial.as_deref(), Some("E661410403212345"));
+    assert_eq!(meta.preferred_mode, BioKeyMode::Hid);
+    assert!(!meta.uses_notepad_secret);
+
+    daemon.lock("test");
+    assert!(daemon.status().locked);
+
+    assert!(daemon
+        .unlock_biokey_hid_verified(&bound.slot.slot_id, 0, 25, false)
+        .is_err());
+    assert!(daemon
+        .unlock_biokey_hid_verified(&bound.slot.slot_id, 7, 120, false)
+        .is_err());
+    assert!(daemon.status().locked);
+
+    daemon
+        .unlock_biokey_hid_verified(&bound.slot.slot_id, 0, 95, true)
+        .unwrap();
+    assert!(!daemon.status().locked);
+    assert!(daemon.status().read_only);
+    assert!(daemon
+        .audit_events()
+        .iter()
+        .any(|ev| ev.action == "biokey_hid_unlock" && ev.outcome == "ok"));
+}

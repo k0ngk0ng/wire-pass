@@ -201,11 +201,16 @@ pub enum BiokeyCommand {
         slot: u16,
     },
     Bind {
-        port: String,
+        #[arg(long)]
+        port: Option<String>,
         #[arg(long, default_value_t = 57600)]
         baud: u32,
         #[arg(long, default_value = "BioKey")]
         label: String,
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long, default_value = "auto")]
+        mode: String,
     },
     Unlock {
         slot_id: String,
@@ -213,8 +218,20 @@ pub enum BiokeyCommand {
         port: Option<String>,
         #[arg(long)]
         baud: Option<u32>,
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long, default_value = "auto")]
+        mode: String,
         #[arg(long, default_value_t = false)]
         read_only: bool,
+    },
+    Listen {
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
     },
 }
 
@@ -383,7 +400,9 @@ fn parse_kv_pairs(items: &[String], sep: char) -> Result<Vec<(String, String)>, 
 }
 
 pub fn is_biokey_quick_slot(slot_id: &str, provider: Option<&str>) -> bool {
-    provider == Some("biokey") || slot_id.starts_with("biokey:")
+    provider == Some("biokey")
+        || slot_id.starts_with("biokey:")
+        || slot_id.starts_with("biokey-hid:")
 }
 
 pub fn parse_cli() -> Cli {
@@ -916,6 +935,43 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
                 BioCommand::Biokey { action } => {
+                    if let BiokeyCommand::Listen {
+                        serial,
+                        once,
+                        timeout_secs,
+                    } = action
+                    {
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancel_task = std::sync::Arc::clone(&cancel);
+                        let mut port =
+                            wire_pass_bio::biokey_hid::HidApiSmartPort::open(serial.as_deref())
+                                .map_err(|e| e.to_string())?;
+                        let cfg = wire_pass_bio::biokey_hid::BioKeySmartSessionConfig {
+                            max_wait: std::time::Duration::from_secs(timeout_secs.clamp(5, 3600)),
+                            ..wire_pass_bio::biokey_hid::BioKeySmartSessionConfig::default()
+                        };
+                        let res = wire_pass_bio::biokey_hid::run_smart_session(
+                            &mut port,
+                            &cancel_task,
+                            &cfg,
+                            |ev| {
+                                if let Ok(line) = serde_json::to_string(&ev) {
+                                    println!("{line}");
+                                }
+                                if once
+                                    && matches!(
+                                        ev,
+                                        wire_pass_bio::biokey_hid::BioKeySmartEvent::Matched { .. }
+                                    )
+                                {
+                                    std::ops::ControlFlow::Break(())
+                                } else {
+                                    std::ops::ControlFlow::Continue(())
+                                }
+                            },
+                        );
+                        return res.map_err(|e| e.to_string());
+                    }
                     let token = read_token(cli.token_file.as_ref())?;
                     let res =
                         match action {
@@ -965,12 +1021,24 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                                 json!({ "port_path": port, "baud_rate": baud, "slot_id": slot }),
                             )
                             .await?,
-                            BiokeyCommand::Bind { port, baud, label } => {
+                            BiokeyCommand::Bind {
+                                port,
+                                baud,
+                                label,
+                                serial,
+                                mode,
+                            } => {
                                 daemon_post(
                                     &daemon_url,
                                     &token,
                                     "/v1/bio/biokey/bind",
-                                    json!({ "port_path": port, "baud_rate": baud, "label": label }),
+                                    json!({
+                                        "port_path": port,
+                                        "baud_rate": baud,
+                                        "label": label,
+                                        "hid_serial": serial,
+                                        "mode": mode
+                                    }),
                                 )
                                 .await?
                             }
@@ -978,6 +1046,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                                 slot_id,
                                 port,
                                 baud,
+                                serial,
+                                mode,
                                 read_only,
                             } => {
                                 daemon_post(
@@ -988,11 +1058,14 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
                                         "slot_id": slot_id,
                                         "port_path": port,
                                         "baud_rate": baud,
+                                        "hid_serial": serial,
+                                        "mode": mode,
                                         "read_only": read_only
                                     }),
                                 )
                                 .await?
                             }
+                            BiokeyCommand::Listen { .. } => unreachable!(),
                         };
                     println!(
                         "{}",

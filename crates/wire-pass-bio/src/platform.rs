@@ -1,4 +1,5 @@
 use crate::biokey::discover_biokey_devices;
+use crate::biokey_hid::discover_biokey_hid_devices;
 use crate::error::BioError;
 use crate::fido2::discover_hid_biometric_devices;
 use crate::provider::{
@@ -227,6 +228,7 @@ pub fn discover_all_biometric_devices() -> Vec<DetectedBiometricDevice> {
             vendor_id: Some(0x05ac),
             product_id: None,
             path: "local-authentication://touchid".to_string(),
+            serial_number: None,
             transport: DeviceTransport::BuiltIn,
             trust_boundary: TrustBoundary::HardwareCryptoBound,
             driver: DeviceDriverKind::MacosTouchId,
@@ -244,6 +246,7 @@ pub fn discover_all_biometric_devices() -> Vec<DetectedBiometricDevice> {
             vendor_id: None,
             product_id: None,
             path: "winrt://UserConsentVerifier".to_string(),
+            serial_number: None,
             transport: DeviceTransport::BuiltIn,
             trust_boundary: TrustBoundary::HardwareCryptoBound,
             driver: DeviceDriverKind::WindowsHello,
@@ -261,6 +264,7 @@ pub fn discover_all_biometric_devices() -> Vec<DetectedBiometricDevice> {
             vendor_id: None,
             product_id: None,
             path: "dbus://net.reactivated.Fprint".to_string(),
+            serial_number: None,
             transport: DeviceTransport::BuiltIn,
             trust_boundary: TrustBoundary::ExternalBiometricGate,
             driver: DeviceDriverKind::LinuxFprintd,
@@ -271,6 +275,7 @@ pub fn discover_all_biometric_devices() -> Vec<DetectedBiometricDevice> {
     }
 
     devices.extend(discover_hid_biometric_devices());
+    devices.extend(discover_biokey_hid_devices());
     devices.extend(discover_biokey_devices());
     devices
 }

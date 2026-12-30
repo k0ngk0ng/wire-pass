@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use wire_pass_bio::biokey::{BioKeyDeviceInfo, BioKeyTransport};
+use wire_pass_bio::biokey_hid::BioKeyMode;
 use wire_pass_bio::platform::{
     discover_all_biometric_devices, is_native_os_biometric_available, verify_native_os_biometric,
 };
@@ -254,6 +255,16 @@ pub struct BioKeyBindingMeta {
     pub baud_rate: u32,
     pub min_score: u16,
     pub bound_slots: Vec<u16>,
+    #[serde(default)]
+    pub hid_serial: Option<String>,
+    #[serde(default)]
+    pub preferred_mode: BioKeyMode,
+    #[serde(default = "default_true")]
+    pub uses_notepad_secret: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,6 +649,30 @@ impl DaemonCore {
         device: BioKeyDeviceInfo,
         hardware_secret: &[u8; 32],
     ) -> Result<BioKeyBindResult, DaemonError> {
+        self.complete_biokey_bind_with_hid(
+            port_path,
+            baud_rate,
+            label,
+            min_score,
+            device,
+            hardware_secret,
+            None,
+            BioKeyMode::Auto,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_biokey_bind_with_hid(
+        &mut self,
+        port_path: &str,
+        baud_rate: u32,
+        label: &str,
+        min_score: u16,
+        device: BioKeyDeviceInfo,
+        hardware_secret: &[u8; 32],
+        hid_serial: Option<String>,
+        preferred_mode: BioKeyMode,
+    ) -> Result<BioKeyBindResult, DaemonError> {
         let slot_id = format!("biokey:{port_path}");
         let display_label = if label.trim().is_empty() {
             "BioKey".to_string()
@@ -655,6 +690,9 @@ impl DaemonCore {
                 baud_rate,
                 min_score,
                 bound_slots: bound_slots.clone(),
+                hid_serial,
+                preferred_mode,
+                uses_notepad_secret: true,
             },
         );
         self.audit
@@ -664,6 +702,109 @@ impl DaemonCore {
             device,
             bound_slots,
         })
+    }
+
+    pub fn complete_biokey_hid_bind(
+        &mut self,
+        hid_serial: &str,
+        label: &str,
+        min_score: u16,
+        bound_slots: Vec<u16>,
+    ) -> Result<BioKeyBindResult, DaemonError> {
+        let composite = self
+            .active_composite
+            .as_ref()
+            .ok_or(DaemonError::VaultLocked)?;
+        let serial = hid_serial.trim();
+        if serial.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "BioKey HID serial is required".to_string(),
+            ));
+        }
+        let slot_id = format!("biokey-hid:{serial}");
+        let display_label = if label.trim().is_empty() {
+            "BioKey HID".to_string()
+        } else {
+            label.trim().to_string()
+        };
+        let slot =
+            self.quick_unlock
+                .enroll_os_biometric(&slot_id, &display_label, "biokey", composite)?;
+        self.biokey_bindings.insert(
+            slot_id.clone(),
+            BioKeyBindingMeta {
+                slot_id,
+                port_path: format!("hid://{serial}"),
+                baud_rate: 57_600,
+                min_score,
+                bound_slots: bound_slots.clone(),
+                hid_serial: Some(serial.to_string()),
+                preferred_mode: BioKeyMode::Hid,
+                uses_notepad_secret: false,
+            },
+        );
+        let template_count = u16::try_from(bound_slots.len()).unwrap_or(u16::MAX);
+        let device = BioKeyDeviceInfo {
+            port_path: format!("hid://{serial}"),
+            baud_rate: 57_600,
+            system_id: 0,
+            capacity: 200,
+            slots: bound_slots.clone(),
+            template_count,
+            security_level: 3,
+            packet_size_bytes: 64,
+            sensor_ok: true,
+        };
+        self.audit
+            .record("hardware", "biokey_hid_bind", serial, "ok");
+        Ok(BioKeyBindResult {
+            slot,
+            device,
+            bound_slots,
+        })
+    }
+
+    pub fn unlock_biokey_hid_verified(
+        &mut self,
+        slot_id: &str,
+        finger_slot: u16,
+        score: u16,
+        read_only: bool,
+    ) -> Result<(), DaemonError> {
+        let meta = self
+            .biokey_bindings
+            .get(slot_id)
+            .cloned()
+            .ok_or_else(|| DaemonError::NotFound(format!("BioKey binding {slot_id}")))?;
+        if score < meta.min_score {
+            self.audit
+                .record("biometric", "biokey_hid_unlock", slot_id, "denied");
+            return Err(DaemonError::Unauthorized(format!(
+                "BioKey HID score {score} below threshold {}",
+                meta.min_score
+            )));
+        }
+        if !meta.bound_slots.is_empty() && !meta.bound_slots.contains(&finger_slot) {
+            self.audit
+                .record("biometric", "biokey_hid_unlock", slot_id, "denied");
+            return Err(DaemonError::Unauthorized(format!(
+                "BioKey HID slot #{finger_slot} is not bound to this WirePass database"
+            )));
+        }
+        let composite = self.quick_unlock.unlock_os_biometric(slot_id, || Ok(()))?;
+        let (db, hash) = open_kdbx_file(&self.db_path, &composite)?;
+        self.open_db = Some(db);
+        self.read_only = read_only;
+        self.active_composite = Some(composite);
+        self.last_file_hash = Some(hash);
+        self.last_activity = Some(Instant::now());
+        self.rate_limiter.reset();
+        self.session_ssh_loaded_entries.clear();
+        self.session_ssh_unloaded_entries.clear();
+        self.sync_system_ssh_agent_keys();
+        self.audit
+            .record("biometric", "biokey_hid_unlock", slot_id, "ok");
+        Ok(())
     }
 
     pub fn get_biokey_binding(&self, slot_id: &str) -> Option<BioKeyBindingMeta> {

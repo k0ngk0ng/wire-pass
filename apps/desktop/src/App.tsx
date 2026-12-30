@@ -7,6 +7,8 @@ import {
   BackupStatusDto,
   BackupTargetConfig,
   BioKeyDeviceInfo,
+  BioKeyHidLiveStatus,
+  BioKeyMode,
   BrowserExtensionInstallResult,
   BrowserIntegrationStatus,
   CliAndSkillStatus,
@@ -177,6 +179,8 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   quick_enroll: ['启用快速解锁', 'Enable Quick Unlock'],
   quick_clear: ['清除快速解锁', 'Clear Quick Unlock'],
   biokey_bind: ['绑定 BioKey 指纹', 'Bind BioKey Fingerprint'],
+  biokey_hid_bind: ['绑定 BioKey HID 指纹', 'Bind BioKey HID Fingerprint'],
+  biokey_hid_unlock: ['BioKey HID 指纹解锁', 'BioKey HID Unlock'],
   config_update: ['更新安全设置', 'Update Security Settings'],
   ssh_agent_load: ['加载 SSH 密钥', 'Load SSH Keys'],
   ssh_agent_clear: ['清理 SSH 密钥', 'Clear SSH Keys'],
@@ -490,6 +494,11 @@ function AppContent({
   const [bioDevices, setBioDevices] = useState<DetectedBiometricDevice[]>([]);
   const [bioKeyPort, setBioKeyPort] = useState('');
   const [bioKeyBaud, setBioKeyBaud] = useState(57600);
+  const [bioKeyMode, setBioKeyMode] = useState<BioKeyMode>(() => {
+    const saved = window.localStorage.getItem('wirepass.biokey.mode');
+    return saved === 'hid' || saved === 'cdc' || saved === 'auto' ? saved : 'auto';
+  });
+  const [bioKeyHidLive, setBioKeyHidLive] = useState<BioKeyHidLiveStatus | null>(null);
   const [bioKeySlotInput, setBioKeySlotInput] = useState('');
   const [bioKeyBusy, setBioKeyBusy] = useState(false);
   const [bioKeyInfo, setBioKeyInfo] = useState<BioKeyDeviceInfo | null>(null);
@@ -501,6 +510,14 @@ function AppContent({
     () => bioDevices.find((d) => d.driver === 'biokey_cdc' && d.path.trim())?.path ?? '',
     [bioDevices]
   );
+  const detectedBioKeyHid = useMemo(
+    () => bioDevices.find((d) => d.driver === 'biokey_hid') ?? null,
+    [bioDevices]
+  );
+
+  useEffect(() => {
+    window.localStorage.setItem('wirepass.biokey.mode', bioKeyMode);
+  }, [bioKeyMode]);
   const [leases, setLeases] = useState<AgentLease[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
@@ -1271,11 +1288,20 @@ function AppContent({
         setError(null);
       }
       try {
-        await client.unlockBioKey(slot.slot_id, unlockReadOnly, undefined, undefined, ctrl.signal);
+        await client.unlockBioKey(
+          slot.slot_id,
+          unlockReadOnly,
+          undefined,
+          undefined,
+          ctrl.signal,
+          bioKeyMode,
+          detectedBioKeyHid?.serial_number ?? undefined
+        );
         if (bioKeyAbortRef.current === ctrl) {
           bioKeyAbortRef.current = null;
         }
         setUnlockingSlotId(null);
+        setBioKeyHidLive(null);
         await refresh();
         notify(
           unlockReadOnly
@@ -1287,6 +1313,7 @@ function AppContent({
           bioKeyAbortRef.current = null;
         }
         setUnlockingSlotId(null);
+        setBioKeyHidLive(null);
         const msg = err instanceof Error ? err.message : '';
         const isAbort =
           ctrl.signal.aborted ||
@@ -1305,8 +1332,32 @@ function AppContent({
         );
       }
     },
-    [client, notify, refresh, t, unlockReadOnly]
+    [bioKeyMode, client, detectedBioKeyHid, notify, refresh, t, unlockReadOnly]
   );
+
+  useEffect(() => {
+    if (!unlockingSlotId || !token) {
+      setBioKeyHidLive(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = () => {
+      void client
+        .bioKeyHidStatus()
+        .then((res) => {
+          if (!cancelled) {
+            setBioKeyHidLive(res.live);
+          }
+        })
+        .catch(() => null);
+    };
+    poll();
+    const timer = window.setInterval(poll, 300);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [client, token, unlockingSlotId]);
 
   useEffect(() => {
     const onFocus = () => {
@@ -1559,17 +1610,55 @@ function AppContent({
     }
   }
 
+  async function handleTestBioKeyHid() {
+    setBioKeyBusy(true);
+    setBioKeyMsg(
+      t('已进入 HID 智能监听，请抬手后轻触传感器…', 'HID Smart Mode active. Lift then touch sensor…')
+    );
+    try {
+      const res = await client.identifyBioKeyHid(detectedBioKeyHid?.serial_number ?? undefined, 25);
+      setBioKeyMsg(
+        t(
+          `HID 识别成功 · 槽位 #${res.slot_id} · 分数 ${res.score} · 设备 ${res.serial}`,
+          `HID matched · Slot #${res.slot_id} · Score ${res.score} · Device ${res.serial}`
+        )
+      );
+    } catch (err) {
+      setBioKeyMsg(
+        err instanceof Error ? err.message : t('HID 智能识别失败', 'HID Smart identify failed')
+      );
+    } finally {
+      setBioKeyBusy(false);
+    }
+  }
+
   async function handleBindBioKey() {
     const port = bioKeyPort.trim();
-    if (!port) {
-      setBioKeyMsg(t('请先填写串口路径', 'Enter a serial port path first'));
+    const hidSerial = detectedBioKeyHid?.serial_number ?? undefined;
+    if (!port && !hidSerial) {
+      setBioKeyMsg(
+        t(
+          '未检测到 BioKey 串口或 HID 智能接口',
+          'No BioKey serial port or HID Smart interface detected'
+        )
+      );
       return;
     }
     setBioKeyBusy(true);
     setError(null);
-    setBioKeyMsg(null);
+    setBioKeyMsg(
+      !port
+        ? t('请轻触 BioKey 指纹传感器完成 HID 绑定…', 'Touch BioKey sensor to complete HID binding…')
+        : null
+    );
     try {
-      const res = await client.bindBioKey(port, bioKeyBaud, 'BioKey');
+      const res = await client.bindBioKey(
+        port || null,
+        bioKeyBaud,
+        'BioKey',
+        hidSerial ?? null,
+        bioKeyMode
+      );
       setBioKeyInfo(res.device);
       await refresh();
       setBioKeyMsg(
@@ -2812,9 +2901,11 @@ function AppContent({
                         <span className="badge ok">
                           {d.supports_hmac_secret
                             ? 'HMAC-Secret'
-                            : d.driver === 'biokey_cdc'
-                              ? 'USB CDC'
-                              : t('已就绪', 'Ready')}
+                            : d.driver === 'biokey_hid'
+                              ? t('HID 智能', 'HID Smart')
+                              : d.driver === 'biokey_cdc'
+                                ? 'USB CDC'
+                                : t('已就绪', 'Ready')}
                         </span>
                       </div>
                     ))
@@ -2905,6 +2996,9 @@ function AppContent({
                   <div className="title-with-icon">
                     <FingerprintIcon size={16} />
                     <h2>{t('BioKey 指纹', 'BioKey Fingerprint')}</h2>
+                    {detectedBioKeyHid && (
+                      <span className="badge ok">{t('HID 智能', 'HID Smart')}</span>
+                    )}
                     {bioKeyInfo && (
                       <span className={`badge ${bioKeyInfo.sensor_ok ? 'ok' : 'danger'}`}>
                         {bioKeyInfo.template_count}/{bioKeyInfo.capacity}
@@ -2912,6 +3006,16 @@ function AppContent({
                     )}
                   </div>
                   <div className="chip-row">
+                    {detectedBioKeyHid && (
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        disabled={bioKeyBusy}
+                        onClick={() => void handleTestBioKeyHid()}
+                      >
+                        {t('测试 HID', 'Test HID')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn ghost compact-btn"
@@ -2932,6 +3036,27 @@ function AppContent({
                 </div>
 
                 <div className="form-grid">
+                  <div className="setting-block">
+                    <span className="field-label">{t('解锁模式', 'Unlock Mode')}</span>
+                    <div className="choice-row">
+                      {(
+                        [
+                          { id: 'auto', zh: '自动', en: 'Auto' },
+                          { id: 'hid', zh: 'HID 智能', en: 'HID Smart' },
+                          { id: 'cdc', zh: 'CDC 串口', en: 'USB CDC' }
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`seg-btn ${bioKeyMode === opt.id ? 'active choice' : ''}`}
+                          onClick={() => setBioKeyMode(opt.id)}
+                        >
+                          {t(opt.zh, opt.en)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {bioDevices.filter((d) => d.driver === 'biokey_cdc').length > 1 && (
                     <div className="chip-row">
                       {bioDevices
@@ -3056,6 +3181,7 @@ function AppContent({
                       bioKeyBusy ||
                       !status ||
                       status.locked ||
+                      (!bioKeyPort.trim() && !detectedBioKeyHid) ||
                       (bioKeyInfo !== null && bioKeyInfo.template_count === 0)
                     }
                     onClick={() => void handleBindBioKey()}
@@ -3136,7 +3262,19 @@ function AppContent({
                       <FingerprintIcon size={16} />
                       <span>
                         {unlockingSlotId === slot.slot_id && slot.provider === 'biokey'
-                          ? t('等待 BioKey 指纹 · 点击取消', 'Listening on BioKey · Click to cancel')
+                          ? bioKeyHidLive?.mode === 'hid'
+                            ? bioKeyHidLive.state === 'ready'
+                              ? t('BioKey HID 就绪 · 请按指纹', 'BioKey HID Ready · Touch sensor')
+                              : bioKeyHidLive.state === 'finger_down'
+                                ? t('正在识别指纹…', 'Identifying fingerprint…')
+                                : bioKeyHidLive.state === 'no_match'
+                                  ? t('未匹配 · 请抬手重试', 'No match · Lift and retry')
+                                  : bioKeyHidLive.state === 'poor_image'
+                                    ? t('图像质量不足 · 请抬手重试', 'Poor image · Lift and retry')
+                                    : bioKeyHidLive.state === 'finger_up'
+                                      ? t('请再次按指', 'Touch sensor again')
+                                      : t('正在启动 BioKey HID…', 'Starting BioKey HID…')
+                            : t('等待 BioKey 指纹 · 点击取消', 'Listening on BioKey · Click to cancel')
                           : t(`指纹快速解锁 · ${slot.label}`, `Quick Unlock · ${slot.label}`)}
                       </span>
                     </button>

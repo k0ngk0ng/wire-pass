@@ -1638,11 +1638,49 @@ try {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${bearerToken}`
       },
-      body: JSON.stringify({ slot_id: 'biokey-unregistered-slot' })
+      body: JSON.stringify({ slot_id: 'biokey-unregistered-slot', mode: 'cdc' })
     });
     assert.equal(unknownSlotResp.status, 400);
 
-    return { emptyPortRejected: 400, missingSerialHandled: 502, unknownSlotRejected: 400 };
+    const hidStatusResp = await fetch(`${daemonUrl}/v1/bio/biokey/hid/status`, {
+      headers: { Authorization: `Bearer ${bearerToken}` }
+    });
+    assert.equal(hidStatusResp.status, 200);
+    const hidStatusJson = await hidStatusResp.json();
+    assert.equal(typeof hidStatusJson.live.active, 'boolean');
+    assert.ok(Array.isArray(hidStatusJson.endpoints));
+
+    const hidMissingResp = await fetch(`${daemonUrl}/v1/bio/biokey/hid/identify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({ serial: 'NONEXISTENT-BIOKEY-HID-SERIAL', timeout_secs: 3 })
+    });
+    assert.equal(hidMissingResp.status, 404);
+
+    const hidUnlockMissingResp = await fetch(`${daemonUrl}/v1/bio/biokey/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`
+      },
+      body: JSON.stringify({
+        slot_id: 'biokey-hid:NONEXISTENT-BIOKEY-HID-SERIAL',
+        mode: 'hid',
+        hid_serial: 'NONEXISTENT-BIOKEY-HID-SERIAL'
+      })
+    });
+    assert.equal(hidUnlockMissingResp.status, 404);
+
+    return {
+      emptyPortRejected: 400,
+      missingSerialHandled: 502,
+      unknownSlotRejected: 400,
+      hidStatusOk: 200,
+      hidMissingRejected: 404
+    };
   });
 
   await scenario('Browser extension inline autofill, deterministic ID & NMH trailing browser args', async () => {
@@ -2062,7 +2100,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.16 E2E Verification Report',
+  '# WirePass v0.2.17 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

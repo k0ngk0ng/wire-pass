@@ -157,12 +157,43 @@ export interface DetectedBiometricDevice {
   vendor_id: number | null;
   product_id: number | null;
   path: string;
+  serial_number?: string | null;
   transport: string;
   trust_boundary: string;
   driver: string;
   platform: string;
   supports_hmac_secret: boolean;
   supports_on_chip_enroll: boolean;
+}
+
+export type BioKeyMode = 'auto' | 'hid' | 'cdc';
+
+export interface BioKeyHidEndpoint {
+  path: string;
+  serial: string;
+  product: string;
+}
+
+export interface BioKeyHidLiveStatus {
+  active: boolean;
+  mode: BioKeyMode;
+  state: string;
+  serial: string | null;
+  slot: number | null;
+  score: number | null;
+  message: string | null;
+}
+
+export interface BioKeyHidStatusResponse {
+  live: BioKeyHidLiveStatus;
+  endpoints: BioKeyHidEndpoint[];
+}
+
+export interface BioKeyHidIdentifyResponse {
+  serial: string;
+  slot_id: number;
+  score: number;
+  events: Array<{ status: string; slot?: number; score?: number; command?: number; ack?: number }>;
 }
 
 export type BioKeyLedMode =
@@ -753,13 +784,21 @@ export class DaemonClient {
     });
   }
 
-  bindBioKey(portPath: string, baudRate?: number, label?: string): Promise<BioKeyBindResult> {
+  bindBioKey(
+    portPath?: string | null,
+    baudRate?: number,
+    label?: string,
+    hidSerial?: string | null,
+    mode?: BioKeyMode
+  ): Promise<BioKeyBindResult> {
     return this.request<BioKeyBindResult>('/v1/bio/biokey/bind', {
       method: 'POST',
       body: JSON.stringify({
-        port_path: portPath,
+        port_path: portPath?.trim() ? portPath.trim() : null,
         baud_rate: baudRate ?? null,
-        label: label ?? null
+        label: label ?? null,
+        hid_serial: hidSerial?.trim() ? hidSerial.trim() : null,
+        mode: mode ?? 'auto'
       })
     });
   }
@@ -769,7 +808,9 @@ export class DaemonClient {
     readOnly = false,
     portPath?: string,
     baudRate?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    mode?: BioKeyMode,
+    hidSerial?: string | null
   ): Promise<DaemonStatus> {
     return this.request<DaemonStatus>('/v1/bio/biokey/unlock', {
       method: 'POST',
@@ -778,13 +819,34 @@ export class DaemonClient {
         slot_id: slotId,
         port_path: portPath ?? null,
         baud_rate: baudRate ?? null,
-        read_only: readOnly
+        read_only: readOnly,
+        mode: mode ?? null,
+        hid_serial: hidSerial?.trim() ? hidSerial.trim() : null
       })
     });
   }
 
   cancelBioKey(): Promise<void> {
     return this.request<void>('/v1/bio/biokey/cancel', { method: 'POST' });
+  }
+
+  bioKeyHidStatus(): Promise<BioKeyHidStatusResponse> {
+    return this.request<BioKeyHidStatusResponse>('/v1/bio/biokey/hid/status');
+  }
+
+  identifyBioKeyHid(
+    serial?: string | null,
+    timeoutSecs = 30,
+    signal?: AbortSignal
+  ): Promise<BioKeyHidIdentifyResponse> {
+    return this.request<BioKeyHidIdentifyResponse>('/v1/bio/biokey/hid/identify', {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({
+        serial: serial?.trim() ? serial.trim() : null,
+        timeout_secs: timeoutSecs
+      })
+    });
   }
 
   cliLeases(): Promise<AgentLease[]> {

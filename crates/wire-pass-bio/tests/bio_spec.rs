@@ -583,3 +583,202 @@ fn biokey_sdk_session_runs_inventory_auto_enroll_identify_notepad_led_and_delete
     assert!(!inner.led_calls.is_empty());
     assert_eq!(inner.led_calls.last().copied().map(|c| c[0]), Some(4));
 }
+
+#[test]
+fn biokey_hid_smart_protocol_validates_frames_state_machine_heartbeats_and_fail_closed() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use wire_pass_bio::biokey_hid::{
+        choose_biokey_hid_endpoint, crc32_ieee, pack_control_report, pack_event_report,
+        resolve_biokey_unlock_mode, BioKeyHidEndpoint, BioKeyHidPort, BioKeyMode, BioKeySmartEvent,
+        BioKeySmartSessionConfig, MockBioKeyHidPort, BK_BUSY, BK_DOWN, BK_FAULT, BK_MATCH, BK_MISS,
+        BK_PING, BK_PONG, BK_QUALITY, BK_READY, BK_START, BK_STOP, BK_UP,
+    };
+    use wire_pass_bio::error::BioError;
+    use wire_pass_bio::provider::DeviceTransport;
+    use wire_pass_bio::usb_db::DeviceDriverKind;
+
+    assert_eq!(
+        serde_json::to_value(DeviceDriverKind::BioKeyHid).unwrap(),
+        serde_json::json!("biokey_hid")
+    );
+    assert_eq!(
+        serde_json::to_value(DeviceTransport::BioKeyHid).unwrap(),
+        serde_json::json!("biokey_hid")
+    );
+
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+    let token = 0x0102_0304u32;
+    let start_pkt = pack_control_report(BK_START, token);
+    assert_eq!(start_pkt[0], 0);
+    assert_eq!(&start_pkt[1..5], b"BKZ1");
+    assert_eq!(start_pkt[5], BK_START);
+    assert_eq!(
+        u32::from_be_bytes([start_pkt[9], start_pkt[10], start_pkt[11], start_pkt[12]]),
+        token
+    );
+    assert_eq!(
+        u32::from_be_bytes([start_pkt[61], start_pkt[62], start_pkt[63], start_pkt[64]]),
+        crc32_ieee(&start_pkt[1..61])
+    );
+
+    let endpoints = vec![
+        BioKeyHidEndpoint {
+            path: "hid://one".to_string(),
+            serial: "BOARD-A".to_string(),
+            product: "BioKey".to_string(),
+        },
+        BioKeyHidEndpoint {
+            path: "hid://two".to_string(),
+            serial: "BOARD-B".to_string(),
+            product: "BioKey".to_string(),
+        },
+    ];
+    assert!(choose_biokey_hid_endpoint(&endpoints, None).is_err());
+    assert!(choose_biokey_hid_endpoint(&endpoints, Some("MISSING")).is_err());
+    let picked = choose_biokey_hid_endpoint(&endpoints, Some("BOARD-B")).unwrap();
+    assert_eq!(picked.path, "hid://two");
+
+    assert_eq!(
+        resolve_biokey_unlock_mode(BioKeyMode::Auto, true, true, false, false),
+        BioKeyMode::Hid
+    );
+    assert_eq!(
+        resolve_biokey_unlock_mode(BioKeyMode::Auto, false, true, false, false),
+        BioKeyMode::Cdc
+    );
+    assert_eq!(
+        resolve_biokey_unlock_mode(BioKeyMode::Auto, true, true, true, false),
+        BioKeyMode::Cdc
+    );
+    assert_eq!(
+        resolve_biokey_unlock_mode(BioKeyMode::Cdc, true, true, false, false),
+        BioKeyMode::Cdc
+    );
+    assert_eq!(
+        resolve_biokey_unlock_mode(BioKeyMode::Hid, true, true, false, false),
+        BioKeyMode::Hid
+    );
+
+    let stale = pack_event_report(BK_MATCH, 0, 0, token ^ 1, 1, 0, 99);
+    let frames = VecDeque::from(vec![
+        stale.to_vec(),
+        pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+        pack_event_report(BK_PONG, 0, 0, token, 0, 0, 0).to_vec(),
+        pack_event_report(BK_DOWN, 0, 0, token, 2, 0, 0).to_vec(),
+        pack_event_report(BK_MISS, 0, 0, token, 3, 0, 0).to_vec(),
+        pack_event_report(BK_UP, 0, 0, token, 4, 0, 0).to_vec(),
+        pack_event_report(BK_DOWN, 0, 0, token, 5, 0, 0).to_vec(),
+        pack_event_report(BK_QUALITY, 40, 3, token, 6, 0, 0).to_vec(),
+        pack_event_report(BK_UP, 0, 0, token, 7, 0, 0).to_vec(),
+        pack_event_report(BK_DOWN, 0, 0, token, 8, 0, 0).to_vec(),
+        pack_event_report(BK_MATCH, 0, 0, token, 9, 0, 88).to_vec(),
+    ]);
+    let mut mock = MockBioKeyHidPort::new("BOARD-A", frames);
+    let cancel = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let cfg = BioKeySmartSessionConfig {
+        token,
+        heartbeat: Duration::from_millis(20),
+        lease_timeout: Duration::from_millis(400),
+        max_wait: Duration::from_secs(2),
+        busy_retries: 0,
+    };
+    let hit =
+        wire_pass_bio::biokey_hid::wait_for_match_with_config(&mut mock, &cancel, &cfg, |ev| {
+            seen.push(ev.clone())
+        })
+        .unwrap();
+    assert_eq!(hit.slot_id, 0);
+    assert_eq!(hit.score, 88);
+    assert!(seen.contains(&BioKeySmartEvent::Ready));
+    assert!(seen.contains(&BioKeySmartEvent::Unmatched));
+    assert!(seen.contains(&BioKeySmartEvent::PoorImage {
+        command: 40,
+        ack: 3
+    }));
+    assert!(seen.contains(&BioKeySmartEvent::FingerUp));
+    assert_eq!(mock.sent_ops().first().copied(), Some(BK_START));
+    assert_eq!(mock.sent_ops().last().copied(), Some(BK_STOP));
+
+    let mut bad_crc = pack_event_report(BK_MATCH, 0, 0, token, 2, 1, 90);
+    bad_crc[60] ^= 1;
+    let invalid_cases = vec![
+        vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+            bad_crc.to_vec(),
+        ],
+        vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+            pack_event_report(BK_MATCH, 0, 0, token, 2, 1, 90).to_vec(),
+        ],
+        vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+            pack_event_report(BK_READY, 0, 0, token, 2, 0, 0).to_vec(),
+        ],
+        vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+            pack_event_report(BK_DOWN, 0, 0, token, 3, 0, 0).to_vec(),
+        ],
+        vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+            vec![1, 2, 3],
+        ],
+        vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec(),
+            pack_event_report(BK_FAULT, 19, 254, token, 2, 0, 0).to_vec(),
+        ],
+    ];
+    for case in invalid_cases {
+        let mut p = MockBioKeyHidPort::new("BOARD-A", VecDeque::from(case));
+        let err =
+            wire_pass_bio::biokey_hid::wait_for_match_with_config(&mut p, &cancel, &cfg, |_| {});
+        assert!(matches!(err, Err(BioError::ProtocolError(_))));
+    }
+
+    let mut busy_port = MockBioKeyHidPort::new(
+        "BOARD-A",
+        VecDeque::from(vec![
+            pack_event_report(BK_BUSY, 0, 0, token, 0, 0, 0).to_vec()
+        ]),
+    );
+    let busy_err = wire_pass_bio::biokey_hid::wait_for_match_with_config(
+        &mut busy_port,
+        &cancel,
+        &cfg,
+        |_| {},
+    );
+    assert!(matches!(busy_err, Err(BioError::DeviceBusy(_))));
+
+    let mut cancel_port = MockBioKeyHidPort::new(
+        "BOARD-A",
+        VecDeque::from(vec![
+            pack_event_report(BK_READY, 0, 0, token, 1, 0, 0).to_vec()
+        ]),
+    );
+    let cancel_flag = AtomicBool::new(false);
+    let cancel_cfg = BioKeySmartSessionConfig {
+        token,
+        heartbeat: Duration::from_millis(1),
+        lease_timeout: Duration::from_millis(300),
+        max_wait: Duration::from_millis(200),
+        busy_retries: 0,
+    };
+    let cancel_err = wire_pass_bio::biokey_hid::wait_for_match_with_config(
+        &mut cancel_port,
+        &cancel_flag,
+        &cancel_cfg,
+        |ev| {
+            if matches!(ev, BioKeySmartEvent::Ready) {
+                std::thread::sleep(Duration::from_millis(5));
+                cancel_flag.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert!(matches!(cancel_err, Err(BioError::UserCancelled)));
+    assert!(cancel_port.sent_ops().contains(&BK_PING) || cancel_port.sent_ops().contains(&BK_STOP));
+    assert_eq!(cancel_port.sent_ops().last().copied(), Some(BK_STOP));
+    let _serial_check = cancel_port.serial();
+}

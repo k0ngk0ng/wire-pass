@@ -122,9 +122,33 @@ fn cli_exposes_biokey_subcommands_and_removes_deprecated_r503() {
     );
 
     assert!(is_biokey_quick_slot("biokey:/dev/cu.usbmodem1101", None));
+    assert!(is_biokey_quick_slot("biokey-hid:E661410403212345", None));
     assert!(is_biokey_quick_slot("custom-slot", Some("biokey")));
     assert!(!is_biokey_quick_slot(
         "macos-touchid",
         Some("macos_touch_id")
+    ));
+
+    let listen = Cli::try_parse_from([
+        "wirepass",
+        "bio",
+        "biokey",
+        "listen",
+        "--serial",
+        "E661410403212345",
+        "--once",
+    ])
+    .unwrap();
+    assert!(matches!(
+        listen.command,
+        Commands::Bio {
+            action: BioCommand::Biokey {
+                action: BiokeyCommand::Listen {
+                    once: true,
+                    serial: Some(_),
+                    ..
+                }
+            }
+        }
     ));
 }

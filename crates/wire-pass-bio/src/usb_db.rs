@@ -10,6 +10,8 @@ pub enum DeviceDriverKind {
     Fido2CtapBio,
     #[serde(rename = "biokey_cdc")]
     BioKeyCdc,
+    #[serde(rename = "biokey_hid")]
+    BioKeyHid,
     UsbRawFingerprint,
     SignedExternalPlugin,
     MobileCompanion,

@@ -776,6 +776,38 @@ impl SerialBioKeyTransport {
             verified: false,
         })
     }
+    pub fn read_bound_notepad_secret(&self) -> Result<Zeroizing<[u8; 32]>, BioError> {
+        let mut last_err: Option<BioError> = None;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            match self.open_session() {
+                Ok(mut session) => {
+                    let meta = match session.read_notepad(BIOKEY_NOTEPAD_META_PAGE) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                    };
+                    if &meta[0..8] != BIOKEY_NOTEPAD_MAGIC {
+                        return Err(BioError::VerificationFailed(
+                            "BioKey device is not bound to WirePass".into(),
+                        ));
+                    }
+                    let secret = session.read_notepad(BIOKEY_NOTEPAD_SECRET_PAGE)?;
+                    return Ok(Zeroizing::new(secret));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            BioError::DeviceNotFound("BioKey CDC interface unavailable after HID handoff".into())
+        }))
+    }
 }
 
 impl BioKeyTransport for SerialBioKeyTransport {
@@ -1017,12 +1049,18 @@ pub fn discover_biokey_devices() -> Vec<DetectedBiometricDevice> {
             None => (None, None, "BioKey Fingerprint (USB CDC)".to_string()),
         };
 
+        let serial_number = usb_info
+            .and_then(|u| u.serial_number.as_ref())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let device = DetectedBiometricDevice {
             id: format!("biokey-{}", port.port_name),
             name: label,
             vendor_id: vid,
             product_id: pid,
             path: port.port_name,
+            serial_number,
             transport: DeviceTransport::BioKeyCdc,
             trust_boundary: TrustBoundary::ExternalBiometricGate,
             driver: DeviceDriverKind::BioKeyCdc,

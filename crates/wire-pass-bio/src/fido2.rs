@@ -704,8 +704,16 @@ pub fn discover_hid_biometric_devices() -> Vec<DetectedBiometricDevice> {
         }
         let vid = info.vendor_id();
         let pid = info.product_id();
+        if vid == crate::biokey::BIOKEY_USB_VID && pid == crate::biokey::BIOKEY_USB_PID {
+            continue;
+        }
         let is_fido_usage = info.usage_page() == FIDO_USAGE_PAGE;
         let profile = classify_usb_device(vid, pid);
+        let serial_number = info
+            .serial_number()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         if let Some(p) = profile {
             found.push(DetectedBiometricDevice {
@@ -717,6 +725,7 @@ pub fn discover_hid_biometric_devices() -> Vec<DetectedBiometricDevice> {
                 vendor_id: Some(vid),
                 product_id: Some(pid),
                 path,
+                serial_number,
                 transport: p.transport,
                 trust_boundary: p.trust_boundary,
                 driver: p.driver,
@@ -734,6 +743,7 @@ pub fn discover_hid_biometric_devices() -> Vec<DetectedBiometricDevice> {
                 vendor_id: Some(vid),
                 product_id: Some(pid),
                 path,
+                serial_number,
                 transport: DeviceTransport::UsbHidFido2,
                 trust_boundary: TrustBoundary::HardwareCryptoBound,
                 driver: DeviceDriverKind::Fido2CtapBio,
