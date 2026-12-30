@@ -30,6 +30,12 @@ import {
 } from './icons';
 import { useI18n } from './i18n';
 import { LanguagePref } from './locale';
+import {
+  computeUpdateProgressPercent,
+  formatUpdateProgressMeta,
+  resolveUpdateStageLabel,
+  UpdateDownloadProgress
+} from './updateHelpers';
 
 export interface DesktopSettings {
   language: LanguagePref;
@@ -345,12 +351,14 @@ interface SettingsPageProps {
   updateInfo: UpdateCheckResult | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
+  updateProgress: UpdateDownloadProgress | null;
   onSaveBackupConfig: (targets: BackupTargetConfig[], intervalMins: number) => Promise<void>;
   onRunBackup: () => Promise<BackupRunReport>;
   onPickBackupFolder: () => Promise<string | null>;
   onScanCloudFolders: () => Promise<CloudFolderInfo[]>;
   onCheckUpdate: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
+  onCancelUpdate: () => Promise<void>;
   onOpenReleasePage: (url: string) => Promise<void>;
   onSaveSettings: (next: DesktopSettings) => Promise<void>;
   onResetCircuit: () => Promise<void>;
@@ -442,12 +450,14 @@ export function SettingsPage({
   updateInfo,
   checkingUpdate,
   installingUpdate,
+  updateProgress,
   onSaveBackupConfig,
   onRunBackup,
   onPickBackupFolder,
   onScanCloudFolders,
   onCheckUpdate,
   onInstallUpdate,
+  onCancelUpdate,
   onOpenReleasePage,
   onSaveSettings,
   onResetCircuit,
@@ -470,7 +480,7 @@ export function SettingsPage({
   onOpenPasswordGenerator,
   onCopyText
 }: SettingsPageProps) {
-  const { t, pref, setPref } = useI18n();
+  const { t, locale, pref, setPref } = useI18n();
   const [tab, setTab] = useState<SettingsTab>('general');
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -785,7 +795,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
                         : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
-                      : 'v0.2.22'}
+                      : 'v0.2.23'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -799,14 +809,28 @@ export function SettingsPage({
                     <span>{checkingUpdate ? t('检查中…', 'Checking…') : t('检查更新', 'Check for Updates')}</span>
                   </button>
                   {updateInfo?.update_available && updateInfo.download_url && (
-                    <button
-                      type="button"
-                      className="btn primary compact-btn"
-                      disabled={installingUpdate}
-                      onClick={() => void onInstallUpdate()}
-                    >
-                      <span>{installingUpdate ? t('正在下载校验…', 'Downloading & verifying…') : t('立即更新', 'Install Update')}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn primary compact-btn"
+                        disabled={installingUpdate}
+                        onClick={() => void onInstallUpdate()}
+                      >
+                        <span>
+                          {installingUpdate
+                            ? t('更新中…', 'Updating…')
+                            : t('立即更新', 'Install Update')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        disabled={installingUpdate}
+                        onClick={() => void onOpenReleasePage(updateInfo.download_url!)}
+                      >
+                        <span>{t('浏览器下载', 'Browser Download')}</span>
+                      </button>
+                    </>
                   )}
                   {updateInfo?.update_available && (
                     <button
@@ -818,6 +842,55 @@ export function SettingsPage({
                     </button>
                   )}
                 </div>
+                {updateProgress && updateProgress.stage !== 'cancelled' && (
+                  <div className="update-progress-box" data-update-progress-stage={updateProgress.stage}>
+                    <div className="update-progress-head">
+                      <span
+                        className={`update-progress-stage ${updateProgress.stage === 'error' ? 'error' : ''}`}
+                      >
+                        {resolveUpdateStageLabel(updateProgress.stage, locale)}
+                      </span>
+                      <div className="update-progress-right">
+                        {formatUpdateProgressMeta(updateProgress) && (
+                          <span className="update-progress-meta mono">
+                            {formatUpdateProgressMeta(updateProgress)}
+                          </span>
+                        )}
+                        {(updateProgress.stage === 'connecting' ||
+                          updateProgress.stage === 'downloading') && (
+                          <button
+                            type="button"
+                            className="btn danger-ghost compact-btn"
+                            onClick={() => void onCancelUpdate()}
+                          >
+                            {t('取消', 'Cancel')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {updateProgress.stage !== 'error' && (
+                      <div
+                        className="update-progress-track"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={computeUpdateProgressPercent(updateProgress) ?? undefined}
+                      >
+                        <div
+                          className={`update-progress-fill ${computeUpdateProgressPercent(updateProgress) === null ? 'indeterminate' : ''}`}
+                          style={
+                            computeUpdateProgressPercent(updateProgress) !== null
+                              ? { width: `${computeUpdateProgressPercent(updateProgress)}%` }
+                              : undefined
+                          }
+                        />
+                      </div>
+                    )}
+                    {updateProgress.stage === 'error' && updateProgress.message && (
+                      <code className="code-box mono update-progress-err">{updateProgress.message}</code>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

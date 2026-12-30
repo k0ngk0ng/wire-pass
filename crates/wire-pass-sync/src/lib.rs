@@ -34,6 +34,8 @@ pub enum SyncError {
     Core(#[from] CoreError),
     #[error("unsupported on this platform: {0}")]
     Unsupported(String),
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

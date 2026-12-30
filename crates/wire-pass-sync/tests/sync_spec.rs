@@ -16,8 +16,10 @@ use wire_pass_sync::backup::{
 };
 use wire_pass_sync::s3::sign_s3_headers;
 use wire_pass_sync::updater::{
-    check_for_update_with_base, current_platform_key, download_and_verify_update, is_newer_version,
-    parse_release_tag_from_location, parse_semver, validate_download_url, verify_file_sha256,
+    check_for_update_with_base, current_platform_key, direct_release_download_asset,
+    download_and_verify_update, download_and_verify_update_with_progress, is_newer_version,
+    parse_macos_scutil_proxy, parse_release_tag_from_location, parse_semver, validate_download_url,
+    verify_file_sha256, UpdateDownloadProgress,
 };
 use wire_pass_sync::{
     sync_database_with_remote, test_sync_connection, SyncAction, SyncError, SyncTarget,
@@ -450,9 +452,94 @@ fn updater_checks_manifest_falls_back_to_redirect_and_rejects_tampered_sha256() 
         assert!(fallback.update_available);
         assert_eq!(fallback.latest_version, "0.3.1");
         assert_eq!(fallback.latest_tag, "v0.3.1");
+        let fallback_url = fallback
+            .download_url
+            .as_deref()
+            .expect("redirect fallback must construct direct GitHub release download URL");
+        assert!(fallback_url.starts_with(&format!("{base}/releases/download/v0.3.1/")));
+        assert!(!fallback_url.contains("api.github.com"));
+
+        let mac_direct = direct_release_download_asset(
+            "https://github.com/k0ngk0ng/wire-pass",
+            "v0.2.23",
+            "0.2.23",
+            "macos-arm64",
+        )
+        .unwrap();
+        assert_eq!(mac_direct.name, "WirePass_0.2.23_aarch64.dmg");
+        assert_eq!(
+            mac_direct.url,
+            "https://github.com/k0ngk0ng/wire-pass/releases/download/v0.2.23/WirePass_0.2.23_aarch64.dmg"
+        );
+        let win_direct = direct_release_download_asset(
+            "https://github.com/k0ngk0ng/wire-pass",
+            "v0.2.23",
+            "0.2.23",
+            "windows-x64",
+        )
+        .unwrap();
+        assert_eq!(win_direct.name, "WirePass_0.2.23_x64-setup.exe");
+
+        let progress_events: Arc<Mutex<Vec<UpdateDownloadProgress>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let progress_sink = Arc::clone(&progress_events);
+        let stream_path = dl_dir.path().join("WirePass-stream.pkg");
+        let cancel_false = std::sync::atomic::AtomicBool::new(false);
+        download_and_verify_update_with_progress(
+            check.download_url.as_deref().unwrap(),
+            check.asset_sha256.as_deref(),
+            &stream_path,
+            true,
+            &cancel_false,
+            move |p| {
+                progress_sink.lock().unwrap().push(p);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&stream_path).unwrap(), good_bytes);
+        let events = progress_events.lock().unwrap().clone();
+        assert!(events.iter().any(|e| e.stage == "connecting"));
+        assert!(events.iter().any(|e| e.stage == "downloading" && e.downloaded_bytes > 0));
+        assert!(events.iter().any(|e| e.stage == "verifying"));
+        let last_dl = events
+            .iter()
+            .rev()
+            .find(|e| e.stage == "downloading")
+            .unwrap();
+        assert_eq!(last_dl.downloaded_bytes, good_bytes.len() as u64);
+        assert_eq!(last_dl.total_bytes, Some(good_bytes.len() as u64));
+        assert_eq!(last_dl.percent, Some(100));
+
+        let cancelled_path = dl_dir.path().join("WirePass-cancelled.pkg");
+        let cancel_true = std::sync::atomic::AtomicBool::new(true);
+        let cancel_res = download_and_verify_update_with_progress(
+            check.download_url.as_deref().unwrap(),
+            check.asset_sha256.as_deref(),
+            &cancelled_path,
+            true,
+            &cancel_true,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(cancel_res, Err(SyncError::Cancelled)));
+        assert!(!cancelled_path.exists());
 
         srv.abort();
     });
+}
+
+#[test]
+fn parse_macos_scutil_proxy_extracts_https_and_http_proxy() {
+    let sample = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7891\n  HTTPSProxy : 127.0.0.1\n}\n";
+    let parsed = parse_macos_scutil_proxy(sample);
+    assert_eq!(parsed.http.as_deref(), Some("http://127.0.0.1:7890"));
+    assert_eq!(parsed.https.as_deref(), Some("http://127.0.0.1:7891"));
+
+    let disabled = "<dictionary> {\n  HTTPEnable : 0\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 0\n}\n";
+    let parsed_off = parse_macos_scutil_proxy(disabled);
+    assert_eq!(parsed_off.http, None);
+    assert_eq!(parsed_off.https, None);
 }
 
 #[test]

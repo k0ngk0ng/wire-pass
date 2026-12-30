@@ -11,6 +11,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -34,9 +35,10 @@ use wire_pass_daemon::server::{build_router, AppState};
 use wire_pass_daemon::state::{DaemonConfig, DaemonCore};
 use wire_pass_sync::backup::BackupTargetConfig;
 use wire_pass_sync::updater::{
-    check_for_update, download_and_verify_update, validate_download_url, UpdateCheckResult,
+    check_for_update, download_and_verify_update_with_progress, validate_download_url,
+    UpdateCheckResult, UpdateDownloadProgress,
 };
-use wire_pass_sync::{discover_cloud_databases, SyncTarget};
+use wire_pass_sync::{discover_cloud_databases, SyncError, SyncTarget};
 
 #[global_allocator]
 static ALLOC: ZeroingSystemAlloc = ZeroingSystemAlloc;
@@ -160,6 +162,7 @@ struct EmbeddedDaemonHolder {
     shortcut_conflict: Option<String>,
     daemon: Option<Arc<Mutex<DaemonCore>>>,
     pending_browser_unlock_since: Option<Instant>,
+    update_cancel: Option<Arc<AtomicBool>>,
 }
 
 struct ManagedDesktopState {
@@ -2556,13 +2559,54 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn emit_update_progress(app: &tauri::AppHandle, progress: &UpdateDownloadProgress) {
+    let Ok(payload) = serde_json::to_string(progress) else {
+        return;
+    };
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let js = format!(
+        "window.dispatchEvent(new CustomEvent('wirepass-update-progress',{{detail:{payload}}}));"
+    );
+    let _ = win.eval(&js);
+}
+
+#[tauri::command]
+fn cancel_app_update(state: tauri::State<'_, ManagedDesktopState>) -> bool {
+    if let Ok(guard) = state.holder.lock() {
+        if let Some(flag) = guard.update_cancel.as_ref() {
+            flag.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
 #[tauri::command]
 async fn install_app_update(
     app: tauri::AppHandle,
+    state: tauri::State<'_, ManagedDesktopState>,
     download_url: String,
     asset_name: Option<String>,
     expected_sha256: Option<String>,
 ) -> Result<String, String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state
+            .holder
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(prev) = guard.update_cancel.as_ref() {
+            if !prev.load(Ordering::Acquire) {
+                return Err(current_locale()
+                    .pick("已有更新任务正在进行", "An update is already in progress")
+                    .to_string());
+            }
+        }
+        guard.update_cancel = Some(Arc::clone(&cancel_flag));
+    }
+
     let file_name = asset_name
         .as_deref()
         .and_then(|n| Path::new(n).file_name())
@@ -2573,9 +2617,73 @@ async fn install_app_update(
     let update_dir = std::env::temp_dir().join("wire-pass-update");
     let dest_path = update_dir.join(&file_name);
 
-    download_and_verify_update(&download_url, expected_sha256.as_deref(), &dest_path, false)
-        .await
-        .map_err(|e| e.to_string())?;
+    let progress_app = app.clone();
+    let dl_res = download_and_verify_update_with_progress(
+        &download_url,
+        expected_sha256.as_deref(),
+        &dest_path,
+        false,
+        &cancel_flag,
+        move |p| {
+            emit_update_progress(&progress_app, &p);
+        },
+    )
+    .await;
+
+    if let Ok(mut guard) = state.holder.lock() {
+        if guard
+            .update_cancel
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+        {
+            guard.update_cancel = None;
+        }
+    }
+
+    match dl_res {
+        Ok(_) => {}
+        Err(SyncError::Cancelled) => {
+            emit_update_progress(
+                &app,
+                &UpdateDownloadProgress {
+                    stage: "cancelled".to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    percent: None,
+                    speed_bytes_per_sec: 0,
+                    message: None,
+                },
+            );
+            return Err("update_cancelled".to_string());
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            emit_update_progress(
+                &app,
+                &UpdateDownloadProgress {
+                    stage: "error".to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    percent: None,
+                    speed_bytes_per_sec: 0,
+                    message: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
+        }
+    }
+
+    emit_update_progress(
+        &app,
+        &UpdateDownloadProgress {
+            stage: "installing".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: Some(100),
+            speed_bytes_per_sec: 0,
+            message: None,
+        },
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -2590,67 +2698,118 @@ async fn install_app_update(
                     .and_then(|p| fs::metadata(p).ok())
                     .is_some_and(|m| !m.permissions().readonly());
                 if parent_writable {
-                    let mount_point = update_dir.join("mnt");
-                    let _ = fs::create_dir_all(&mount_point);
-                    let attach = Command::new("hdiutil")
-                        .args([
-                            "attach",
-                            "-nobrowse",
-                            "-readonly",
-                            "-mountpoint",
-                            &mount_point.to_string_lossy(),
-                            &dest_path.to_string_lossy(),
-                        ])
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    let mounted_app = mount_point.join("WirePass.app");
-                    if attach.status.success() && mounted_app.is_dir() {
-                        let staged_app = update_dir.join("WirePass.new.app");
-                        let _ = fs::remove_dir_all(&staged_app);
-                        let copied = Command::new("ditto")
-                            .args([
-                                mounted_app.to_string_lossy().as_ref(),
-                                staged_app.to_string_lossy().as_ref(),
-                            ])
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false);
-                        let _ = Command::new("hdiutil")
-                            .args(["detach", "-quiet", &mount_point.to_string_lossy()])
-                            .status();
-                        if copied {
-                            let pid = std::process::id();
-                            let script_path = update_dir.join("apply-update.sh");
-                            let target_q = shell_quote(&target_app.to_string_lossy());
-                            let staged_q = shell_quote(&staged_app.to_string_lossy());
-                            let dmg_q = shell_quote(&dest_path.to_string_lossy());
-                            let script = format!(
-                                "#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nrm -rf {target_q}\nmv {staged_q} {target_q}\nxattr -dr com.apple.quarantine {target_q} 2>/dev/null || true\nrm -f {dmg_q}\nopen -n {target_q}\n"
-                            );
-                            fs::write(&script_path, script).map_err(|e| e.to_string())?;
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(
-                                &script_path,
-                                fs::Permissions::from_mode(0o700),
-                            );
-                            lock_embedded_daemon_sync(&app, "app_update");
-                            let _ = Command::new("/bin/sh").arg(&script_path).spawn();
-                            app.exit(0);
-                            return Ok(current_locale()
-                                .pick(
-                                    "正在替换并重启 WirePass",
-                                    "Replacing and restarting WirePass",
-                                )
-                                .to_string());
-                        }
-                    } else {
-                        let _ = Command::new("hdiutil")
-                            .args(["detach", "-quiet", &mount_point.to_string_lossy()])
-                            .status();
+                    let update_dir_bg = update_dir.clone();
+                    let dest_path_bg = dest_path.clone();
+                    let staged_res =
+                        tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+                            let mount_point = update_dir_bg.join("mnt");
+                            let _ = Command::new("hdiutil")
+                                .args([
+                                    "detach",
+                                    "-force",
+                                    "-quiet",
+                                    &mount_point.to_string_lossy(),
+                                ])
+                                .status();
+                            let _ = fs::create_dir_all(&mount_point);
+                            let attach = Command::new("hdiutil")
+                                .args([
+                                    "attach",
+                                    "-nobrowse",
+                                    "-readonly",
+                                    "-noverify",
+                                    "-mountpoint",
+                                    &mount_point.to_string_lossy(),
+                                    &dest_path_bg.to_string_lossy(),
+                                ])
+                                .output()
+                                .map_err(|e| e.to_string())?;
+                            let mounted_app = mount_point.join("WirePass.app");
+                            if attach.status.success() && mounted_app.is_dir() {
+                                let staged_app = update_dir_bg.join("WirePass.new.app");
+                                let _ = fs::remove_dir_all(&staged_app);
+                                let copied = Command::new("ditto")
+                                    .args([
+                                        mounted_app.to_string_lossy().as_ref(),
+                                        staged_app.to_string_lossy().as_ref(),
+                                    ])
+                                    .status()
+                                    .map(|s| s.success())
+                                    .unwrap_or(false);
+                                let _ = Command::new("hdiutil")
+                                    .args([
+                                        "detach",
+                                        "-force",
+                                        "-quiet",
+                                        &mount_point.to_string_lossy(),
+                                    ])
+                                    .status();
+                                if copied {
+                                    return Ok(Some(staged_app));
+                                }
+                            } else {
+                                let _ = Command::new("hdiutil")
+                                    .args([
+                                        "detach",
+                                        "-force",
+                                        "-quiet",
+                                        &mount_point.to_string_lossy(),
+                                    ])
+                                    .status();
+                            }
+                            Ok(None)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+
+                    if let Some(staged_app) = staged_res {
+                        let pid = std::process::id();
+                        let script_path = update_dir.join("apply-update.sh");
+                        let target_q = shell_quote(&target_app.to_string_lossy());
+                        let staged_q = shell_quote(&staged_app.to_string_lossy());
+                        let dmg_q = shell_quote(&dest_path.to_string_lossy());
+                        let script = format!(
+                            "#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nrm -rf {target_q}\nmv {staged_q} {target_q}\nxattr -dr com.apple.quarantine {target_q} 2>/dev/null || true\nrm -f {dmg_q}\nopen -n {target_q}\n"
+                        );
+                        fs::write(&script_path, script).map_err(|e| e.to_string())?;
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+                        emit_update_progress(
+                            &app,
+                            &UpdateDownloadProgress {
+                                stage: "done".to_string(),
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                percent: Some(100),
+                                speed_bytes_per_sec: 0,
+                                message: None,
+                            },
+                        );
+                        lock_embedded_daemon_sync(&app, "app_update");
+                        let _ = Command::new("/bin/sh").arg(&script_path).spawn();
+                        app.exit(0);
+                        return Ok(current_locale()
+                            .pick(
+                                "正在替换并重启 WirePass",
+                                "Replacing and restarting WirePass",
+                            )
+                            .to_string());
                     }
                 }
             }
         }
+        emit_update_progress(
+            &app,
+            &UpdateDownloadProgress {
+                stage: "done".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: Some(100),
+                speed_bytes_per_sec: 0,
+                message: None,
+            },
+        );
         let _ = Command::new("open").arg(&dest_path).spawn();
         Ok(current_locale()
             .pick(
@@ -3132,6 +3291,7 @@ fn main() {
             hide_or_close_window,
             check_app_update,
             install_app_update,
+            cancel_app_update,
             open_external_url
         ])
         .build(tauri::generate_context!());

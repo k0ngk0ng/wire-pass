@@ -1,12 +1,12 @@
 {
   "name": "@wire-pass/desktop",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/shortcuts.spec.mjs tests/ux.spec.mjs tests/passwordGenerator.spec.mjs",
+    "test": "node --test tests/shortcuts.spec.mjs tests/ux.spec.mjs tests/passwordGenerator.spec.mjs tests/update.spec.mjs",
     "preview": "vite preview --port 4173 --strictPort",
     "tauri": "tauri"
   },

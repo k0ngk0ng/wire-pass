@@ -87,6 +87,7 @@ import {
   searchMatchedFolders
 } from './searchHelpers';
 import { PasswordGeneratorModal } from './PasswordGeneratorModal';
+import { UpdateDownloadProgress } from './updateHelpers';
 import { SetupWizard } from './wizard';
 
 type NavView =
@@ -448,6 +449,7 @@ function AppContent({
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
 
   const [daemonUrl, setDaemonUrl] = useState(initial.url);
   const [token, setToken] = useState(initial.token);
@@ -773,12 +775,31 @@ function AppContent({
     [tauriInvoke, notify]
   );
 
+  useEffect(() => {
+    const onProgress = (ev: Event) => {
+      const custom = ev as CustomEvent<UpdateDownloadProgress>;
+      if (custom.detail && typeof custom.detail.stage === 'string') {
+        setUpdateProgress(custom.detail);
+      }
+    };
+    window.addEventListener('wirepass-update-progress', onProgress);
+    return () => window.removeEventListener('wirepass-update-progress', onProgress);
+  }, []);
+
   const handleInstallUpdate = useCallback(async () => {
     if (!tauriInvoke || !updateInfo?.download_url) {
       return;
     }
     setInstallingUpdate(true);
     setError(null);
+    setUpdateProgress({
+      stage: 'connecting',
+      downloaded_bytes: 0,
+      total_bytes: null,
+      percent: null,
+      speed_bytes_per_sec: 0,
+      message: null
+    });
     try {
       const msg = await tauriInvoke<string>('install_app_update', {
         downloadUrl: updateInfo.download_url,
@@ -787,11 +808,31 @@ function AppContent({
       });
       notify(msg);
     } catch (err) {
-      setError(typeof err === 'string' ? err : tRef.current('更新失败', 'Update failed'));
+      if (err === 'update_cancelled') {
+        notify(tRef.current('已取消下载更新', 'Update download cancelled'));
+      } else {
+        const msg = typeof err === 'string' ? err : tRef.current('更新失败', 'Update failed');
+        setUpdateProgress({
+          stage: 'error',
+          downloaded_bytes: 0,
+          total_bytes: null,
+          percent: null,
+          speed_bytes_per_sec: 0,
+          message: msg
+        });
+        setError(msg);
+      }
     } finally {
       setInstallingUpdate(false);
     }
   }, [tauriInvoke, updateInfo, notify]);
+
+  const handleCancelUpdate = useCallback(async () => {
+    if (!tauriInvoke) {
+      return;
+    }
+    await tauriInvoke('cancel_app_update').catch(() => null);
+  }, [tauriInvoke]);
 
   const handleOpenReleasePage = useCallback(
     async (url: string) => {
@@ -3271,6 +3312,7 @@ function AppContent({
             updateInfo={updateInfo}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
+            updateProgress={updateProgress}
             onSaveBackupConfig={async (targets: BackupTargetConfig[], intervalMins: number) => {
               const updated = await client.saveBackupConfig(targets, intervalMins);
               setBackupStatus(updated);
@@ -3305,6 +3347,7 @@ function AppContent({
             onScanCloudFolders={async () => client.discoverCloudFolders()}
             onCheckUpdate={() => handleCheckUpdate(false)}
             onInstallUpdate={handleInstallUpdate}
+            onCancelUpdate={handleCancelUpdate}
             onOpenReleasePage={handleOpenReleasePage}
             onSaveSettings={handleSaveSettings}
             onResetCircuit={async () => {
