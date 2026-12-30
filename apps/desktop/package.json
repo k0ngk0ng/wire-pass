@@ -1,11 +1,12 @@
 {
   "name": "@wire-pass/desktop",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test tests/shortcuts.spec.mjs",
     "preview": "vite preview --port 4173 --strictPort",
     "tauri": "tauri"
   },

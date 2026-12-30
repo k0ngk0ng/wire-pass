@@ -64,8 +64,17 @@ import {
   DesktopSettings,
   SettingsPage,
   formatShortcutDisplay,
+  isMacPlatform,
   matchesShortcut
 } from './settings';
+import {
+  computeAdjacentEntryUuid,
+  EntryShortcutAction,
+  hasActiveTextSelection,
+  isEditableTargetElement,
+  resolveEntryShortcut,
+  shouldInterceptCopyEvent
+} from './entryShortcuts';
 import { SetupWizard } from './wizard';
 
 type NavView =
@@ -1135,6 +1144,125 @@ function AppContent({
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [lockMenuOpen]);
 
+  const isVaultView =
+    nav === 'all' || nav === 'ai' || nav === 'trash' || nav.startsWith('group:');
+  const entryActionRef = useRef<(action: EntryShortcutAction) => Promise<void>>(async () => {});
+  entryActionRef.current = async (action: EntryShortcutAction) => {
+    if (action === 'focus_search') {
+      const searchEl = document.getElementById('vault-search-input') as HTMLInputElement | null;
+      searchEl?.focus();
+      searchEl?.select();
+      return;
+    }
+    if (action === 'select_next' || action === 'select_prev') {
+      const nextUuid = computeAdjacentEntryUuid(
+        visibleEntries.map((item) => item.uuid),
+        selectedUuid,
+        action === 'select_next' ? 'next' : 'prev'
+      );
+      if (nextUuid) {
+        setSelectedUuid(nextUuid);
+        setEditorMode('view');
+        window.requestAnimationFrame(() => {
+          const el = document.querySelector<HTMLButtonElement>(`[data-entry-uuid="${nextUuid}"]`);
+          el?.scrollIntoView({ block: 'nearest' });
+          if (document.activeElement?.id !== 'vault-search-input') {
+            el?.focus({ preventScroll: true });
+          }
+        });
+      }
+      return;
+    }
+    if (!selectedUuid) {
+      return;
+    }
+    const target =
+      detail && detail.uuid === selectedUuid
+        ? detail
+        : await client.getEntry(selectedUuid).catch(() => null);
+    if (!target) {
+      return;
+    }
+    if (action === 'copy_password') {
+      if (target.password) {
+        await handleCopy(target.password, t('已复制密码', 'Password copied'), true);
+      } else {
+        notify(t('该条目没有密码', 'Entry has no password'));
+      }
+      return;
+    }
+    if (action === 'copy_username') {
+      if (target.username) {
+        await handleCopy(target.username, t('已复制账号', 'Username copied'));
+      } else {
+        notify(t('该条目没有账号', 'Entry has no username'));
+      }
+      return;
+    }
+    if (action === 'copy_totp') {
+      if (!target.totp_secret) {
+        notify(t('该条目没有验证码', 'Entry has no TOTP'));
+        return;
+      }
+      const code =
+        detail?.uuid === target.uuid && liveTotp?.code
+          ? liveTotp.code
+          : target.totp_code ??
+            (await client
+              .getEntryTotp(target.uuid)
+              .then((res) => res.code)
+              .catch(() => ''));
+      if (code) {
+        await handleCopy(code, t('已复制 2FA 验证码', '2FA code copied'), true);
+      }
+      return;
+    }
+    if (action === 'copy_url') {
+      if (target.url) {
+        await handleCopy(target.url, t('已复制网址', 'URL copied'));
+      } else {
+        notify(t('该条目没有网址', 'Entry has no URL'));
+      }
+      return;
+    }
+    if (action === 'open_url') {
+      if (!target.url) {
+        notify(t('该条目没有网址', 'Entry has no URL'));
+        return;
+      }
+      const trimmedUrl = target.url.trim();
+      const lowerUrl = trimmedUrl.toLowerCase();
+      const targetUrl =
+        lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://')
+          ? trimmedUrl
+          : `https://${trimmedUrl}`;
+      await handleOpenReleasePage(targetUrl);
+      return;
+    }
+    if (action === 'edit_entry') {
+      if (!isReadOnly) {
+        setForm(formFromDetail(target));
+        setShowFormPassword(false);
+        setEditorMode('edit');
+      }
+      return;
+    }
+    if (action === 'delete_entry' && !isReadOnly && nav !== 'trash') {
+      await handleDeleteEntry(target.uuid, false);
+    }
+  };
+
+  const entryShortcutReady =
+    !showWizard &&
+    isVaultView &&
+    Boolean(status && !status.locked) &&
+    editorMode === 'view' &&
+    !quickPickOpen &&
+    !attachmentPreview &&
+    !selectedHistory &&
+    !loadedSshOpen &&
+    !addingGroup;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -1173,10 +1301,47 @@ function AppContent({
       if (matchesShortcut(e, settings.lock_shortcut) && status && !status.locked) {
         e.preventDefault();
         void handleLock();
+        return;
+      }
+      if (!entryShortcutReady) {
+        return;
+      }
+      const targetEl = e.target as HTMLElement | null;
+      const entryAction = resolveEntryShortcut(e, {
+        isMac: isMacPlatform(),
+        hasSelectedEntry: Boolean(selectedUuid),
+        isEditableTarget: isEditableTargetElement(e.target),
+        isSearchInput: targetEl?.id === 'vault-search-input',
+        hasTextSelection: hasActiveTextSelection(),
+        isReadOnly,
+        inTrash: nav === 'trash'
+      });
+      if (entryAction) {
+        e.preventDefault();
+        void entryActionRef.current(entryAction);
+      }
+    };
+    const onCopy = (e: ClipboardEvent) => {
+      if (!entryShortcutReady) {
+        return;
+      }
+      if (
+        shouldInterceptCopyEvent({
+          hasSelectedEntry: Boolean(selectedUuid),
+          isEditableTarget: isEditableTargetElement(e.target),
+          hasTextSelection: hasActiveTextSelection()
+        })
+      ) {
+        e.preventDefault();
+        void entryActionRef.current('copy_password');
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('copy', onCopy);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('copy', onCopy);
+    };
   }, [
     settings,
     status,
@@ -1187,7 +1352,11 @@ function AppContent({
     quickPickOpen,
     editorMode,
     openCreateForm,
-    handleLock
+    handleLock,
+    entryShortcutReady,
+    selectedUuid,
+    isReadOnly,
+    nav
   ]);
 
   useEffect(() => {
@@ -1222,12 +1391,29 @@ function AppContent({
     const onStateChanged = () => {
       void refresh();
     };
+    const runIfEntryReady = (action: EntryShortcutAction) => () => {
+      if (entryShortcutReady) {
+        void entryActionRef.current(action);
+      }
+    };
+    const onEntryCopyPassword = runIfEntryReady('copy_password');
+    const onEntryCopyUsername = runIfEntryReady('copy_username');
+    const onEntryCopyTotp = runIfEntryReady('copy_totp');
+    const onEntryCopyUrl = runIfEntryReady('copy_url');
+    const onEntryOpenUrl = runIfEntryReady('open_url');
+    const onEntryEdit = runIfEntryReady('edit_entry');
     window.addEventListener('wirepass-summon', onSummon);
     window.addEventListener('wirepass-quick-pick', onSummon);
     window.addEventListener('wirepass-open-settings', onOpenSettings);
     window.addEventListener('wirepass-new-entry', onNewEntry);
     window.addEventListener('wirepass-lock', onLockEvent);
     window.addEventListener('wirepass-state-changed', onStateChanged);
+    window.addEventListener('wirepass-entry-copy-password', onEntryCopyPassword);
+    window.addEventListener('wirepass-entry-copy-username', onEntryCopyUsername);
+    window.addEventListener('wirepass-entry-copy-totp', onEntryCopyTotp);
+    window.addEventListener('wirepass-entry-copy-url', onEntryCopyUrl);
+    window.addEventListener('wirepass-entry-open-url', onEntryOpenUrl);
+    window.addEventListener('wirepass-entry-edit', onEntryEdit);
     return () => {
       window.removeEventListener('wirepass-summon', onSummon);
       window.removeEventListener('wirepass-quick-pick', onSummon);
@@ -1235,8 +1421,14 @@ function AppContent({
       window.removeEventListener('wirepass-new-entry', onNewEntry);
       window.removeEventListener('wirepass-lock', onLockEvent);
       window.removeEventListener('wirepass-state-changed', onStateChanged);
+      window.removeEventListener('wirepass-entry-copy-password', onEntryCopyPassword);
+      window.removeEventListener('wirepass-entry-copy-username', onEntryCopyUsername);
+      window.removeEventListener('wirepass-entry-copy-totp', onEntryCopyTotp);
+      window.removeEventListener('wirepass-entry-copy-url', onEntryCopyUrl);
+      window.removeEventListener('wirepass-entry-open-url', onEntryOpenUrl);
+      window.removeEventListener('wirepass-entry-edit', onEntryEdit);
     };
-  }, [status, openCreateForm, handleLock, refresh]);
+  }, [status, openCreateForm, handleLock, refresh, entryShortcutReady]);
 
   async function handleCopy(text: string, label?: string, concealed = false) {
     if (concealed && !text) {
@@ -2451,8 +2643,6 @@ function AppContent({
     );
   }
 
-  const isVaultView =
-    nav === 'all' || nav === 'ai' || nav === 'trash' || nav.startsWith('group:');
   const parentGroupUuid =
     currentAncestors.length >= 2 ? currentAncestors[currentAncestors.length - 2] : null;
   const clipRemainMs = clipboardTimer ? Math.max(0, clipboardTimer.expiresAt - nowMs) : 0;
@@ -3405,11 +3595,31 @@ function AppContent({
                 <div className="search-wrap">
                   <SearchIcon size={14} className="search-ico" />
                   <input
+                    id="vault-search-input"
                     className="search-input"
                     aria-label={t('搜索密码条目', 'Search entries')}
                     placeholder={t('搜索', 'Search')}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && visibleEntries.length > 0) {
+                        e.preventDefault();
+                        const targetUuid =
+                          selectedUuid && visibleEntries.some((item) => item.uuid === selectedUuid)
+                            ? selectedUuid
+                            : (visibleEntries[0]?.uuid ?? null);
+                        if (targetUuid) {
+                          setSelectedUuid(targetUuid);
+                          setEditorMode('view');
+                          window.requestAnimationFrame(() => {
+                            const el = document.querySelector<HTMLButtonElement>(
+                              `[data-entry-uuid="${targetUuid}"]`
+                            );
+                            el?.focus();
+                          });
+                        }
+                      }
+                    }}
                   />
                   <button
                     type="button"
@@ -3508,6 +3718,7 @@ function AppContent({
                         <button
                           key={item.uuid}
                           type="button"
+                          data-entry-uuid={item.uuid}
                           className={`entry-item ${selectedUuid === item.uuid && editorMode === 'view' ? 'selected' : ''}`}
                           onClick={() => {
                             setSelectedUuid(item.uuid);
@@ -3889,6 +4100,7 @@ function AppContent({
                         <button
                           type="button"
                           className="btn primary"
+                          title={`${t('复制密码', 'Copy Password')} (${formatShortcutDisplay('CommandOrControl+C')})`}
                           onClick={() =>
                             void handleCopy(detail.password, t('已复制密码', 'Password copied'), true)
                           }
@@ -3902,6 +4114,7 @@ function AppContent({
                           <button
                             type="button"
                             className="btn ghost"
+                            title={`${t('编辑', 'Edit')} (${formatShortcutDisplay('CommandOrControl+E')})`}
                             onClick={() => {
                               setForm(formFromDetail(detail));
                               setShowFormPassword(false);
@@ -3935,6 +4148,7 @@ function AppContent({
                         <button
                           type="button"
                           className="btn ghost compact-btn"
+                          title={`${t('复制账号', 'Copy Username')} (${formatShortcutDisplay('CommandOrControl+B')})`}
                           onClick={() =>
                             void handleCopy(detail.username, t('已复制账号', 'Username copied'))
                           }
@@ -3971,6 +4185,7 @@ function AppContent({
                             type="button"
                             className="btn ghost compact-btn"
                             aria-label={t('复制密码', 'Copy password')}
+                            title={`${t('复制密码', 'Copy Password')} (${formatShortcutDisplay('CommandOrControl+C')})`}
                             onClick={() =>
                               void handleCopy(detail.password, t('已复制密码', 'Password copied'), true)
                             }
@@ -3994,6 +4209,7 @@ function AppContent({
                           type="button"
                           className="btn ghost compact-btn"
                           aria-label={t('复制动态验证码', 'Copy TOTP code')}
+                          title={`${t('复制验证码', 'Copy TOTP')} (${formatShortcutDisplay('CommandOrControl+T')})`}
                           onClick={() =>
                             void handleCopy(liveTotp.code, t('已复制 2FA 验证码', '2FA code copied'), true)
                           }
@@ -4010,6 +4226,7 @@ function AppContent({
                         <button
                           type="button"
                           className="btn ghost compact-btn"
+                          title={`${t('复制网址', 'Copy URL')} (${formatShortcutDisplay('CommandOrControl+U')})`}
                           onClick={() => void handleCopy(detail.url, t('已复制网址', 'URL copied'))}
                         >
                           <CopyIcon size={13} />

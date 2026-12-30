@@ -776,7 +776,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
                         : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
-                      : 'v0.2.19'}
+                      : 'v0.2.20'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -1758,6 +1758,33 @@ export function SettingsPage({
                 disabled={saving}
                 onChange={(v) => void commit({ lock_shortcut: v })}
               />
+            </div>
+
+            <div className="section-head" style={{ marginTop: '14px' }}>
+              <h3>{t('选中条目快捷键', 'Selected Entry Shortcuts')}</h3>
+            </div>
+            <div className="setting-list">
+              {(
+                [
+                  [t('复制密码', 'Copy Password'), formatShortcutDisplay('CommandOrControl+C')],
+                  [t('复制账号', 'Copy Username'), formatShortcutDisplay('CommandOrControl+B')],
+                  [t('复制验证码', 'Copy TOTP'), formatShortcutDisplay('CommandOrControl+T')],
+                  [t('复制网址', 'Copy URL'), formatShortcutDisplay('CommandOrControl+U')],
+                  [t('打开网址', 'Open URL'), formatShortcutDisplay('CommandOrControl+Shift+U')],
+                  [t('编辑条目', 'Edit Entry'), formatShortcutDisplay('CommandOrControl+E')],
+                  [
+                    t('移入回收站', 'Move to Trash'),
+                    isMacPlatform() ? '⌘ ⌫' : 'Delete'
+                  ],
+                  [t('聚焦搜索', 'Focus Search'), formatShortcutDisplay('CommandOrControl+F')],
+                  [t('切换条目', 'Navigate Entries'), '↑ / ↓']
+                ] as const
+              ).map(([label, keys]) => (
+                <div key={label} className="setting-row">
+                  <span className="setting-label">{label}</span>
+                  <span className="kbd-chip mono">{keys}</span>
+                </div>
+              ))}
             </div>
           </div>
         )}

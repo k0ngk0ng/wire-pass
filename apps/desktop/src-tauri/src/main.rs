@@ -2586,9 +2586,53 @@ fn build_app_menu(
         )?)
         .build()?;
 
+    let entry_copy_password = MenuItemBuilder::with_id(
+        "entry-copy-password",
+        loc.pick("复制密码", "Copy Password"),
+    )
+    .build(app)?;
+    let entry_copy_username = MenuItemBuilder::with_id(
+        "entry-copy-username",
+        loc.pick("复制账号", "Copy Username"),
+    )
+    .accelerator("CmdOrCtrl+B")
+    .build(app)?;
+    let entry_copy_totp = MenuItemBuilder::with_id(
+        "entry-copy-totp",
+        loc.pick("复制验证码", "Copy TOTP"),
+    )
+    .accelerator("CmdOrCtrl+T")
+    .build(app)?;
+    let entry_copy_url = MenuItemBuilder::with_id(
+        "entry-copy-url",
+        loc.pick("复制网址", "Copy URL"),
+    )
+    .accelerator("CmdOrCtrl+U")
+    .build(app)?;
+    let entry_open_url = MenuItemBuilder::with_id(
+        "entry-open-url",
+        loc.pick("打开网址", "Open URL"),
+    )
+    .accelerator("CmdOrCtrl+Shift+U")
+    .build(app)?;
+    let entry_edit = MenuItemBuilder::with_id("entry-edit", loc.pick("编辑条目", "Edit Entry"))
+        .accelerator("CmdOrCtrl+E")
+        .build(app)?;
+
+    let entry_submenu = SubmenuBuilder::new(app, loc.pick("条目", "Entry"))
+        .item(&entry_copy_password)
+        .item(&entry_copy_username)
+        .item(&entry_copy_totp)
+        .item(&entry_copy_url)
+        .item(&entry_open_url)
+        .separator()
+        .item(&entry_edit)
+        .build()?;
+
     MenuBuilder::new(app)
         .item(&app_submenu)
         .item(&edit_submenu)
+        .item(&entry_submenu)
         .build()
 }
 
@@ -2823,6 +2867,24 @@ fn main() {
             }
             "lock-vault-keep-ssh" => {
                 lock_embedded_daemon_with_options(app, "menu_lock_keep_ssh", Some(false));
+            }
+            "entry-copy-password" => {
+                dispatch_window_event(app, "wirepass-entry-copy-password", false);
+            }
+            "entry-copy-username" => {
+                dispatch_window_event(app, "wirepass-entry-copy-username", false);
+            }
+            "entry-copy-totp" => {
+                dispatch_window_event(app, "wirepass-entry-copy-totp", false);
+            }
+            "entry-copy-url" => {
+                dispatch_window_event(app, "wirepass-entry-copy-url", false);
+            }
+            "entry-open-url" => {
+                dispatch_window_event(app, "wirepass-entry-open-url", false);
+            }
+            "entry-edit" => {
+                dispatch_window_event(app, "wirepass-entry-edit", false);
             }
             _ => {}
         })

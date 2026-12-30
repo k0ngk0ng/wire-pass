@@ -120,6 +120,7 @@ jobs:
             wire-pass-desktop-web.zip
 
   build-ios:
+    needs: [build-binaries]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

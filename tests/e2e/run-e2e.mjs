@@ -845,11 +845,176 @@ try {
         assert.ok(wizardDomEn.includes('Quick Integrations'), 'Wizard step 2 English rendered');
         assert.ok(!/[\u4e00-\u9fff]/.test(wizardDomEn), 'English setup wizard must contain zero CJK characters');
 
+        const cdpPort = await findFreePort();
+        const cdpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'wirepass-desktop-cdp-'));
+        const cdpChrome = spawn(
+          chromePath,
+          [
+            '--headless=new',
+            '--disable-gpu',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--window-size=1100,740',
+            `--user-data-dir=${cdpProfile}`,
+            `--remote-debugging-port=${cdpPort}`,
+            uiUrlZh
+          ],
+          { stdio: 'ignore' }
+        );
+        let entryShortcutsVerified = false;
+        try {
+          const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          let wsUrl = null;
+          for (let i = 0; i < 40; i += 1) {
+            await waitMs(120);
+            try {
+              const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
+              const targets = await res.json();
+              const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+              if (page) {
+                wsUrl = page.webSocketDebuggerUrl;
+                break;
+              }
+            } catch {
+              continue;
+            }
+          }
+          assert.ok(wsUrl, 'Desktop CDP debugger target must be reachable');
+          const ws = new WebSocket(wsUrl);
+          await new Promise((resolve, reject) => {
+            ws.addEventListener('open', resolve, { once: true });
+            ws.addEventListener('error', reject, { once: true });
+          });
+          let seq = 0;
+          const cdp = (method, params = {}) =>
+            new Promise((resolve, reject) => {
+              seq += 1;
+              const id = seq;
+              const onMsg = (ev) => {
+                const msg = JSON.parse(String(ev.data));
+                if (msg.id === id) {
+                  ws.removeEventListener('message', onMsg);
+                  if (msg.error) {
+                    reject(new Error(msg.error.message));
+                  } else {
+                    resolve(msg.result);
+                  }
+                }
+              };
+              ws.addEventListener('message', onMsg);
+              ws.send(JSON.stringify({ id, method, params }));
+            });
+          const evalJs = async (expression) => {
+            const out = await cdp('Runtime.evaluate', {
+              expression,
+              returnByValue: true,
+              awaitPromise: true
+            });
+            return out.result?.value;
+          };
+
+          for (let i = 0; i < 40; i += 1) {
+            const ready = await evalJs(
+              "Boolean(document.querySelector('.sidebar')) && document.body.innerText.includes('已解锁')"
+            );
+            if (ready) {
+              break;
+            }
+            await waitMs(100);
+          }
+          await evalJs(`(() => {
+            const navBtns = Array.from(document.querySelectorAll('.nav-item'));
+            const allBtn = navBtns.find((b) => b.textContent && b.textContent.includes('所有条目'));
+            if (allBtn) { allBtn.click(); }
+          })()`);
+          await waitMs(250);
+          const selectedCount = await evalJs(`(() => {
+            const item = document.querySelector('[data-entry-uuid]');
+            if (item) { item.click(); item.focus(); }
+            return document.querySelectorAll('[data-entry-uuid]').length;
+          })()`);
+          assert.ok(selectedCount >= 2, 'Vault must render selectable entries');
+          await waitMs(250);
+
+          const firstUuid = await evalJs(
+            "document.querySelector('[data-entry-uuid].selected')?.getAttribute('data-entry-uuid')"
+          );
+          await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))`);
+          await waitMs(200);
+          const secondUuid = await evalJs(
+            "document.querySelector('[data-entry-uuid].selected')?.getAttribute('data-entry-uuid')"
+          );
+          assert.ok(secondUuid && secondUuid !== firstUuid, 'ArrowDown must advance selected entry');
+
+          const isMacExpr = '/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)';
+          await evalJs(`(() => {
+            const isMac = ${isMacExpr};
+            const el = document.querySelector('[data-entry-uuid].selected');
+            el?.focus();
+            window.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'c',
+              metaKey: isMac,
+              ctrlKey: !isMac,
+              bubbles: true,
+              cancelable: true
+            }));
+          })()`);
+          await waitMs(350);
+          const afterCopy = await evalJs(`({
+            text: document.body.innerText,
+            hasTimer: Boolean(document.querySelector('.clip-bar, .clip-progress, .status-clip'))
+          })`);
+          assert.ok(
+            afterCopy.text.includes('已复制密码'),
+            'Cmd/Ctrl+C on selected entry must default to copying password'
+          );
+
+          await evalJs(`(() => {
+            const isMac = ${isMacExpr};
+            window.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'e',
+              metaKey: isMac,
+              ctrlKey: !isMac,
+              bubbles: true,
+              cancelable: true
+            }));
+          })()`);
+          await waitMs(200);
+          const editOpened = await evalJs("Boolean(document.getElementById('ed-title'))");
+          assert.equal(editOpened, true, 'Cmd/Ctrl+E must open entry editor');
+
+          await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+          await waitMs(150);
+          const editClosed = await evalJs("!document.getElementById('ed-title')");
+          assert.equal(editClosed, true, 'Escape must exit entry editor');
+
+          await evalJs(`(() => {
+            const isMac = ${isMacExpr};
+            window.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'f',
+              metaKey: isMac,
+              ctrlKey: !isMac,
+              bubbles: true,
+              cancelable: true
+            }));
+          })()`);
+          await waitMs(120);
+          const searchFocused = await evalJs("document.activeElement?.id === 'vault-search-input'");
+          assert.equal(searchFocused, true, 'Cmd/Ctrl+F must focus vault search input');
+
+          ws.close();
+          entryShortcutsVerified = true;
+        } finally {
+          cdpChrome.kill('SIGKILL');
+          fs.rmSync(cdpProfile, { recursive: true, force: true });
+        }
+
         return {
           corsVerified: true,
           headlessChromeDomVerified: true,
           bilingualUiVerified: true,
-          setupWizardVerified: true
+          setupWizardVerified: true,
+          entryShortcutsVerified
         };
       }
       return { corsVerified: true, headlessChromeDomVerified: false };
@@ -2116,7 +2281,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.19 E2E Verification Report',
+  '# WirePass v0.2.20 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,
