@@ -485,3 +485,63 @@ fn history_restore_preserves_all_fields_attachments_and_is_reversible() {
     let (after_del, _, _) = db.root.find_entry(eid).unwrap();
     assert_eq!(after_del.history.len(), hist_before - 1);
 }
+
+#[test]
+fn entry_multi_url_uses_kdbx_standard_fields_and_roundtrips_kdbx4() {
+    let mut db = KdbxDatabase::new("MultiUrlVault", KdbxKdfParams::fast_for_tests());
+    let gid = db.ensure_group_by_name("Web");
+    let mut entry = KdbxEntry::new("Corp SSO");
+    let eid = entry.uuid;
+    entry.set_urls(&[
+        " https://sso.corp.example/login ".to_string(),
+        "https://portal.corp.example".to_string(),
+        "https://sso.corp.example/login".to_string(),
+        "".to_string(),
+        "https://admin.corp.example:8443/app".to_string(),
+    ]);
+    assert_eq!(entry.url(), "https://sso.corp.example/login");
+    assert_eq!(entry.get_str("KP2A_URL_1"), "https://portal.corp.example");
+    assert_eq!(
+        entry.get_str("KP2A_URL_2"),
+        "https://admin.corp.example:8443/app"
+    );
+    assert_eq!(
+        entry.all_urls(),
+        vec![
+            "https://sso.corp.example/login".to_string(),
+            "https://portal.corp.example".to_string(),
+            "https://admin.corp.example:8443/app".to_string(),
+        ]
+    );
+    assert!(entry.matches_origin("https://sso.corp.example"));
+    assert!(entry.matches_origin("https://portal.corp.example/dashboard"));
+    assert!(entry.matches_origin("https://admin.corp.example:8443"));
+    assert!(!entry.matches_origin("https://evil.example"));
+    assert!(entry.matches_query("portal.corp", "Web"));
+
+    entry.set_urls(&["https://only-one.example".to_string()]);
+    assert_eq!(
+        entry.all_urls(),
+        vec!["https://only-one.example".to_string()]
+    );
+    assert_eq!(entry.get_str("KP2A_URL_1"), "");
+    assert_eq!(entry.get_str("KP2A_URL_2"), "");
+
+    entry.set_urls(&[
+        "https://primary.example".to_string(),
+        "https://secondary.example".to_string(),
+    ]);
+    db.root.find_group_mut(gid).unwrap().entries.push(entry);
+
+    let composite = CompositeKey::from_credentials(Some("Multi-Url-Pass!"), None).unwrap();
+    let raw = write_kdbx4_bytes(&db, &composite).unwrap();
+    let reopened = read_kdbx_bytes(&raw, &composite).unwrap();
+    let (loaded, _, _) = reopened.root.find_entry(eid).unwrap();
+    assert_eq!(
+        loaded.all_urls(),
+        vec![
+            "https://primary.example".to_string(),
+            "https://secondary.example".to_string(),
+        ]
+    );
+}

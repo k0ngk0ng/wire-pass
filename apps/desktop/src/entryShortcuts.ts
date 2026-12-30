@@ -5,6 +5,7 @@ export type EntryShortcutAction =
   | 'copy_url'
   | 'open_url'
   | 'edit_entry'
+  | 'clone_entry'
   | 'delete_entry'
   | 'focus_search'
   | 'select_next'
@@ -78,6 +79,9 @@ export function resolveEntryShortcut(
   if (primary && !e.shiftKey && key === 'e') {
     return ctx.isReadOnly ? null : 'edit_entry';
   }
+  if (primary && !e.shiftKey && key === 'd') {
+    return ctx.isReadOnly || ctx.inTrash ? null : 'clone_entry';
+  }
   if (
     (noMods && e.key === 'Delete') ||
     (ctx.isMac && primary && !e.shiftKey && e.key === 'Backspace')
@@ -90,6 +94,14 @@ export function resolveEntryShortcut(
 
 export function shouldInterceptCopyEvent(ctx: CopyEventContext): boolean {
   return ctx.hasSelectedEntry && !ctx.isEditableTarget && !ctx.hasTextSelection;
+}
+
+export function isCloseWindowShortcut(e: EntryShortcutEvent, isMac: boolean): boolean {
+  if (e.altKey || e.shiftKey) {
+    return false;
+  }
+  const primary = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  return primary && e.key.toLowerCase() === 'w';
 }
 
 export function computeAdjacentEntryUuid(

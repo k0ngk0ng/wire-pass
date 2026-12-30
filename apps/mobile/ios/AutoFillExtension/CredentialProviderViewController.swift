@@ -252,7 +252,7 @@ struct AutoFillRootView: View {
             : model.allEntries.filter {
                 $0.title.lowercased().contains(q)
                     || $0.username.lowercased().contains(q)
-                    || $0.url.lowercased().contains(q)
+                    || $0.allUrls.contains(where: { $0.lowercased().contains(q) })
                     || $0.group.lowercased().contains(q)
             }
         return Array(base.prefix(80))
@@ -276,6 +276,7 @@ struct AutoFillRootView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .autocorrectionDisabled(true)
         .onChange(of: model.isUnlocked) { _, unlocked in
             if unlocked, let directId = model.directEntryIdIfPresent() {
                 Task {

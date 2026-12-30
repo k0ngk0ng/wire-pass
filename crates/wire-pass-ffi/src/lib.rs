@@ -166,6 +166,7 @@ fn entry_summary_json(
         "title": entry.title(),
         "username": entry.username(),
         "url": entry.url(),
+        "urls": entry.all_urls(),
         "group": group_path,
         "reference": entry_reference(group_path, entry.title()),
         "tags": tags,
@@ -223,7 +224,7 @@ fn entry_custom_fields_json(entry: &KdbxEntry) -> BTreeMap<String, String> {
     entry
         .strings
         .iter()
-        .filter(|(k, _)| !reserved.contains(&k.as_str()))
+        .filter(|(k, _)| !reserved.contains(&k.as_str()) && !KdbxEntry::is_additional_url_key(k))
         .map(|(k, v)| (k.clone(), v.value.to_string()))
         .collect()
 }
@@ -269,6 +270,7 @@ fn entry_detail_json(
                 "username": h.username(),
                 "password": h.password(),
                 "url": h.url(),
+                "urls": h.all_urls(),
                 "notes": h.notes(),
                 "tags": h_tags,
                 "totp_secret": h.totp_secret(),
@@ -287,6 +289,7 @@ fn entry_detail_json(
         "username": entry.username(),
         "password": entry.password(),
         "url": entry.url(),
+        "urls": entry.all_urls(),
         "notes": entry.notes(),
         "tags": tags,
         "totp_secret": totp_secret,
@@ -326,6 +329,8 @@ struct MobileEntryInput {
     username: Option<String>,
     password: Option<String>,
     url: Option<String>,
+    #[serde(default)]
+    urls: Option<Vec<String>>,
     notes: Option<String>,
     totp_secret: Option<String>,
     tags: Option<Vec<String>>,
@@ -430,33 +435,40 @@ fn entry_matches_mobile_target(entry: &KdbxEntry, target: &str) -> bool {
     let stripped_android = lower.strip_prefix("androidapp://").unwrap_or(&lower);
     let is_web_url = lower.starts_with("http://") || lower.starts_with("https://");
 
-    if let Some(entry_host) = extract_url_host(entry.url()) {
-        if let Some(target_host) = extract_url_host(stripped_android) {
-            if domains_match_loose(&entry_host, &target_host) {
-                return true;
+    if let Some(target_host) = extract_url_host(stripped_android) {
+        for candidate in entry.all_urls() {
+            if let Some(entry_host) = extract_url_host(&candidate) {
+                if domains_match_loose(&entry_host, &target_host) {
+                    return true;
+                }
             }
         }
-        if !is_web_url && stripped_android.contains('.') {
-            let entry_labels: Vec<&str> = entry_host.split('.').collect();
-            let stop_words = [
-                "com", "org", "net", "io", "co", "app", "android", "mobile", "client", "www", "cn",
-                "jp", "uk", "de", "gov", "edu",
-            ];
-            for token in stripped_android.split('.') {
-                if token.len() < 3 || stop_words.contains(&token) {
-                    continue;
-                }
-                if entry_labels.contains(&token) {
-                    return true;
+    }
+    if !is_web_url && stripped_android.contains('.') {
+        let stop_words = [
+            "com", "org", "net", "io", "co", "app", "android", "mobile", "client", "www", "cn",
+            "jp", "uk", "de", "gov", "edu",
+        ];
+        for candidate in entry.all_urls() {
+            if let Some(entry_host) = extract_url_host(&candidate) {
+                let entry_labels: Vec<&str> = entry_host.split('.').collect();
+                for token in stripped_android.split('.') {
+                    if token.len() < 3 || stop_words.contains(&token) {
+                        continue;
+                    }
+                    if entry_labels.contains(&token) {
+                        return true;
+                    }
                 }
             }
         }
     }
 
     if !is_web_url {
-        let entry_url_lower = entry.url().to_ascii_lowercase();
-        if entry_url_lower.contains(stripped_android) {
-            return true;
+        for candidate in entry.all_urls() {
+            if candidate.to_ascii_lowercase().contains(stripped_android) {
+                return true;
+            }
         }
     }
     false
@@ -475,6 +487,7 @@ fn autofill_match_json(entry: &KdbxEntry, group_path: &str) -> Value {
         "username": entry.username(),
         "password": entry.password(),
         "url": entry.url(),
+        "urls": entry.all_urls(),
         "group": group_path,
         "has_totp": has_totp,
         "totp": totp
@@ -1005,7 +1018,9 @@ pub extern "C" fn wire_pass_session_save_entry(entry_json: *const c_char) -> *mu
             if let Some(p) = &input.password {
                 entry.set_str("Password", p, true);
             }
-            if let Some(url) = &input.url {
+            if let Some(urls) = &input.urls {
+                entry.set_urls(urls);
+            } else if let Some(url) = &input.url {
                 entry.set_str("URL", url.trim(), false);
             }
             if let Some(notes) = &input.notes {
@@ -1047,7 +1062,9 @@ pub extern "C" fn wire_pass_session_save_entry(entry_json: *const c_char) -> *mu
             if let Some(p) = &input.password {
                 entry.set_str("Password", p, true);
             }
-            if let Some(url) = &input.url {
+            if let Some(urls) = &input.urls {
+                entry.set_urls(urls);
+            } else if let Some(url) = &input.url {
                 entry.set_str("URL", url.trim(), false);
             }
             if let Some(notes) = &input.notes {

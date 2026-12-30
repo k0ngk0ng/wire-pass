@@ -120,6 +120,7 @@ struct HistorySnapshot: Decodable, Identifiable {
     let username: String
     let password: String
     let url: String
+    let urls: [String]?
     let notes: String
     let tags: [String]?
     let totp_secret: String?
@@ -127,6 +128,15 @@ struct HistorySnapshot: Decodable, Identifiable {
     let custom_fields: [String: String]?
     let attachments: [AttachmentMeta]?
     let updated_at: String
+
+    var allUrls: [String] {
+        let list = (urls ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !list.isEmpty {
+            return list
+        }
+        let single = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return single.isEmpty ? [] : [single]
+    }
 }
 
 struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
@@ -134,12 +144,22 @@ struct KdbxEntrySummary: Decodable, Identifiable, Hashable {
     let title: String
     let username: String
     let url: String
+    let urls: [String]?
     let group: String
     let reference: String?
     let has_totp: Bool
     let has_ssh_key: Bool?
     let attachment_count: Int?
     let match_snippet: String?
+
+    var allUrls: [String] {
+        let list = (urls ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !list.isEmpty {
+            return list
+        }
+        let single = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return single.isEmpty ? [] : [single]
+    }
 }
 
 struct AutoFillMatchEntry: Decodable, Identifiable, Hashable {
@@ -161,6 +181,7 @@ struct KdbxEntrySecret: Decodable, Identifiable {
     let username: String
     let password: String
     let url: String
+    let urls: [String]?
     let notes: String
     let tags: [String]?
     let totp_secret: String?
@@ -171,6 +192,15 @@ struct KdbxEntrySecret: Decodable, Identifiable {
     let attachments: [AttachmentMeta]?
     let history: [HistorySnapshot]?
     let history_count: Int?
+
+    var allUrls: [String] {
+        let list = (urls ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !list.isEmpty {
+            return list
+        }
+        let single = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return single.isEmpty ? [] : [single]
+    }
 }
 
 struct SessionSnapshot: Decodable {
@@ -211,6 +241,7 @@ struct MobileEntryInput: Encodable {
     let username: String
     let password: String
     let url: String
+    let urls: [String]
     let totp_secret: String
     let notes: String
 }

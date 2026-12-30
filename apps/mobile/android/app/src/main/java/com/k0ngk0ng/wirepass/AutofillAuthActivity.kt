@@ -287,7 +287,9 @@ class AutofillAuthActivity : AppCompatActivity() {
             hint = tr("主密码", "Master Password")
             setHintTextColor(mutedColor)
             setTextColor(textColor)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             background = roundedBg(surface2Color, borderColor, 10)
             setPadding(dp(12), dp(11), dp(12), dp(11))
         }
@@ -429,27 +431,45 @@ class AutofillAuthActivity : AppCompatActivity() {
     }
 
     private fun renderPickerView() {
+        val clearBtn = TextView(this).apply {
+            text = "×"
+            textSize = 18f
+            setTextColor(mutedColor)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = if (searchQuery.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+        }
         val searchBox = EditText(this).apply {
             hint = tr("搜索全部条目…", "Search all entries…")
             setHintTextColor(mutedColor)
             setTextColor(textColor)
             setText(searchQuery)
-            background = roundedBg(surfaceColor, borderColor, 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = null
+            setPadding(dp(12), dp(10), dp(4), dp(10))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                     searchQuery = s?.toString()?.trim() ?: ""
+                    clearBtn.visibility = if (searchQuery.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                     populateList()
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
+        clearBtn.setOnClickListener { searchBox.setText("") }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 10)
+            addView(searchBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(clearBtn)
+        }
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(4), dp(16), dp(8))
         }
-        wrap.addView(searchBox, lpMatchWrap())
+        wrap.addView(searchRow, lpMatchWrap())
         rootContainer.addView(wrap, lpMatchWrap())
 
         val scroll = ScrollView(this)
@@ -488,9 +508,19 @@ class AutofillAuthActivity : AppCompatActivity() {
             allEntries.filter { it.optString("id") !in matchedIds }
         } else {
             allEntries.filter { obj ->
+                val urlsArr = obj.optJSONArray("urls")
+                var urlHit = obj.optString("url").lowercase().contains(q)
+                if (!urlHit && urlsArr != null) {
+                    for (i in 0 until urlsArr.length()) {
+                        if (urlsArr.optString(i, "").lowercase().contains(q)) {
+                            urlHit = true
+                            break
+                        }
+                    }
+                }
                 obj.optString("title").lowercase().contains(q) ||
                     obj.optString("username").lowercase().contains(q) ||
-                    obj.optString("url").lowercase().contains(q) ||
+                    urlHit ||
                     obj.optString("group").lowercase().contains(q)
             }
         }

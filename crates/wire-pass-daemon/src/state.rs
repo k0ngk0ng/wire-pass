@@ -156,6 +156,8 @@ pub struct EntrySummaryDto {
     pub title: String,
     pub username: String,
     pub url: String,
+    #[serde(default)]
+    pub urls: Vec<String>,
     pub tags: Vec<String>,
     pub has_totp: bool,
     pub has_ssh_key: bool,
@@ -177,6 +179,8 @@ pub struct HistoryItemDto {
     pub username: String,
     pub password: String,
     pub url: String,
+    #[serde(default)]
+    pub urls: Vec<String>,
     pub notes: String,
     pub tags: Vec<String>,
     pub totp_secret: Option<String>,
@@ -197,6 +201,8 @@ pub struct EntryDetailDto {
     pub username: String,
     pub password: String,
     pub url: String,
+    #[serde(default)]
+    pub urls: Vec<String>,
     pub notes: String,
     pub tags: Vec<String>,
     pub totp_secret: Option<String>,
@@ -222,6 +228,8 @@ pub struct EntryMutationInput {
     pub username: Option<String>,
     pub password: Option<String>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub urls: Option<Vec<String>>,
     pub notes: Option<String>,
     pub tags: Option<Vec<String>>,
     pub totp_secret: Option<String>,
@@ -1636,6 +1644,49 @@ impl DaemonCore {
         self.get_entry_detail(uuid)
     }
 
+    pub fn clone_entry(
+        &mut self,
+        uuid: Uuid,
+        title_override: Option<String>,
+    ) -> Result<EntryDetailDto, DaemonError> {
+        self.check_idle_timeout();
+        self.ensure_writable()?;
+        let new_uuid = Uuid::new_v4();
+        let cloned_title: String;
+        {
+            let db = self.open_db.as_mut().ok_or(DaemonError::VaultLocked)?;
+            let (source_entry, group_uuid, _) = db
+                .root
+                .find_entry(uuid)
+                .ok_or_else(|| DaemonError::NotFound(uuid.to_string()))?;
+            let mut copy = source_entry.clone();
+            copy.uuid = new_uuid;
+            copy.history.clear();
+            let now = Utc::now();
+            copy.times.creation_time = now;
+            copy.times.last_modification_time = now;
+            copy.times.last_access_time = now;
+            cloned_title = title_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{} - Copy", copy.title()));
+            copy.set_str("Title", &cloned_title, false);
+            let group = db
+                .root
+                .find_group_mut(group_uuid)
+                .ok_or_else(|| DaemonError::NotFound(group_uuid.to_string()))?;
+            group.entries.push(copy);
+        }
+        self.persist_with_merge()?;
+        self.sync_system_ssh_agent_keys();
+        self.touch_activity();
+        self.audit
+            .record("admin", "entry_clone", &cloned_title, "ok");
+        self.get_entry_detail(new_uuid)
+    }
+
     pub fn delete_entry(&mut self, uuid: Uuid, permanent: bool) -> Result<(), DaemonError> {
         self.check_idle_timeout();
         self.ensure_writable()?;
@@ -2240,6 +2291,7 @@ fn to_entry_summary(
         title: entry.title().to_string(),
         username: entry.username().to_string(),
         url: entry.url().to_string(),
+        urls: entry.all_urls(),
         tags: parse_tags(&entry.tags),
         has_totp: entry.totp_secret().is_some(),
         has_ssh_key: has_ssh,
@@ -2273,7 +2325,7 @@ fn extract_custom_fields(entry: &KdbxEntry) -> BTreeMap<String, String> {
     entry
         .strings
         .iter()
-        .filter(|(k, _)| !reserved.contains(&k.as_str()))
+        .filter(|(k, _)| !reserved.contains(&k.as_str()) && !KdbxEntry::is_additional_url_key(k))
         .map(|(k, v)| (k.clone(), v.value.to_string()))
         .collect()
 }
@@ -2307,6 +2359,7 @@ fn to_entry_detail(
             username: h.username().to_string(),
             password: h.password().to_string(),
             url: h.url().to_string(),
+            urls: h.all_urls(),
             notes: h.notes().to_string(),
             tags: parse_tags(&h.tags),
             totp_secret: h.totp_secret(),
@@ -2327,6 +2380,7 @@ fn to_entry_detail(
         username: entry.username().to_string(),
         password: entry.password().to_string(),
         url: entry.url().to_string(),
+        urls: entry.all_urls(),
         notes: entry.notes().to_string(),
         tags: parse_tags(&entry.tags),
         totp_secret,
@@ -2353,7 +2407,9 @@ fn apply_mutation_fields(entry: &mut KdbxEntry, input: &EntryMutationInput) {
     if let Some(p) = &input.password {
         entry.set_str("Password", p, true);
     }
-    if let Some(url) = &input.url {
+    if let Some(urls) = &input.urls {
+        entry.set_urls(urls);
+    } else if let Some(url) = &input.url {
         entry.set_str("URL", url.trim(), false);
     }
     if let Some(notes) = &input.notes {

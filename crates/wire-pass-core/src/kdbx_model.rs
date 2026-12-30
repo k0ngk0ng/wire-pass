@@ -285,8 +285,12 @@ impl KdbxEntry {
             .map(str::to_ascii_lowercase)
             .collect();
         if allowed_hosts.is_empty() && allow_proxy {
-            if let Some(origin) = extract_exact_origin(self.url()) {
-                allowed_hosts.push(origin);
+            for candidate in self.all_urls() {
+                if let Some(origin) = extract_exact_origin(&candidate) {
+                    if !allowed_hosts.contains(&origin) {
+                        allowed_hosts.push(origin);
+                    }
+                }
             }
         }
         let inject_header = {
@@ -361,17 +365,72 @@ impl KdbxEntry {
         }
     }
 
+    pub fn is_additional_url_key(key: &str) -> bool {
+        key.starts_with("KP2A_URL_")
+    }
+
+    pub fn additional_urls(&self) -> Vec<String> {
+        let primary = self.url().trim();
+        let mut extras: Vec<(u32, &str, String)> = self
+            .strings
+            .iter()
+            .filter_map(|(k, v)| {
+                let suffix = k.strip_prefix("KP2A_URL_")?;
+                let val = v.value.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                let idx = suffix.parse::<u32>().unwrap_or(u32::MAX);
+                Some((idx, k.as_str(), val.to_string()))
+            })
+            .collect();
+        extras.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let mut out = Vec::new();
+        for (_, _, u) in extras {
+            if u != primary && !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        out
+    }
+
     pub fn all_urls(&self) -> Vec<String> {
         let mut urls = Vec::new();
-        if !self.url().trim().is_empty() {
-            urls.push(self.url().trim().to_string());
+        let primary = self.url().trim();
+        if !primary.is_empty() {
+            urls.push(primary.to_string());
         }
-        for (k, v) in &self.strings {
-            if k.starts_with("KP2A_URL_") && !v.value.trim().is_empty() {
-                urls.push(v.value.trim().to_string());
+        for extra in self.additional_urls() {
+            if !urls.contains(&extra) {
+                urls.push(extra);
             }
         }
         urls
+    }
+
+    pub fn set_urls(&mut self, urls: &[String]) {
+        let mut cleaned = Vec::new();
+        for raw in urls {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !cleaned.iter().any(|u: &String| u == trimmed) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        let primary = cleaned.first().map(String::as_str).unwrap_or("");
+        self.set_str("URL", primary, false);
+        let stale_keys: Vec<String> = self
+            .strings
+            .keys()
+            .filter(|k| Self::is_additional_url_key(k))
+            .cloned()
+            .collect();
+        for k in stale_keys {
+            self.strings.remove(&k);
+        }
+        for (idx, extra) in cleaned.iter().skip(1).enumerate() {
+            let key = format!("KP2A_URL_{}", idx + 1);
+            self.set_str(key, extra, false);
+        }
     }
 
     pub fn matches_origin(&self, origin: &str) -> bool {

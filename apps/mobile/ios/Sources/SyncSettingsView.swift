@@ -49,6 +49,8 @@ struct SyncSettingsView: View {
                 if showNameField {
                     Section {
                         TextField(L("名称", "Name"), text: $displayName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
                     }
                 }
 
@@ -137,14 +139,18 @@ struct SyncSettingsView: View {
                     }
                 }
             }
+            .autocorrectionDisabled(true)
+            .disabled(busy)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L("取消", "Cancel")) { dismiss() }
+                        .disabled(busy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(saveLabel) {
+                    Button(busy ? L("保存中…", "Saving…") : saveLabel) {
+                        guard !busy else { return }
                         busy = true
                         statusMessage = ""
                         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)

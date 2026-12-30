@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { disableElementSpellcheck } from '../src/inputPolicy.ts';
+import {
+  clampContextMenuPosition,
+  computeNextExpandedGroupsOnSidebarClick,
+  getEntryUrls,
+  normalizeEntryUrls,
+  searchMatchedFolders
+} from '../src/searchHelpers.ts';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DESKTOP_DIR = path.resolve(TESTS_DIR, '..');
+const SRC_DIR = path.join(DESKTOP_DIR, 'src');
+
+const sampleTree = {
+  uuid: 'root',
+  name: 'WirePass',
+  is_recycle_bin: false,
+  entry_count: 1,
+  children: [
+    {
+      uuid: 'g-work',
+      name: 'Work',
+      is_recycle_bin: false,
+      entry_count: 2,
+      children: [
+        {
+          uuid: 'g-ops',
+          name: 'Prod Ops',
+          is_recycle_bin: false,
+          entry_count: 4,
+          children: []
+        }
+      ]
+    },
+    {
+      uuid: 'g-daily',
+      name: '日常网站',
+      is_recycle_bin: false,
+      entry_count: 3,
+      children: []
+    },
+    {
+      uuid: 'g-trash',
+      name: 'Recycle Bin',
+      is_recycle_bin: true,
+      entry_count: 1,
+      children: []
+    }
+  ]
+};
+
+test('all desktop text inputs and textareas disable spellcheck, autocorrect, and autocapitalize', () => {
+  const indexHtml = fs.readFileSync(path.join(DESKTOP_DIR, 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('spellcheck="false"'), 'index.html must disable spellcheck globally');
+
+  const tsxFiles = fs
+    .readdirSync(SRC_DIR)
+    .filter((f) => f.endsWith('.tsx'))
+    .map((f) => path.join(SRC_DIR, f));
+  const violations = [];
+  const tagRe = /<(input|textarea)\b([\s\S]*?)\/?>/g;
+  for (const filePath of tsxFiles) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    let match;
+    while ((match = tagRe.exec(src)) !== null) {
+      const tag = match[1];
+      const attrs = match[2] ?? '';
+      if (
+        tag === 'input' &&
+        (attrs.includes('type="checkbox"') ||
+          attrs.includes('type="file"') ||
+          attrs.includes('type="radio"') ||
+          attrs.includes('type="range"'))
+      ) {
+        continue;
+      }
+      const line = src.slice(0, match.index).split('\n').length;
+      const rel = path.relative(DESKTOP_DIR, filePath);
+      if (!attrs.includes('spellCheck={false}')) {
+        violations.push(`${rel}:${line} <${tag}> missing spellCheck={false}`);
+      }
+      if (!attrs.includes('autoCorrect="off"')) {
+        violations.push(`${rel}:${line} <${tag}> missing autoCorrect="off"`);
+      }
+      if (!attrs.includes('autoCapitalize="off"')) {
+        violations.push(`${rel}:${line} <${tag}> missing autoCapitalize="off"`);
+      }
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
+test('disableElementSpellcheck sets attributes on inputs and textareas only', () => {
+  const attrs = new Map();
+  const fakeInput = {
+    tagName: 'INPUT',
+    spellcheck: true,
+    setAttribute(k, v) {
+      attrs.set(k, v);
+    }
+  };
+  disableElementSpellcheck(fakeInput);
+  assert.equal(fakeInput.spellcheck, false);
+  assert.equal(attrs.get('spellcheck'), 'false');
+  assert.equal(attrs.get('autocorrect'), 'off');
+  assert.equal(attrs.get('autocapitalize'), 'off');
+
+  const divAttrs = new Map();
+  const fakeDiv = {
+    tagName: 'DIV',
+    isContentEditable: false,
+    spellcheck: true,
+    setAttribute(k, v) {
+      divAttrs.set(k, v);
+    }
+  };
+  disableElementSpellcheck(fakeDiv);
+  assert.equal(divAttrs.size, 0);
+});
+
+test('searchMatchedFolders matches nested folders by name or path and filters recycle bin', () => {
+  assert.deepEqual(searchMatchedFolders(sampleTree, '   ', false), []);
+
+  const opsHits = searchMatchedFolders(sampleTree, 'ops', false);
+  assert.equal(opsHits.length, 1);
+  assert.equal(opsHits[0].uuid, 'g-ops');
+  assert.equal(opsHits[0].path, 'Work / Prod Ops');
+  assert.equal(opsHits[0].entryCount, 4);
+
+  const multiTokenHits = searchMatchedFolders(sampleTree, 'work prod', false);
+  assert.equal(multiTokenHits.length, 1);
+  assert.equal(multiTokenHits[0].uuid, 'g-ops');
+
+  const zhHits = searchMatchedFolders(sampleTree, '日常', false);
+  assert.equal(zhHits.length, 1);
+  assert.equal(zhHits[0].uuid, 'g-daily');
+
+  assert.equal(searchMatchedFolders(sampleTree, 'recycle', false).length, 0);
+  assert.equal(searchMatchedFolders(sampleTree, 'recycle', true).length, 1);
+});
+
+test('clicking a sidebar folder expands it, collapses only when already active and expanded', () => {
+  const expanded1 = computeNextExpandedGroupsOnSidebarClick({
+    currentExpanded: new Set(),
+    ancestors: ['root', 'g-work'],
+    targetUuid: 'g-work',
+    hasChildren: true,
+    wasAlreadyActive: false
+  });
+  assert.equal(expanded1.has('g-work'), true);
+  assert.equal(expanded1.has('root'), true);
+
+  const expanded2 = computeNextExpandedGroupsOnSidebarClick({
+    currentExpanded: new Set(['root', 'g-work']),
+    ancestors: ['root', 'g-work'],
+    targetUuid: 'g-work',
+    hasChildren: true,
+    wasAlreadyActive: false
+  });
+  assert.equal(expanded2.has('g-work'), true);
+
+  const collapsed = computeNextExpandedGroupsOnSidebarClick({
+    currentExpanded: new Set(['root', 'g-work']),
+    ancestors: ['root', 'g-work'],
+    targetUuid: 'g-work',
+    hasChildren: true,
+    wasAlreadyActive: true
+  });
+  assert.equal(collapsed.has('g-work'), false);
+
+  const leaf = computeNextExpandedGroupsOnSidebarClick({
+    currentExpanded: new Set(),
+    ancestors: ['root', 'g-work', 'g-ops'],
+    targetUuid: 'g-ops',
+    hasChildren: false,
+    wasAlreadyActive: false
+  });
+  assert.equal(leaf.has('g-work'), true);
+  assert.equal(leaf.has('g-ops'), false);
+});
+
+test('multi-URL helpers normalize, deduplicate, and fall back to legacy single url', () => {
+  assert.deepEqual(
+    normalizeEntryUrls([
+      '  https://a.example.com  ',
+      '',
+      'HTTPS://A.EXAMPLE.COM',
+      'https://b.example.com/login',
+      '   '
+    ]),
+    ['https://a.example.com', 'https://b.example.com/login']
+  );
+
+  assert.deepEqual(
+    getEntryUrls({
+      url: 'https://primary.example.com',
+      urls: ['https://primary.example.com', 'https://mirror.example.com']
+    }),
+    ['https://primary.example.com', 'https://mirror.example.com']
+  );
+
+  assert.deepEqual(getEntryUrls({ url: 'https://legacy.example.com' }), [
+    'https://legacy.example.com'
+  ]);
+  assert.deepEqual(getEntryUrls({ url: '   ', urls: [] }), []);
+});
+
+test('clampContextMenuPosition keeps floating menu inside viewport bounds', () => {
+  assert.deepEqual(clampContextMenuPosition(120, 140, 210, 240, 1000, 800), {
+    left: 120,
+    top: 140
+  });
+  assert.deepEqual(clampContextMenuPosition(950, 760, 210, 240, 1000, 800), {
+    left: 782,
+    top: 552
+  });
+  assert.deepEqual(clampContextMenuPosition(-20, -10, 210, 240, 1000, 800), {
+    left: 8,
+    top: 8
+  });
+});

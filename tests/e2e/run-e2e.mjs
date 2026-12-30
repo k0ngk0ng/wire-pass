@@ -794,6 +794,44 @@ try {
       assert.equal(cfgBody.warm_ttl_secs, 300);
       assert.equal(cfgBody.max_distinct_domains_in_window, 5);
 
+      const groupsResp = await fetch(`${daemonUrl}/v1/groups`, {
+        headers: { Authorization: `Bearer ${bearerToken}` }
+      });
+      assert.equal(groupsResp.status, 200);
+      const groupsRoot = await groupsResp.json();
+      const dailyGroup = groupsRoot.children.find((g) => g.name === '日常网站');
+      assert.ok(dailyGroup, '日常网站 group must exist');
+      const subGroupResp = await fetch(`${daemonUrl}/v1/groups`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`
+        },
+        body: JSON.stringify({ name: '云服务目录', parent_uuid: dailyGroup.uuid })
+      });
+      assert.equal(subGroupResp.status, 200);
+
+      const multiUrlResp = await fetch(`${daemonUrl}/v1/entries`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearerToken}`
+        },
+        body: JSON.stringify({
+          group_uuid: dailyGroup.uuid,
+          title: 'MultiPortal E2E',
+          username: 'multi@example.com',
+          password: 'MultiUrl-Password-99!',
+          urls: ['https://portal-a.example.com', 'https://portal-b.example.com/login']
+        })
+      });
+      assert.equal(multiUrlResp.status, 200);
+      const multiUrlCreated = await multiUrlResp.json();
+      assert.deepEqual(multiUrlCreated.urls, [
+        'https://portal-a.example.com',
+        'https://portal-b.example.com/login'
+      ]);
+
       const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
       if (fs.existsSync(chromePath)) {
         const uiUrlZh = `${uiOrigin}/?daemon=${encodeURIComponent(daemonUrl)}&token=${encodeURIComponent(bearerToken)}&lang=zh`;
@@ -983,10 +1021,60 @@ try {
           const editOpened = await evalJs("Boolean(document.getElementById('ed-title'))");
           assert.equal(editOpened, true, 'Cmd/Ctrl+E must open entry editor');
 
+          const editorBefore = await evalJs(`(() => {
+            const inputs = Array.from(document.querySelectorAll('input, textarea')).filter(
+              (el) => !['checkbox', 'file', 'radio', 'range'].includes(el.type)
+            );
+            const allSpellcheckOff = inputs.every((el) => el.spellcheck === false);
+            const beforeUrls = document.querySelectorAll('[id^="ed-url"]').length;
+            document.querySelector('[data-add-url-btn]')?.click();
+            return { allSpellcheckOff, inputCount: inputs.length, beforeUrls };
+          })()`);
+          await waitMs(120);
+          const afterUrls = await evalJs("document.querySelectorAll('[id^=\"ed-url\"]').length");
+          assert.equal(editorBefore.allSpellcheckOff, true, 'All rendered text inputs and textareas must disable spellcheck');
+          assert.ok(editorBefore.inputCount >= 5);
+          assert.equal(afterUrls, editorBefore.beforeUrls + 1, 'Add URL button must append a new URL input');
+
+          await evalJs(`document.querySelector('[data-open-password-generator="entry-password"]')?.click()`);
+          await waitMs(150);
+          const pwGenOpened = await evalJs(`(() => {
+            const modal = document.querySelector('[data-password-generator-modal]');
+            const preview = document.getElementById('pwgen-preview-input');
+            const strength = document.querySelector('[data-pwgen-strength]')?.getAttribute('data-pwgen-strength');
+            const generated = preview ? preview.value : '';
+            document.querySelector('[data-pwgen-apply]')?.click();
+            return {
+              opened: Boolean(modal),
+              generatedLen: generated.length,
+              strengthScore: Number(strength || '0')
+            };
+          })()`);
+          await waitMs(120);
+          const appliedVal = await evalJs("document.getElementById('ed-pass')?.value || ''");
+          assert.equal(pwGenOpened.opened, true, 'Password generator modal must open from editor password field');
+          assert.ok(pwGenOpened.generatedLen >= 16);
+          assert.ok(pwGenOpened.strengthScore >= 3);
+          assert.equal(appliedVal.length, pwGenOpened.generatedLen, 'Use Password must fill entry password');
+
           await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
           await waitMs(150);
           const editClosed = await evalJs("!document.getElementById('ed-title')");
           assert.equal(editClosed, true, 'Escape must exit entry editor');
+
+          const sidebarExpandCheck = await evalJs(`(() => {
+            const btn = document.querySelector('[data-sidebar-group-uuid][aria-expanded="false"]');
+            if (!btn) return { found: false };
+            const id = btn.getAttribute('data-sidebar-group-uuid');
+            btn.click();
+            return { found: true, id };
+          })()`);
+          assert.equal(sidebarExpandCheck.found, true, 'Expandable parent folder must exist in sidebar');
+          await waitMs(150);
+          const expandedAfterFirstClick = await evalJs(
+            `document.querySelector('[data-sidebar-group-uuid="${sidebarExpandCheck.id}"]')?.getAttribute('aria-expanded')`
+          );
+          assert.equal(expandedAfterFirstClick, 'true', 'Clicking sidebar folder must expand its children');
 
           await evalJs(`(() => {
             const isMac = ${isMacExpr};
@@ -1001,6 +1089,70 @@ try {
           await waitMs(120);
           const searchFocused = await evalJs("document.activeElement?.id === 'vault-search-input'");
           assert.equal(searchFocused, true, 'Cmd/Ctrl+F must focus vault search input');
+
+          await evalJs(`(() => {
+            const input = document.getElementById('vault-search-input');
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            setter.call(input, '云服务');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`);
+          await waitMs(250);
+          const folderSearchCheck = await evalJs(`({
+            folderHit: Boolean(document.querySelector('[data-search-folder-uuid]')),
+            hasFolderHeading: document.body.innerText.includes('文件夹'),
+            hasClearBtn: Boolean(document.querySelector('[data-search-clear="vault"]'))
+          })`);
+          assert.equal(folderSearchCheck.folderHit, true, 'Search must match folders');
+          assert.equal(folderSearchCheck.hasFolderHeading, true, 'Search results must clearly label Folders');
+          assert.equal(folderSearchCheck.hasClearBtn, true, 'Search box must show clear X button when non-empty');
+
+          await evalJs(`document.querySelector('[data-search-clear="vault"]')?.click()`);
+          await waitMs(150);
+          const clearedVal = await evalJs("document.getElementById('vault-search-input')?.value");
+          assert.equal(clearedVal, '', 'Clicking search clear X button must clear query');
+
+          await evalJs(`(() => {
+            const navBtns = Array.from(document.querySelectorAll('.nav-item'));
+            const allBtn = navBtns.find((b) => b.textContent && b.textContent.includes('所有条目'));
+            if (allBtn) { allBtn.click(); }
+          })()`);
+          await waitMs(200);
+          const countBeforeClone = await evalJs("document.querySelectorAll('[data-entry-uuid]').length");
+          await evalJs(`(() => {
+            const target = document.querySelector('[data-entry-uuid="${multiUrlCreated.uuid}"]') || document.querySelector('[data-entry-uuid]');
+            const rect = target.getBoundingClientRect();
+            target.dispatchEvent(new MouseEvent('contextmenu', {
+              bubbles: true,
+              cancelable: true,
+              clientX: rect.left + 20,
+              clientY: rect.top + 10
+            }));
+          })()`);
+          await waitMs(150);
+          const cloneMenuOpened = await evalJs("Boolean(document.querySelector('[data-context-action=\"clone\"]'))");
+          assert.equal(cloneMenuOpened, true, 'Right-clicking an entry must open context menu with Clone');
+          await evalJs(`document.querySelector('[data-context-action="clone"]')?.click()`);
+          await waitMs(350);
+          const cloneCheck = await evalJs(`({
+            countAfter: document.querySelectorAll('[data-entry-uuid]').length,
+            hasCopyTitle: document.body.innerText.includes('MultiPortal E2E - 副本'),
+            hasSecondUrl: document.body.innerText.includes('https://portal-b.example.com/login')
+          })`);
+          assert.equal(cloneCheck.countAfter, countBeforeClone + 1, 'Cloning entry must add a new entry');
+          assert.equal(cloneCheck.hasCopyTitle, true, 'Cloned entry title must appear');
+          assert.equal(cloneCheck.hasSecondUrl, true, 'Cloned entry must preserve multiple URLs in detail view');
+
+          const lockedUrl = `${uiOrigin}/?daemon=http://127.0.0.1:1&token=&lang=zh`;
+          await cdp('Page.navigate', { url: lockedUrl });
+          await waitMs(500);
+          await evalJs(`document.querySelector('[data-open-password-generator="unlock"]')?.click()`);
+          await waitMs(150);
+          const lockedGenCheck = await evalJs(`({
+            opened: Boolean(document.querySelector('[data-password-generator-modal]')),
+            valueLen: (document.getElementById('pwgen-preview-input')?.value || '').length
+          })`);
+          assert.equal(lockedGenCheck.opened, true, 'Universal password generator must open while locked');
+          assert.ok(lockedGenCheck.valueLen >= 16, 'Universal password generator must generate passwords while locked');
 
           ws.close();
           entryShortcutsVerified = true;
@@ -2281,7 +2433,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.20 E2E Verification Report',
+  '# WirePass v0.2.21 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

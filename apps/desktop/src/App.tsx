@@ -37,6 +37,7 @@ import {
   CompassIcon,
   CopyIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
   FingerprintIcon,
@@ -55,6 +56,7 @@ import {
   ShieldIcon,
   TrashIcon,
   UploadIcon,
+  WandIcon,
   XIcon
 } from './icons';
 import { I18nProvider, useI18n } from './i18n';
@@ -71,10 +73,19 @@ import {
   computeAdjacentEntryUuid,
   EntryShortcutAction,
   hasActiveTextSelection,
+  isCloseWindowShortcut,
   isEditableTargetElement,
   resolveEntryShortcut,
   shouldInterceptCopyEvent
 } from './entryShortcuts';
+import {
+  clampContextMenuPosition,
+  computeNextExpandedGroupsOnSidebarClick,
+  getEntryUrls,
+  normalizeEntryUrls,
+  searchMatchedFolders
+} from './searchHelpers';
+import { PasswordGeneratorModal } from './PasswordGeneratorModal';
 import { SetupWizard } from './wizard';
 
 type NavView =
@@ -119,7 +130,7 @@ interface EntryFormState {
   groupUuid: string;
   username: string;
   password: string;
-  url: string;
+  urls: string[];
   totpSecret: string;
   tagsText: string;
   notes: string;
@@ -144,7 +155,7 @@ const EMPTY_FORM: EntryFormState = {
   groupUuid: '',
   username: '',
   password: '',
-  url: '',
+  urls: [''],
   totpSecret: '',
   tagsText: '',
   notes: '',
@@ -170,6 +181,7 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   lock: ['锁定数据库', 'Lock Vault'],
   group_create: ['新建分组', 'Create Group'],
   entry_create: ['新建条目', 'Create Entry'],
+  entry_clone: ['克隆条目', 'Clone Entry'],
   entry_update: ['编辑条目', 'Update Entry'],
   entry_read: ['查看条目', 'Read Entry'],
   entry_delete: ['删除条目', 'Delete Entry'],
@@ -372,12 +384,13 @@ function findGroupAncestors(node: GroupNodeDto | null, targetUuid: string): stri
 }
 
 function formFromDetail(d: EntryDetailDto): EntryFormState {
+  const existingUrls = getEntryUrls(d);
   return {
     title: d.title,
     groupUuid: d.group_uuid,
     username: d.username,
     password: d.password,
-    url: d.url,
+    urls: existingUrls.length > 0 ? existingUrls : [''],
     totpSecret: d.totp_secret ?? '',
     tagsText: d.tags.join(', '),
     notes: d.notes,
@@ -481,6 +494,31 @@ function AppContent({
   const [editorMode, setEditorMode] = useState<'view' | 'create' | 'edit'>('view');
   const [form, setForm] = useState<EntryFormState>(EMPTY_FORM);
   const [showFormPassword, setShowFormPassword] = useState(false);
+  const [savingEntry, setSavingEntry] = useState(false);
+  const savingEntryRef = useRef(false);
+  const [entryMenu, setEntryMenu] = useState<{
+    item: EntrySummaryDto;
+    left: number;
+    top: number;
+  } | null>(null);
+  const entryMenuRef = useRef<HTMLDivElement | null>(null);
+  const [pwGenState, setPwGenState] = useState<{
+    open: boolean;
+    initialMode?: 'password' | 'passphrase';
+    onApply?: (pw: string) => void;
+  }>({ open: false });
+
+  const openPasswordGenerator = useCallback(
+    (opts?: { mode?: 'password' | 'passphrase'; onApply?: (pw: string) => void }) => {
+      setEntryMenu(null);
+      setPwGenState({
+        open: true,
+        initialMode: opts?.mode,
+        onApply: opts?.onApply
+      });
+    },
+    []
+  );
 
   const [addingGroup, setAddingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
@@ -1043,6 +1081,19 @@ function AppContent({
     });
   }, [entries, nav, isSearching, searchResults]);
 
+  const matchedFolders = useMemo(
+    () => (isSearching && nav !== 'ai' ? searchMatchedFolders(groupRoot, query, nav === 'trash') : []),
+    [isSearching, nav, groupRoot, query]
+  );
+
+  const quickPickFolders = useMemo(
+    () =>
+      quickPickQuery.trim()
+        ? searchMatchedFolders(groupRoot, quickPickQuery, false).slice(0, 6)
+        : [],
+    [groupRoot, quickPickQuery]
+  );
+
   const quickPickResults = useMemo(() => {
     if (quickPickQuery.trim()) {
       return quickPickSearch ?? [];
@@ -1055,17 +1106,42 @@ function AppContent({
       setNav(`group:${uuid}`);
       setEditorMode('view');
       const ancestors = findGroupAncestors(groupRoot, uuid);
-      if (ancestors.length > 1) {
+      const targetNode = findGroupByUuid(groupRoot, uuid);
+      const hasChildren = Boolean(
+        targetNode && targetNode.children.some((c) => !c.is_recycle_bin)
+      );
+      if (ancestors.length > 0 || hasChildren) {
         setExpandedGroups((prev) => {
           const next = new Set(prev);
-          for (const id of ancestors.slice(0, -1)) {
-            next.add(id);
+          for (const id of ancestors) {
+            if (id !== uuid || hasChildren) {
+              next.add(id);
+            }
           }
           return next;
         });
       }
     },
     [groupRoot]
+  );
+
+  const handleSidebarFolderClick = useCallback(
+    (uuid: string, hasChildren: boolean) => {
+      const wasAlreadyActive = nav === `group:${uuid}`;
+      const ancestors = findGroupAncestors(groupRoot, uuid);
+      setNav(`group:${uuid}`);
+      setEditorMode('view');
+      setExpandedGroups((prev) =>
+        computeNextExpandedGroupsOnSidebarClick({
+          currentExpanded: prev,
+          ancestors,
+          targetUuid: uuid,
+          hasChildren,
+          wasAlreadyActive
+        })
+      );
+    },
+    [groupRoot, nav]
   );
 
   const toggleGroupExpanded = useCallback((uuid: string) => {
@@ -1081,7 +1157,7 @@ function AppContent({
   }, []);
 
   const openCreateForm = useCallback(() => {
-    if (isReadOnly) {
+    if (isReadOnly || savingEntryRef.current) {
       return;
     }
     const activeGroupUuid = nav.startsWith('group:')
@@ -1089,6 +1165,7 @@ function AppContent({
       : groupRoot?.uuid ?? flatGroups[0]?.uuid ?? '';
     setForm({
       ...EMPTY_FORM,
+      urls: [''],
       groupUuid: activeGroupUuid,
       allowRun: nav === 'ai'
     });
@@ -1143,6 +1220,26 @@ function AppContent({
     window.addEventListener('pointerdown', onPointerDown);
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [lockMenuOpen]);
+
+  useEffect(() => {
+    if (!entryMenu) {
+      return;
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      if (entryMenuRef.current && !entryMenuRef.current.contains(e.target as Node)) {
+        setEntryMenu(null);
+      }
+    };
+    const onDismiss = () => setEntryMenu(null);
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('resize', onDismiss);
+    window.addEventListener('blur', onDismiss);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('resize', onDismiss);
+      window.removeEventListener('blur', onDismiss);
+    };
+  }, [entryMenu]);
 
   const isVaultView =
     nav === 'all' || nav === 'ai' || nav === 'trash' || nav.startsWith('group:');
@@ -1218,36 +1315,38 @@ function AppContent({
       return;
     }
     if (action === 'copy_url') {
-      if (target.url) {
-        await handleCopy(target.url, t('已复制网址', 'URL copied'));
+      const primaryUrl = getEntryUrls(target)[0];
+      if (primaryUrl) {
+        await handleCopy(primaryUrl, t('已复制网址', 'URL copied'));
       } else {
         notify(t('该条目没有网址', 'Entry has no URL'));
       }
       return;
     }
     if (action === 'open_url') {
-      if (!target.url) {
+      const primaryUrl = getEntryUrls(target)[0];
+      if (!primaryUrl) {
         notify(t('该条目没有网址', 'Entry has no URL'));
         return;
       }
-      const trimmedUrl = target.url.trim();
-      const lowerUrl = trimmedUrl.toLowerCase();
-      const targetUrl =
-        lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://')
-          ? trimmedUrl
-          : `https://${trimmedUrl}`;
-      await handleOpenReleasePage(targetUrl);
+      await handleOpenEntryUrl(primaryUrl);
       return;
     }
     if (action === 'edit_entry') {
-      if (!isReadOnly) {
+      if (!isReadOnly && !savingEntryRef.current) {
         setForm(formFromDetail(target));
         setShowFormPassword(false);
         setEditorMode('edit');
       }
       return;
     }
-    if (action === 'delete_entry' && !isReadOnly && nav !== 'trash') {
+    if (action === 'clone_entry') {
+      if (!isReadOnly && nav !== 'trash' && !savingEntryRef.current) {
+        await handleCloneEntry(target);
+      }
+      return;
+    }
+    if (action === 'delete_entry' && !isReadOnly && nav !== 'trash' && !savingEntryRef.current) {
       await handleDeleteEntry(target.uuid, false);
     }
   };
@@ -1258,6 +1357,8 @@ function AppContent({
     Boolean(status && !status.locked) &&
     editorMode === 'view' &&
     !quickPickOpen &&
+    !pwGenState.open &&
+    !entryMenu &&
     !attachmentPreview &&
     !selectedHistory &&
     !loadedSshOpen &&
@@ -1266,7 +1367,11 @@ function AppContent({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (attachmentPreview) {
+        if (entryMenu) {
+          setEntryMenu(null);
+        } else if (pwGenState.open) {
+          setPwGenState({ open: false });
+        } else if (attachmentPreview) {
           setAttachmentPreview(null);
         } else if (selectedHistory) {
           setSelectedHistory(null);
@@ -1276,8 +1381,15 @@ function AppContent({
           setLockMenuOpen(false);
         } else if (quickPickOpen) {
           setQuickPickOpen(false);
-        } else if (editorMode !== 'view') {
+        } else if (editorMode !== 'view' && !savingEntryRef.current) {
           setEditorMode('view');
+        }
+        return;
+      }
+      if (isCloseWindowShortcut(e, isMacPlatform())) {
+        if (tauriInvoke) {
+          e.preventDefault();
+          void tauriInvoke('hide_or_close_window').catch(() => null);
         }
         return;
       }
@@ -1350,6 +1462,8 @@ function AppContent({
     loadedSshOpen,
     lockMenuOpen,
     quickPickOpen,
+    entryMenu,
+    pwGenState.open,
     editorMode,
     openCreateForm,
     handleLock,
@@ -1378,6 +1492,9 @@ function AppContent({
       setShowWizard(false);
       setNav('settings');
     };
+    const onOpenGenerator = () => {
+      openPasswordGenerator();
+    };
     const onNewEntry = () => {
       if (status && !status.locked) {
         openCreateForm();
@@ -1402,9 +1519,11 @@ function AppContent({
     const onEntryCopyUrl = runIfEntryReady('copy_url');
     const onEntryOpenUrl = runIfEntryReady('open_url');
     const onEntryEdit = runIfEntryReady('edit_entry');
+    const onEntryClone = runIfEntryReady('clone_entry');
     window.addEventListener('wirepass-summon', onSummon);
     window.addEventListener('wirepass-quick-pick', onSummon);
     window.addEventListener('wirepass-open-settings', onOpenSettings);
+    window.addEventListener('wirepass-open-generator', onOpenGenerator);
     window.addEventListener('wirepass-new-entry', onNewEntry);
     window.addEventListener('wirepass-lock', onLockEvent);
     window.addEventListener('wirepass-state-changed', onStateChanged);
@@ -1414,10 +1533,12 @@ function AppContent({
     window.addEventListener('wirepass-entry-copy-url', onEntryCopyUrl);
     window.addEventListener('wirepass-entry-open-url', onEntryOpenUrl);
     window.addEventListener('wirepass-entry-edit', onEntryEdit);
+    window.addEventListener('wirepass-entry-clone', onEntryClone);
     return () => {
       window.removeEventListener('wirepass-summon', onSummon);
       window.removeEventListener('wirepass-quick-pick', onSummon);
       window.removeEventListener('wirepass-open-settings', onOpenSettings);
+      window.removeEventListener('wirepass-open-generator', onOpenGenerator);
       window.removeEventListener('wirepass-new-entry', onNewEntry);
       window.removeEventListener('wirepass-lock', onLockEvent);
       window.removeEventListener('wirepass-state-changed', onStateChanged);
@@ -1427,8 +1548,9 @@ function AppContent({
       window.removeEventListener('wirepass-entry-copy-url', onEntryCopyUrl);
       window.removeEventListener('wirepass-entry-open-url', onEntryOpenUrl);
       window.removeEventListener('wirepass-entry-edit', onEntryEdit);
+      window.removeEventListener('wirepass-entry-clone', onEntryClone);
     };
-  }, [status, openCreateForm, handleLock, refresh, entryShortcutReady]);
+  }, [status, openCreateForm, handleLock, refresh, entryShortcutReady, openPasswordGenerator]);
 
   async function handleCopy(text: string, label?: string, concealed = false) {
     if (concealed && !text) {
@@ -1879,8 +2001,21 @@ function AppContent({
     }
   }
 
+  async function handleOpenEntryUrl(rawUrl: string) {
+    const trimmedUrl = rawUrl.trim();
+    if (!trimmedUrl) {
+      return;
+    }
+    const lowerUrl = trimmedUrl.toLowerCase();
+    const targetUrl =
+      lowerUrl.startsWith('http://') || lowerUrl.startsWith('https://')
+        ? trimmedUrl
+        : `https://${trimmedUrl}`;
+    await handleOpenReleasePage(targetUrl);
+  }
+
   async function handleSaveEntry() {
-    if (isReadOnly) {
+    if (isReadOnly || savingEntryRef.current) {
       return;
     }
     if (!form.title.trim()) {
@@ -1895,6 +2030,7 @@ function AppContent({
       .split(/[,，]/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const urls = normalizeEntryUrls(form.urls);
     const aiPolicy: AiEntryPolicy = {
       allow_run: form.allowRun,
       allow_proxy: form.allowProxy,
@@ -1907,7 +2043,8 @@ function AppContent({
       title: form.title.trim(),
       username: form.username,
       password: form.password,
-      url: form.url.trim(),
+      url: urls[0] ?? '',
+      urls,
       notes: form.notes,
       tags,
       totp_secret: form.totpSecret.trim() || null,
@@ -1915,26 +2052,59 @@ function AppContent({
       ai_policy: aiPolicy
     };
 
+    savingEntryRef.current = true;
+    setSavingEntry(true);
     try {
       setError(null);
+      const isEdit = editorMode === 'edit' && Boolean(detail);
       const saved =
-        editorMode === 'edit' && detail
+        isEdit && detail
           ? await client.updateEntry(detail.uuid, payload)
           : await client.createEntry(payload);
       setEditorMode('view');
       await refresh();
       setSelectedUuid(saved.uuid);
       setDetail(saved);
-      notify(editorMode === 'edit' ? t('已更新', 'Updated') : t('已新建', 'Created'));
+      notify(isEdit ? t('已更新', 'Updated') : t('已新建', 'Created'));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('保存条目失败', 'Failed to save entry'));
+    } finally {
+      savingEntryRef.current = false;
+      setSavingEntry(false);
+    }
+  }
+
+  async function handleCloneEntry(item: { uuid: string; title: string }) {
+    if (isReadOnly || savingEntryRef.current) {
+      return;
+    }
+    savingEntryRef.current = true;
+    setSavingEntry(true);
+    setEntryMenu(null);
+    try {
+      setError(null);
+      const clonedTitle = t(`${item.title} - 副本`, `${item.title} - Copy`);
+      const cloned = await client.cloneEntry(item.uuid, clonedTitle);
+      setEditorMode('view');
+      await refresh();
+      setSelectedUuid(cloned.uuid);
+      setDetail(cloned);
+      notify(t('已克隆条目', 'Entry cloned'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('克隆条目失败', 'Failed to clone entry'));
+    } finally {
+      savingEntryRef.current = false;
+      setSavingEntry(false);
     }
   }
 
   async function handleDeleteEntry(uuid: string, permanent: boolean) {
-    if (isReadOnly) {
+    if (isReadOnly || savingEntryRef.current) {
       return;
     }
+    savingEntryRef.current = true;
+    setSavingEntry(true);
+    setEntryMenu(null);
     try {
       await client.deleteEntry(uuid, permanent);
       setSelectedUuid(null);
@@ -1944,6 +2114,9 @@ function AppContent({
       notify(permanent ? t('已永久删除条目', 'Entry permanently deleted') : t('已移入回收站', 'Moved to Trash'));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('删除失败', 'Failed to delete entry'));
+    } finally {
+      savingEntryRef.current = false;
+      setSavingEntry(false);
     }
   }
 
@@ -2280,8 +2453,10 @@ function AppContent({
   }
 
   async function handleCreateGroup() {
-    if (isReadOnly) {
-      setAddingGroup(false);
+    if (isReadOnly || savingEntryRef.current) {
+      if (isReadOnly) {
+        setAddingGroup(false);
+      }
       return;
     }
     const name = newGroupName.trim();
@@ -2290,6 +2465,8 @@ function AppContent({
       return;
     }
     const parentUuid = nav.startsWith('group:') ? nav.slice(6) : groupRoot?.uuid ?? null;
+    savingEntryRef.current = true;
+    setSavingEntry(true);
     try {
       const created = await client.createGroup(name, parentUuid);
       setNewGroupName('');
@@ -2302,6 +2479,9 @@ function AppContent({
       notify(t(`已新建分组「${name}」`, `Created group "${name}"`));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('新建分组失败', 'Failed to create group'));
+    } finally {
+      savingEntryRef.current = false;
+      setSavingEntry(false);
     }
   }
 
@@ -2325,21 +2505,6 @@ function AppContent({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : t('合并同步失败', 'Sync failed'));
-    }
-  }
-
-  async function handleGenerateIntoForm(mode: 'password' | 'passphrase') {
-    try {
-      const res = await client.generatePassword(mode, {
-        length: settings.gen_password_length,
-        symbols: settings.gen_include_symbols,
-        words: settings.gen_passphrase_words,
-        separator: settings.gen_passphrase_separator
-      });
-      setForm((prev) => ({ ...prev, password: res.value }));
-      setShowFormPassword(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t('生成密码失败', 'Failed to generate password'));
     }
   }
 
@@ -2603,43 +2768,67 @@ function AppContent({
     );
   }
 
+  const passwordGeneratorModal = (
+    <PasswordGeneratorModal
+      open={pwGenState.open}
+      initialMode={pwGenState.initialMode}
+      defaultOptions={{
+        length: settings.gen_password_length,
+        symbols: settings.gen_include_symbols,
+        words: settings.gen_passphrase_words,
+        separator: settings.gen_passphrase_separator
+      }}
+      onClose={() => setPwGenState({ open: false })}
+      onCopy={async (val) => {
+        await handleCopy(val, t('已复制生成的密码', 'Generated password copied'), Boolean(token));
+      }}
+      onApply={pwGenState.onApply}
+    />
+  );
+
   if (showWizard) {
     return (
-      <SetupWizard
-        canDismiss={canDismissWizard}
-        initialDbPath={dbPath || defaultDbPath}
-        suggestedKdbxFiles={suggestedKdbxFiles}
-        isTauri={isTauri}
-        bioDevices={bioDevices}
-        browsers={browsers}
-        cliStatus={cliStatus}
-        onPickKdbx={async () =>
-          tauriInvoke ? tauriInvoke<string | null>('pick_kdbx_file') : null
-        }
-        onScanCloudKdbx={async () =>
-          tauriInvoke ? tauriInvoke<string[]>('discover_cloud_kdbx_files') : []
-        }
-        onSaveKdbx={async () =>
-          tauriInvoke ? tauriInvoke<string | null>('save_kdbx_file') : null
-        }
-        onPickKeyfile={async () =>
-          tauriInvoke ? tauriInvoke<string | null>('pick_keyfile') : null
-        }
-        onGenerateKeyfile={async () =>
-          tauriInvoke
-            ? tauriInvoke<string>('generate_local_keyfile', { targetPath: null })
-            : null
-        }
-        onOpenKdbx={handleWizardOpenKdbx}
-        onCreateKdbx={handleWizardCreateKdbx}
-        onToggleBrowser={(id, enabled) => handleToggleBrowser(id, enabled)}
-        onInstallCli={handleInstallCli}
-        onInstallSkill={handleInstallSkill}
-        onFinish={() => {
-          setShowWizard(false);
-          void refresh();
-        }}
-      />
+      <>
+        <SetupWizard
+          canDismiss={canDismissWizard}
+          initialDbPath={dbPath || defaultDbPath}
+          suggestedKdbxFiles={suggestedKdbxFiles}
+          isTauri={isTauri}
+          bioDevices={bioDevices}
+          browsers={browsers}
+          cliStatus={cliStatus}
+          onPickKdbx={async () =>
+            tauriInvoke ? tauriInvoke<string | null>('pick_kdbx_file') : null
+          }
+          onScanCloudKdbx={async () =>
+            tauriInvoke ? tauriInvoke<string[]>('discover_cloud_kdbx_files') : []
+          }
+          onSaveKdbx={async () =>
+            tauriInvoke ? tauriInvoke<string | null>('save_kdbx_file') : null
+          }
+          onPickKeyfile={async () =>
+            tauriInvoke ? tauriInvoke<string | null>('pick_keyfile') : null
+          }
+          onGenerateKeyfile={async () =>
+            tauriInvoke
+              ? tauriInvoke<string>('generate_local_keyfile', { targetPath: null })
+              : null
+          }
+          onOpenKdbx={handleWizardOpenKdbx}
+          onCreateKdbx={handleWizardCreateKdbx}
+          onToggleBrowser={(id, enabled) => handleToggleBrowser(id, enabled)}
+          onInstallCli={handleInstallCli}
+          onInstallSkill={handleInstallSkill}
+          onOpenPasswordGenerator={(onApply) =>
+            openPasswordGenerator({ mode: 'password', onApply })
+          }
+          onFinish={() => {
+            setShowWizard(false);
+            void refresh();
+          }}
+        />
+        {passwordGeneratorModal}
+      </>
     );
   }
 
@@ -2676,9 +2865,11 @@ function AppContent({
           )}
           <button
             type="button"
+            data-sidebar-group-uuid={node.uuid}
+            aria-expanded={hasChildren ? expanded : undefined}
             className={`nav-item group-item ${nav === `group:${node.uuid}` ? 'active' : ''}`}
             style={{ flex: 1, minWidth: 0, paddingLeft: '6px' }}
-            onClick={() => openFolder(node.uuid)}
+            onClick={() => handleSidebarFolderClick(node.uuid, hasChildren)}
           >
             <FolderIcon size={14} />
             <span className="nav-label">{node.name}</span>
@@ -2784,6 +2975,10 @@ function AppContent({
                   <div className="inline-group-add">
                     <input
                       className="input"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      disabled={savingEntry}
                       placeholder={t('分组名称', 'Group name')}
                       value={newGroupName}
                       onChange={(e) => setNewGroupName(e.target.value)}
@@ -2798,6 +2993,7 @@ function AppContent({
                     <button
                       type="button"
                       className="btn primary compact-btn"
+                      disabled={savingEntry}
                       onClick={() => void handleCreateGroup()}
                     >
                       <CheckIcon size={12} />
@@ -2811,6 +3007,15 @@ function AppContent({
 
           <div className="nav-divider" />
           <div className="nav-group">
+            <button
+              type="button"
+              className="nav-item"
+              data-open-password-generator="sidebar"
+              onClick={() => openPasswordGenerator()}
+            >
+              <WandIcon size={15} />
+              <span className="nav-label">{t('密码生成器', 'Generator')}</span>
+            </button>
             <button
               type="button"
               className={`nav-item ${nav === 'biometrics' ? 'active' : ''}`}
@@ -3068,6 +3273,7 @@ function AppContent({
               setCanDismissWizard(true);
               setShowWizard(true);
             }}
+            onOpenPasswordGenerator={() => openPasswordGenerator()}
             onCopyText={(text, label) => handleCopy(text, label, false)}
           />
         )}
@@ -3291,6 +3497,9 @@ function AppContent({
                         id="biokey-port-input"
                         className="input mono"
                         type="text"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder="/dev/cu.usbmodem1101 / COM5"
                         value={bioKeyPort}
                         onChange={(e) => setBioKeyPort(e.target.value)}
@@ -3352,6 +3561,9 @@ function AppContent({
                         className="input mono"
                         style={{ width: '88px' }}
                         type="number"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         min={0}
                         max={bioKeyInfo ? Math.max(0, bioKeyInfo.capacity - 1) : 199}
                         placeholder={t('自动', 'Auto')}
@@ -3500,6 +3712,9 @@ function AppContent({
                       id="unlock-pass"
                       className="input"
                       type={showMasterPass ? 'text' : 'password'}
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       placeholder={t('输入主密码', 'Enter master password')}
                       value={masterPass}
                       onChange={(e) => setMasterPass(e.target.value)}
@@ -3533,6 +3748,9 @@ function AppContent({
                       <input
                         id="unlock-kf"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder={t('留空则不使用', 'Leave empty if not used')}
                         value={unlockKeyfile}
                         onChange={(e) => setUnlockKeyfile(e.target.value)}
@@ -3574,16 +3792,27 @@ function AppContent({
                 </button>
               </div>
 
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => {
-                  setCanDismissWizard(Boolean(token));
-                  setShowWizard(true);
-                }}
-              >
-                {t('切换或新建数据库', 'Switch or create vault')}
-              </button>
+              <div className="pill-row">
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => {
+                    setCanDismissWizard(Boolean(token));
+                    setShowWizard(true);
+                  }}
+                >
+                  {t('切换或新建数据库', 'Switch or create vault')}
+                </button>
+                <span className="status-sep" />
+                <button
+                  type="button"
+                  className="link-btn"
+                  data-open-password-generator="unlock"
+                  onClick={() => openPasswordGenerator()}
+                >
+                  {t('密码生成器', 'Password Generator')}
+                </button>
+              </div>
             </div>
           </section>
         )}
@@ -3597,6 +3826,9 @@ function AppContent({
                   <input
                     id="vault-search-input"
                     className="search-input"
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="off"
                     aria-label={t('搜索密码条目', 'Search entries')}
                     placeholder={t('搜索', 'Search')}
                     value={query}
@@ -3621,6 +3853,21 @@ function AppContent({
                       }
                     }}
                   />
+                  {query.length > 0 && (
+                    <button
+                      type="button"
+                      className="search-clear-btn"
+                      data-search-clear="vault"
+                      aria-label={t('清空搜索', 'Clear search')}
+                      title={t('清空搜索', 'Clear search')}
+                      onClick={() => {
+                        setQuery('');
+                        document.getElementById('vault-search-input')?.focus();
+                      }}
+                    >
+                      <XIcon size={12} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="kbd-chip"
@@ -3649,6 +3896,7 @@ function AppContent({
                     className="btn primary icon-only"
                     aria-label={t('新建条目', 'New entry')}
                     title={t('新建条目', 'New entry')}
+                    disabled={savingEntry}
                     onClick={openCreateForm}
                   >
                     <PlusIcon size={15} />
@@ -3670,19 +3918,29 @@ function AppContent({
                 </div>
               )}
 
-              <div className="entry-scroll">
-                {currentChildFolders.length === 0 && visibleEntries.length === 0 ? (
+              <div
+                className="entry-scroll"
+                onScroll={() => {
+                  if (entryMenu) {
+                    setEntryMenu(null);
+                  }
+                }}
+              >
+                {(isSearching
+                  ? matchedFolders.length === 0 && visibleEntries.length === 0
+                  : currentChildFolders.length === 0 && visibleEntries.length === 0) ? (
                   <div className="empty-list">
                     <KeyIcon size={24} className="muted-ico" />
                     <span>
                       {isSearching
-                        ? t('没有匹配结果', 'No matching entries')
+                        ? t('没有匹配结果', 'No matching results')
                         : t('当前文件夹为空', 'This folder is empty')}
                     </span>
                     {nav !== 'trash' && !isReadOnly && !isSearching && (
                       <button
                         type="button"
                         className="btn primary compact-btn"
+                        disabled={savingEntry}
                         onClick={openCreateForm}
                       >
                         <PlusIcon size={13} />
@@ -3692,28 +3950,71 @@ function AppContent({
                   </div>
                 ) : (
                   <>
-                    {currentChildFolders.map((folder) => {
-                      const subFolders = folder.children.filter((c) => !c.is_recycle_bin).length;
-                      return (
-                        <button
-                          key={folder.uuid}
-                          type="button"
-                          className="entry-item"
-                          onClick={() => openFolder(folder.uuid)}
-                        >
-                          <span className="folder-avatar">
-                            <FolderIcon size={15} />
-                          </span>
-                          <span className="entry-text">
-                            <span className="entry-title">{folder.name}</span>
-                          </span>
-                          <span className="nav-count">{folder.entry_count + subFolders}</span>
-                          <ChevronRightIcon size={13} className="muted-ico" />
-                        </button>
-                      );
-                    })}
+                    {isSearching && matchedFolders.length > 0 && (
+                      <>
+                        <div className="list-section-head">
+                          <span>{t('文件夹', 'Folders')}</span>
+                          <span className="nav-count">{matchedFolders.length}</span>
+                        </div>
+                        {matchedFolders.map((folder) => (
+                          <button
+                            key={folder.uuid}
+                            type="button"
+                            data-search-folder-uuid={folder.uuid}
+                            className="entry-item"
+                            onClick={() => {
+                              setQuery('');
+                              openFolder(folder.uuid);
+                            }}
+                          >
+                            <span className="folder-avatar">
+                              <FolderIcon size={15} />
+                            </span>
+                            <span className="entry-text">
+                              <span className="entry-title">{folder.name}</span>
+                              {folder.path !== folder.name && (
+                                <span className="entry-sub">{folder.path}</span>
+                              )}
+                            </span>
+                            <span className="dot-tag comp-folder">{t('文件夹', 'Folder')}</span>
+                            <span className="nav-count">
+                              {folder.entryCount + folder.folderCount}
+                            </span>
+                            <ChevronRightIcon size={13} className="muted-ico" />
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {!isSearching &&
+                      currentChildFolders.map((folder) => {
+                        const subFolders = folder.children.filter((c) => !c.is_recycle_bin).length;
+                        return (
+                          <button
+                            key={folder.uuid}
+                            type="button"
+                            className="entry-item"
+                            onClick={() => openFolder(folder.uuid)}
+                          >
+                            <span className="folder-avatar">
+                              <FolderIcon size={15} />
+                            </span>
+                            <span className="entry-text">
+                              <span className="entry-title">{folder.name}</span>
+                            </span>
+                            <span className="nav-count">{folder.entry_count + subFolders}</span>
+                            <ChevronRightIcon size={13} className="muted-ico" />
+                          </button>
+                        );
+                      })}
+                    {isSearching && visibleEntries.length > 0 && (
+                      <div className="list-section-head">
+                        <span>{t('条目', 'Items')}</span>
+                        <span className="nav-count">{visibleEntries.length}</span>
+                      </div>
+                    )}
                     {visibleEntries.map((item) => {
                       const isAi = item.ai_policy.allow_run || item.ai_policy.allow_proxy;
+                      const primaryUrl = getEntryUrls(item)[0] ?? '';
                       return (
                         <button
                           key={item.uuid}
@@ -3721,8 +4022,23 @@ function AppContent({
                           data-entry-uuid={item.uuid}
                           className={`entry-item ${selectedUuid === item.uuid && editorMode === 'view' ? 'selected' : ''}`}
                           onClick={() => {
+                            setEntryMenu(null);
                             setSelectedUuid(item.uuid);
                             setEditorMode('view');
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setSelectedUuid(item.uuid);
+                            setEditorMode('view');
+                            const pos = clampContextMenuPosition(
+                              e.clientX,
+                              e.clientY,
+                              214,
+                              260,
+                              window.innerWidth,
+                              window.innerHeight
+                            );
+                            setEntryMenu({ item, left: pos.left, top: pos.top });
                           }}
                         >
                           <span className={`avatar ${isAi ? 'comp-agent' : 'comp-daily'}`}>
@@ -3731,7 +4047,7 @@ function AppContent({
                           <span className="entry-text">
                             <span className="entry-title">{item.title}</span>
                             <span className="entry-sub">
-                              {item.username || item.url || formatGroupPath(item.group_path)}
+                              {item.username || primaryUrl || formatGroupPath(item.group_path)}
                             </span>
                             {isSearching && item.group_path && (
                               <span className="entry-sub">{formatGroupPath(item.group_path)}</span>
@@ -3776,6 +4092,7 @@ function AppContent({
                       <button
                         type="button"
                         className="btn ghost"
+                        disabled={savingEntry}
                         onClick={() => setEditorMode('view')}
                       >
                         {t('取消', 'Cancel')}
@@ -3783,15 +4100,17 @@ function AppContent({
                       <button
                         type="button"
                         className="btn primary"
+                        disabled={savingEntry}
+                        data-save-entry-btn="true"
                         onClick={() => void handleSaveEntry()}
                       >
                         <CheckIcon size={14} />
-                        <span>{t('保存', 'Save')}</span>
+                        <span>{savingEntry ? t('保存中…', 'Saving…') : t('保存', 'Save')}</span>
                       </button>
                     </div>
                   </div>
 
-                  <div className="form-grid">
+                  <fieldset disabled={savingEntry} className="editor-fieldset">
                     <div className="two-col">
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-title">
@@ -3800,6 +4119,9 @@ function AppContent({
                         <input
                           id="ed-title"
                           className="input"
+                          spellCheck={false}
+                          autoCorrect="off"
+                          autoCapitalize="off"
                           placeholder={t('例如 GitHub / OpenAI', 'e.g. GitHub / OpenAI')}
                           value={form.title}
                           onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
@@ -3835,6 +4157,9 @@ function AppContent({
                       <input
                         id="ed-user"
                         className="input"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={form.username}
                         onChange={(e) => setForm((f) => ({ ...f, username: e.target.value }))}
                       />
@@ -3849,6 +4174,9 @@ function AppContent({
                           id="ed-pass"
                           className="input mono"
                           type={showFormPassword ? 'text' : 'password'}
+                          spellCheck={false}
+                          autoCorrect="off"
+                          autoCapitalize="off"
                           value={form.password}
                           onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
                         />
@@ -3867,33 +4195,84 @@ function AppContent({
                         <button
                           type="button"
                           className="btn ghost compact-btn"
-                          onClick={() => void handleGenerateIntoForm('password')}
+                          data-open-password-generator="entry-password"
+                          onClick={() =>
+                            openPasswordGenerator({
+                              mode: 'password',
+                              onApply: (pw) => {
+                                setForm((prev) => ({ ...prev, password: pw }));
+                                setShowFormPassword(true);
+                              }
+                            })
+                          }
                         >
-                          {t('随机密码', 'Random')}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn ghost compact-btn"
-                          onClick={() => void handleGenerateIntoForm('passphrase')}
-                        >
-                          {t('词组', 'Passphrase')}
+                          <WandIcon size={13} />
+                          <span>{t('随机密码', 'Generate')}</span>
                         </button>
                       </div>
                     </div>
 
-                    <div className="two-col">
-                      <div className="field-group">
+                    <div className="field-group">
+                      <div className="section-head">
                         <label className="field-label" htmlFor="ed-url">
-                          {t('网址', 'URL')}
+                          {t('网址', 'URLs')}
                         </label>
-                        <input
-                          id="ed-url"
-                          className="input mono"
-                          placeholder="https://example.com"
-                          value={form.url}
-                          onChange={(e) => setForm((f) => ({ ...f, url: e.target.value }))}
-                        />
+                        <button
+                          type="button"
+                          className="btn ghost compact-btn"
+                          data-add-url-btn="true"
+                          onClick={() =>
+                            setForm((f) => ({ ...f, urls: [...f.urls, ''] }))
+                          }
+                        >
+                          <PlusIcon size={12} />
+                          <span>{t('添加网址', 'Add URL')}</span>
+                        </button>
                       </div>
+                      <div className="url-editor-list">
+                        {form.urls.map((u, idx) => (
+                          <div key={idx} className="input-row">
+                            <input
+                              id={idx === 0 ? 'ed-url' : `ed-url-${idx}`}
+                              className="input mono"
+                              spellCheck={false}
+                              autoCorrect="off"
+                              autoCapitalize="off"
+                              placeholder={
+                                idx === 0
+                                  ? 'https://example.com'
+                                  : `https://mirror-${idx}.example.com`
+                              }
+                              value={u}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setForm((f) => ({
+                                  ...f,
+                                  urls: f.urls.map((item, i) => (i === idx ? val : item))
+                                }));
+                              }}
+                            />
+                            {form.urls.length > 1 && (
+                              <button
+                                type="button"
+                                className="btn ghost icon-only"
+                                aria-label={t('移除此网址', 'Remove URL')}
+                                onClick={() =>
+                                  setForm((f) => {
+                                    const next = f.urls.filter((_, i) => i !== idx);
+                                    return { ...f, urls: next.length > 0 ? next : [''] };
+                                  })
+                                }
+                              >
+                                <XIcon size={13} />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="two-col">
                       <div className="field-group">
                         <label className="field-label" htmlFor="ed-totp">
                           {t('动态验证码', 'Authenticator TOTP')}
@@ -3901,24 +4280,29 @@ function AppContent({
                         <input
                           id="ed-totp"
                           className="input mono"
+                          spellCheck={false}
+                          autoCorrect="off"
+                          autoCapitalize="off"
                           placeholder={t('密钥', 'Secret key')}
                           value={form.totpSecret}
                           onChange={(e) => setForm((f) => ({ ...f, totpSecret: e.target.value }))}
                         />
                       </div>
-                    </div>
-
-                    <div className="field-group">
-                      <label className="field-label" htmlFor="ed-tags">
-                        {t('标签', 'Tags')}
-                      </label>
-                      <input
-                        id="ed-tags"
-                        className="input"
-                        placeholder={t('逗号分隔', 'Comma-separated')}
-                        value={form.tagsText}
-                        onChange={(e) => setForm((f) => ({ ...f, tagsText: e.target.value }))}
-                      />
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="ed-tags">
+                          {t('标签', 'Tags')}
+                        </label>
+                        <input
+                          id="ed-tags"
+                          className="input"
+                          spellCheck={false}
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          placeholder={t('逗号分隔', 'Comma-separated')}
+                          value={form.tagsText}
+                          onChange={(e) => setForm((f) => ({ ...f, tagsText: e.target.value }))}
+                        />
+                      </div>
                     </div>
 
                     <div className="field-group">
@@ -3928,6 +4312,9 @@ function AppContent({
                       <textarea
                         id="ed-notes"
                         className="input area"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={form.notes}
                         onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))}
                       />
@@ -3992,6 +4379,9 @@ function AppContent({
                             <input
                               id="ed-hosts"
                               className="input mono"
+                              spellCheck={false}
+                              autoCorrect="off"
+                              autoCapitalize="off"
                               placeholder="api.openai.com, api.github.com"
                               value={form.allowedHostsText}
                               onChange={(e) =>
@@ -4006,6 +4396,9 @@ function AppContent({
                             <input
                               id="ed-header"
                               className="input mono"
+                              spellCheck={false}
+                              autoCorrect="off"
+                              autoCapitalize="off"
                               placeholder="Authorization: Bearer {{secret}}"
                               value={form.injectHeader}
                               onChange={(e) =>
@@ -4050,6 +4443,9 @@ function AppContent({
                       <textarea
                         id="ed-ssh"
                         className="input area mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder={
                           editorMode === 'edit' && detail?.ssh_private_key_present
                             ? t('留空保留现有 SSH 私钥', 'Leave empty to keep existing SSH private key')
@@ -4059,7 +4455,7 @@ function AppContent({
                         onChange={(e) => setForm((f) => ({ ...f, sshPrivateKey: e.target.value }))}
                       />
                     </div>
-                  </div>
+                  </fieldset>
                 </div>
               ) : !detail ? (
                 <div className="empty-detail">
@@ -4114,6 +4510,7 @@ function AppContent({
                           <button
                             type="button"
                             className="btn ghost"
+                            disabled={savingEntry}
                             title={`${t('编辑', 'Edit')} (${formatShortcutDisplay('CommandOrControl+E')})`}
                             onClick={() => {
                               setForm(formFromDetail(detail));
@@ -4126,6 +4523,7 @@ function AppContent({
                           <button
                             type="button"
                             className="btn danger-ghost icon-only"
+                            disabled={savingEntry}
                             aria-label={
                               nav === 'trash'
                                 ? t('永久删除条目', 'Delete permanently')
@@ -4219,18 +4617,45 @@ function AppContent({
                       </div>
                     )}
 
-                    {detail.url && (
+                    {getEntryUrls(detail).length > 0 && (
                       <div className="field-row">
                         <span className="kv-k">{t('网址', 'URL')}</span>
-                        <span className="field-val mono">{detail.url}</span>
-                        <button
-                          type="button"
-                          className="btn ghost compact-btn"
-                          title={`${t('复制网址', 'Copy URL')} (${formatShortcutDisplay('CommandOrControl+U')})`}
-                          onClick={() => void handleCopy(detail.url, t('已复制网址', 'URL copied'))}
-                        >
-                          <CopyIcon size={13} />
-                        </button>
+                        <div className="url-detail-list">
+                          {getEntryUrls(detail).map((entryUrl, idx) => (
+                            <div key={`${entryUrl}-${idx}`} className="url-detail-item">
+                              <span className="field-val mono">{entryUrl}</span>
+                              <div className="pill-row">
+                                <button
+                                  type="button"
+                                  className="btn ghost compact-btn"
+                                  aria-label={t('打开网址', 'Open URL')}
+                                  title={
+                                    idx === 0
+                                      ? `${t('打开网址', 'Open URL')} (${formatShortcutDisplay('CommandOrControl+Shift+U')})`
+                                      : t('打开网址', 'Open URL')
+                                  }
+                                  onClick={() => void handleOpenEntryUrl(entryUrl)}
+                                >
+                                  <ExternalLinkIcon size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn ghost compact-btn"
+                                  aria-label={t('复制网址', 'Copy URL')}
+                                  title={
+                                    idx === 0
+                                      ? `${t('复制网址', 'Copy URL')} (${formatShortcutDisplay('CommandOrControl+U')})`
+                                      : t('复制网址', 'Copy URL')
+                                  }
+                                  onClick={() => void handleCopy(entryUrl, t('已复制网址', 'URL copied'))}
+                                >
+                                  <CopyIcon size={13} />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <span />
                       </div>
                     )}
 
@@ -4738,21 +5163,26 @@ function AppContent({
                 </div>
                 <div className="field-row">
                   <span className="kv-k">{t('网址', 'URL')}</span>
-                  <span className="field-val mono">{selectedHistory.url || '—'}</span>
-                  {selectedHistory.url ? (
-                    <button
-                      type="button"
-                      className="btn ghost compact-btn"
-                      aria-label={t('复制网址', 'Copy URL')}
-                      onClick={() =>
-                        void handleCopy(selectedHistory.url, t('已复制网址', 'URL copied'))
-                      }
-                    >
-                      <CopyIcon size={13} />
-                    </button>
+                  {getEntryUrls(selectedHistory).length > 0 ? (
+                    <div className="url-detail-list">
+                      {getEntryUrls(selectedHistory).map((snapUrl, idx) => (
+                        <div key={`${snapUrl}-${idx}`} className="url-detail-item">
+                          <span className="field-val mono">{snapUrl}</span>
+                          <button
+                            type="button"
+                            className="btn ghost compact-btn"
+                            aria-label={t('复制网址', 'Copy URL')}
+                            onClick={() => void handleCopy(snapUrl, t('已复制网址', 'URL copied'))}
+                          >
+                            <CopyIcon size={13} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   ) : (
-                    <span />
+                    <span className="field-val mono">—</span>
                   )}
+                  <span />
                 </div>
                 <div className="field-row">
                   <span className="kv-k">{t('标签', 'Tags')}</span>
@@ -5147,7 +5577,11 @@ function AppContent({
             <div className="search-wrap lg">
               <SearchIcon size={15} className="search-ico" />
               <input
+                id="quick-pick-search-input"
                 className="search-input"
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
                 autoFocus
                 placeholder={t('搜索并按 Enter 复制密码…', 'Search and press Enter to copy password…')}
                 value={quickPickQuery}
@@ -5158,38 +5592,252 @@ function AppContent({
                   }
                 }}
               />
+              {quickPickQuery.length > 0 && (
+                <button
+                  type="button"
+                  className="search-clear-btn"
+                  data-search-clear="quick-pick"
+                  aria-label={t('清空搜索', 'Clear search')}
+                  onClick={() => {
+                    setQuickPickQuery('');
+                    document.getElementById('quick-pick-search-input')?.focus();
+                  }}
+                >
+                  <XIcon size={12} />
+                </button>
+              )}
             </div>
             <div className="card-list">
-              {quickPickResults.length === 0 ? (
-                <div className="empty-box">{t('未找到匹配的密码条目', 'No matching entries found')}</div>
+              {quickPickFolders.length === 0 && quickPickResults.length === 0 ? (
+                <div className="empty-box">{t('未找到匹配结果', 'No matching results found')}</div>
               ) : (
-                quickPickResults.map((item) => (
-                  <button
-                    key={item.uuid}
-                    type="button"
-                    className="entry-item"
-                    onClick={() => void handleQuickPickSelect(item)}
-                  >
-                    <span className="avatar comp-daily">
-                      {(item.title[0] ?? 'K').toUpperCase()}
-                    </span>
-                    <span className="entry-text">
-                      <span className="entry-title">{item.title}</span>
-                      <span className="entry-sub">
-                        {item.username || item.url || formatGroupPath(item.group_path)}
-                      </span>
-                      {item.match_snippet && (
-                        <span className="entry-snippet">{item.match_snippet}</span>
+                <>
+                  {quickPickFolders.length > 0 && (
+                    <>
+                      <div className="list-section-head">
+                        <span>{t('文件夹', 'Folders')}</span>
+                        <span className="nav-count">{quickPickFolders.length}</span>
+                      </div>
+                      {quickPickFolders.map((folder) => (
+                        <button
+                          key={folder.uuid}
+                          type="button"
+                          className="entry-item"
+                          onClick={() => {
+                            setQuickPickOpen(false);
+                            setQuery('');
+                            openFolder(folder.uuid);
+                          }}
+                        >
+                          <span className="folder-avatar">
+                            <FolderIcon size={15} />
+                          </span>
+                          <span className="entry-text">
+                            <span className="entry-title">{folder.name}</span>
+                            {folder.path !== folder.name && (
+                              <span className="entry-sub">{folder.path}</span>
+                            )}
+                          </span>
+                          <span className="dot-tag comp-folder">{t('文件夹', 'Folder')}</span>
+                          <ChevronRightIcon size={13} className="muted-ico" />
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  {quickPickResults.length > 0 && (
+                    <>
+                      {quickPickFolders.length > 0 && (
+                        <div className="list-section-head">
+                          <span>{t('条目', 'Items')}</span>
+                          <span className="nav-count">{quickPickResults.length}</span>
+                        </div>
                       )}
-                    </span>
-                    <CopyIcon size={14} />
-                  </button>
-                ))
+                      {quickPickResults.map((item) => (
+                        <button
+                          key={item.uuid}
+                          type="button"
+                          className="entry-item"
+                          onClick={() => void handleQuickPickSelect(item)}
+                        >
+                          <span className="avatar comp-daily">
+                            {(item.title[0] ?? 'K').toUpperCase()}
+                          </span>
+                          <span className="entry-text">
+                            <span className="entry-title">{item.title}</span>
+                            <span className="entry-sub">
+                              {item.username || getEntryUrls(item)[0] || formatGroupPath(item.group_path)}
+                            </span>
+                            {item.match_snippet && (
+                              <span className="entry-snippet">{item.match_snippet}</span>
+                            )}
+                          </span>
+                          <CopyIcon size={14} />
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </>
               )}
             </div>
           </div>
         </div>
       )}
+
+      {entryMenu && (
+        <div
+          ref={entryMenuRef}
+          className="context-menu"
+          role="menu"
+          aria-label={t('条目操作', 'Entry actions')}
+          data-entry-context-menu={entryMenu.item.uuid}
+          style={{ left: `${entryMenu.left}px`, top: `${entryMenu.top}px` }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="context-menu-item"
+            onClick={() => {
+              const targetUuid = entryMenu.item.uuid;
+              setEntryMenu(null);
+              void client
+                .getEntry(targetUuid)
+                .then((d) =>
+                  d.password
+                    ? handleCopy(d.password, t('已复制密码', 'Password copied'), true)
+                    : notify(t('该条目没有密码', 'Entry has no password'))
+                )
+                .catch(() => null);
+            }}
+          >
+            <span>{t('复制密码', 'Copy Password')}</span>
+            <span className="context-menu-shortcut mono">
+              {formatShortcutDisplay('CommandOrControl+C')}
+            </span>
+          </button>
+          {entryMenu.item.username && (
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const username = entryMenu.item.username;
+                setEntryMenu(null);
+                void handleCopy(username, t('已复制账号', 'Username copied'));
+              }}
+            >
+              <span>{t('复制账号', 'Copy Username')}</span>
+              <span className="context-menu-shortcut mono">
+                {formatShortcutDisplay('CommandOrControl+B')}
+              </span>
+            </button>
+          )}
+          {entryMenu.item.has_totp && (
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const targetUuid = entryMenu.item.uuid;
+                setEntryMenu(null);
+                void client
+                  .getEntryTotp(targetUuid)
+                  .then((res) =>
+                    handleCopy(res.code, t('已复制 2FA 验证码', '2FA code copied'), true)
+                  )
+                  .catch(() => null);
+              }}
+            >
+              <span>{t('复制验证码', 'Copy TOTP')}</span>
+              <span className="context-menu-shortcut mono">
+                {formatShortcutDisplay('CommandOrControl+T')}
+              </span>
+            </button>
+          )}
+          {getEntryUrls(entryMenu.item).length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const firstUrl = getEntryUrls(entryMenu.item)[0] ?? '';
+                setEntryMenu(null);
+                if (firstUrl) {
+                  void handleCopy(firstUrl, t('已复制网址', 'URL copied'));
+                }
+              }}
+            >
+              <span>{t('复制网址', 'Copy URL')}</span>
+              <span className="context-menu-shortcut mono">
+                {formatShortcutDisplay('CommandOrControl+U')}
+              </span>
+            </button>
+          )}
+          {!isReadOnly && (
+            <>
+              <div className="context-menu-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                disabled={savingEntry}
+                onClick={() => {
+                  const targetUuid = entryMenu.item.uuid;
+                  setEntryMenu(null);
+                  void client
+                    .getEntry(targetUuid)
+                    .then((d) => {
+                      setSelectedUuid(d.uuid);
+                      setDetail(d);
+                      setForm(formFromDetail(d));
+                      setShowFormPassword(false);
+                      setEditorMode('edit');
+                    })
+                    .catch(() => null);
+                }}
+              >
+                <span>{t('编辑', 'Edit')}</span>
+                <span className="context-menu-shortcut mono">
+                  {formatShortcutDisplay('CommandOrControl+E')}
+                </span>
+              </button>
+              {!entryMenu.item.in_recycle_bin && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="context-menu-item"
+                  data-context-action="clone"
+                  disabled={savingEntry}
+                  onClick={() => void handleCloneEntry(entryMenu.item)}
+                >
+                  <span>{t('克隆', 'Clone')}</span>
+                  <span className="context-menu-shortcut mono">
+                    {formatShortcutDisplay('CommandOrControl+D')}
+                  </span>
+                </button>
+              )}
+              <div className="context-menu-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item danger"
+                disabled={savingEntry}
+                onClick={() =>
+                  void handleDeleteEntry(entryMenu.item.uuid, entryMenu.item.in_recycle_bin)
+                }
+              >
+                <span>
+                  {entryMenu.item.in_recycle_bin
+                    ? t('永久删除', 'Delete Permanently')
+                    : t('移入回收站', 'Move to Trash')}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {passwordGeneratorModal}
 
     </div>
 

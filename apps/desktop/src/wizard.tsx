@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BrowserIntegrationStatus,
   CliAndSkillStatus,
@@ -14,7 +14,8 @@ import {
   FolderIcon,
   GlobeIcon,
   KeyIcon,
-  ShieldIcon
+  ShieldIcon,
+  WandIcon
 } from './icons';
 
 export interface WizardProps {
@@ -40,6 +41,7 @@ export interface WizardProps {
   onToggleBrowser: (browserId: string, enabled: boolean) => Promise<void>;
   onInstallCli: () => Promise<void>;
   onInstallSkill: () => Promise<void>;
+  onOpenPasswordGenerator?: (onApply: (pw: string) => void) => void;
   onFinish: () => void;
 }
 
@@ -88,6 +90,7 @@ export function SetupWizard({
   onToggleBrowser,
   onInstallCli,
   onInstallSkill,
+  onOpenPasswordGenerator,
   onFinish
 }: WizardProps) {
   const { t } = useI18n();
@@ -104,6 +107,7 @@ export function SetupWizard({
   const [confirmPass, setConfirmPass] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [stepErr, setStepErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -140,11 +144,15 @@ export function SetupWizard({
   const strength = measureStrength(masterPass, t);
 
   async function handleStep1Submit() {
+    if (busyRef.current) {
+      return;
+    }
     setStepErr(null);
     if (!dbPath.trim()) {
       setStepErr(t('请选择或输入数据库文件路径', 'Choose or enter a database file path'));
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     try {
       if (mode === 'open') {
@@ -168,6 +176,7 @@ export function SetupWizard({
         typeof err === 'string' ? err : err instanceof Error ? err.message : t('操作失败', 'Operation failed')
       );
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -275,6 +284,9 @@ export function SetupWizard({
                 <input
                   id="wiz-db"
                   className="input mono"
+                  spellCheck={false}
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   placeholder="~/WirePass.kdbx"
                   value={dbPath}
                   onChange={(e) => setDbPath(e.target.value)}
@@ -319,6 +331,9 @@ export function SetupWizard({
                 <input
                   id="wiz-kf"
                   className="input mono"
+                  spellCheck={false}
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   placeholder={t('留空则不使用', 'Optional')}
                   value={keyfilePath}
                   onChange={(e) => setKeyfilePath(e.target.value)}
@@ -363,6 +378,9 @@ export function SetupWizard({
                   <input
                     id="wiz-name"
                     className="input"
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="off"
                     value={dbName}
                     onChange={(e) => setDbName(e.target.value)}
                   />
@@ -377,6 +395,9 @@ export function SetupWizard({
                       id="wiz-pw"
                       className="input"
                       type={showPass ? 'text' : 'password'}
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       placeholder={t('至少 8 位字符', 'At least 8 characters')}
                       value={masterPass}
                       onChange={(e) => setMasterPass(e.target.value)}
@@ -389,6 +410,23 @@ export function SetupWizard({
                     >
                       {showPass ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
                     </button>
+                    {onOpenPasswordGenerator && (
+                      <button
+                        type="button"
+                        className="btn ghost compact-btn"
+                        aria-label={t('打开密码生成器', 'Open password generator')}
+                        onClick={() =>
+                          onOpenPasswordGenerator((pw) => {
+                            setMasterPass(pw);
+                            setConfirmPass(pw);
+                            setShowPass(true);
+                          })
+                        }
+                      >
+                        <WandIcon size={13} />
+                        <span>{t('生成', 'Generate')}</span>
+                      </button>
+                    )}
                   </div>
                   {masterPass && (
                     <div className="strength-row">
@@ -413,6 +451,9 @@ export function SetupWizard({
                     id="wiz-pw2"
                     className="input"
                     type={showPass ? 'text' : 'password'}
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="off"
                     placeholder={t('再次输入主密码', 'Re-enter master password')}
                     value={confirmPass}
                     onChange={(e) => setConfirmPass(e.target.value)}

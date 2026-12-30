@@ -276,3 +276,26 @@ export function RotateCcwIcon({ size = 14, className }: IconProps) {
     </svg>
   );
 }
+
+export function ExternalLinkIcon({ size = 13, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+      <polyline points="15 3 21 3 21 9" />
+      <line x1="10" y1="14" x2="21" y2="3" />
+    </svg>
+  );
+}
+
+export function WandIcon({ size = 14, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="m15 4-1 1 5 5 1-1a2.83 2.83 0 1 0-4-4Z" />
+      <path d="m14 5-9.5 9.5a2.12 2.12 0 1 0 3 3L17 8" />
+      <path d="M6 4v4" />
+      <path d="M4 6h4" />
+      <path d="M18 15v4" />
+      <path d="M16 17h4" />
+    </svg>
+  );
+}

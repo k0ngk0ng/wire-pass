@@ -54,6 +54,7 @@ fn kdbx_unlock_quick_unlock_and_browser_circuit_breaker() {
             username: Some("jason".to_string()),
             password: Some("gh-secret-999".to_string()),
             url: Some("https://github.com/login".to_string()),
+            urls: None,
             notes: None,
             tags: Some(vec!["dev".to_string()]),
             totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
@@ -136,6 +137,7 @@ fn cli_broker_enforces_ai_policy_redacts_leaks_and_pins_proxy_host() {
             username: Some("me".to_string()),
             password: Some("bank-secret-123".to_string()),
             url: Some("https://bank.example".to_string()),
+            urls: None,
             notes: None,
             tags: None,
             totp_secret: None,
@@ -153,6 +155,7 @@ fn cli_broker_enforces_ai_policy_redacts_leaks_and_pins_proxy_host() {
             username: None,
             password: Some("sk-secret-token-7777".to_string()),
             url: Some("https://api.openai.com".to_string()),
+            urls: None,
             notes: None,
             tags: None,
             totp_secret: None,
@@ -239,6 +242,7 @@ fn ssh_agent_signs_keys_from_kdbx_entries() {
             username: None,
             password: None,
             url: None,
+            urls: None,
             notes: None,
             tags: None,
             totp_secret: None,
@@ -287,6 +291,7 @@ fn read_only_mode_and_noop_merge_never_modify_disk_or_create_backup() {
             username: None,
             password: None,
             url: None,
+            urls: None,
             notes: None,
             tags: None,
             totp_secret: None,
@@ -565,6 +570,7 @@ fn attachments_and_full_history_inspect_and_restore_respect_read_only() {
             username: Some("admin".to_string()),
             password: Some("pw-v1".to_string()),
             url: Some("https://ops.example".to_string()),
+            urls: None,
             notes: Some("initial server notes".to_string()),
             tags: Some(vec!["prod".to_string(), "tls".to_string()]),
             totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
@@ -601,6 +607,7 @@ fn attachments_and_full_history_inspect_and_restore_respect_read_only() {
                 username: Some("admin2".to_string()),
                 password: Some("pw-v2".to_string()),
                 url: Some("https://ops2.example".to_string()),
+                urls: None,
                 notes: Some("updated notes v2".to_string()),
                 tags: Some(vec!["staging".to_string()]),
                 totp_secret: None,
@@ -845,4 +852,83 @@ fn scheduled_backup_does_not_fire_on_startup_or_while_locked() {
     daemon.check_scheduled_backup();
     assert!(daemon.backup_status().last_report.is_none());
     assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn multi_url_and_entry_clone_preserve_fields_attachments_and_respect_read_only() {
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let mut custom = std::collections::BTreeMap::new();
+    custom.insert("Region".to_string(), "us-east-1".to_string());
+    let created = daemon
+        .create_entry(EntryMutationInput {
+            group_uuid: None,
+            group_name: Some("Web".to_string()),
+            title: "Multi Site".to_string(),
+            username: Some("jason".to_string()),
+            password: Some("multi-url-pass".to_string()),
+            url: None,
+            urls: Some(vec![
+                "https://a.example.com".to_string(),
+                "https://b.example.com".to_string(),
+                "https://c.example.com/login".to_string(),
+            ]),
+            notes: Some("shared credentials".to_string()),
+            tags: Some(vec!["sso".to_string()]),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            ssh_private_key: None,
+            custom_fields: Some(custom),
+            ai_policy: None,
+        })
+        .unwrap();
+    assert_eq!(created.url, "https://a.example.com");
+    assert_eq!(
+        created.urls,
+        vec![
+            "https://a.example.com".to_string(),
+            "https://b.example.com".to_string(),
+            "https://c.example.com/login".to_string(),
+        ]
+    );
+    assert!(!created.custom_fields.contains_key("KP2A_URL_1"));
+
+    let _ = daemon
+        .put_entry_attachment(
+            created.uuid,
+            "key.txt".to_string(),
+            b"ATTACH-CLONE".to_vec(),
+        )
+        .unwrap();
+
+    let cloned = daemon
+        .clone_entry(created.uuid, Some("Multi Site - Copy".to_string()))
+        .unwrap();
+    assert_ne!(cloned.uuid, created.uuid);
+    assert_eq!(cloned.group_uuid, created.group_uuid);
+    assert_eq!(cloned.title, "Multi Site - Copy");
+    assert_eq!(cloned.username, "jason");
+    assert_eq!(cloned.password, "multi-url-pass");
+    assert_eq!(cloned.urls, created.urls);
+    assert_eq!(cloned.notes, "shared credentials");
+    assert_eq!(cloned.tags, vec!["sso".to_string()]);
+    assert_eq!(cloned.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+    assert_eq!(
+        cloned.custom_fields.get("Region").map(String::as_str),
+        Some("us-east-1")
+    );
+    assert_eq!(cloned.attachments.len(), 1);
+    assert_eq!(cloned.attachments[0].name, "key.txt");
+    assert!(cloned.history.is_empty());
+
+    let att = daemon.get_entry_attachment(cloned.uuid, "key.txt").unwrap();
+    assert_eq!(att.data, b"ATTACH-CLONE");
+
+    daemon.lock("test");
+    daemon
+        .unlock_with_options(Some("Master-Kdbx-2026!"), None, false, true)
+        .unwrap();
+    assert!(daemon.clone_entry(created.uuid, None).is_err());
 }

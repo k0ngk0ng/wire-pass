@@ -475,15 +475,24 @@ fn ffi_autofill_matches_urls_bare_domains_android_packages_and_emits_live_totp()
             "title": "Example Bank",
             "username": "alice",
             "password": "bank-password",
-            "url": "https://bank.example.org"
+            "urls": ["https://bank.example.org", "https://pay.bank.example.org", "androidapp://org.example.bank"]
         })
         .to_string(),
     )
     .unwrap();
-    assert_eq!(
-        consume(wire_pass_session_save_entry(other.as_ptr()))["ok"],
-        true
-    );
+    let other_saved = consume(wire_pass_session_save_entry(other.as_ptr()));
+    assert_eq!(other_saved["ok"], true);
+    let other_urls = other_saved["data"]["urls"].as_array().unwrap();
+    assert_eq!(other_urls.len(), 3);
+
+    for bank_q in ["pay.bank.example.org", "org.example.bank"] {
+        let c_bq = CString::new(bank_q).unwrap();
+        let bres = consume(wire_pass_session_find_by_origin(c_bq.as_ptr()));
+        assert_eq!(bres["ok"], true, "bank_q={bank_q}");
+        let bitems = bres["data"].as_array().unwrap();
+        assert_eq!(bitems.len(), 1, "expected 1 match for bank_q={bank_q}");
+        assert_eq!(bitems[0]["title"], "Example Bank");
+    }
 
     for query in [
         "https://github.com/session",

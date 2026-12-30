@@ -81,6 +81,7 @@ export interface EntrySummaryDto {
   title: string;
   username: string;
   url: string;
+  urls?: string[];
   tags: string[];
   has_totp: boolean;
   has_ssh_key: boolean;
@@ -100,6 +101,7 @@ export interface HistoryItemDto {
   username: string;
   password: string;
   url: string;
+  urls?: string[];
   notes: string;
   tags: string[];
   totp_secret: string | null;
@@ -119,6 +121,7 @@ export interface EntryDetailDto {
   username: string;
   password: string;
   url: string;
+  urls?: string[];
   notes: string;
   tags: string[];
   totp_secret: string | null;
@@ -143,6 +146,7 @@ export interface EntryMutationInput {
   username?: string | null;
   password?: string | null;
   url?: string | null;
+  urls?: string[] | null;
   notes?: string | null;
   tags?: string[] | null;
   totp_secret?: string | null;
@@ -628,6 +632,13 @@ export class DaemonClient {
     return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}`, {
       method: 'PUT',
       body: JSON.stringify(input)
+    });
+  }
+
+  cloneEntry(uuid: string, title?: string): Promise<EntryDetailDto> {
+    return this.request<EntryDetailDto>(`/v1/entries/${encodeURIComponent(uuid)}/clone`, {
+      method: 'POST',
+      body: JSON.stringify({ title: title ?? null })
     });
   }
 

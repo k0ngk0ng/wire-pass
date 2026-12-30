@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 final class VaultStore: ObservableObject {
     @Published var databases: [SavedDatabase] = []
     @Published var activeDatabase: SavedDatabase?
+    @Published var allGroups: [KdbxGroupInfo] = []
     @Published var isReadOnly = false
     @Published var navPath: [VaultRoute] = []
     @Published var revision = 0
@@ -405,6 +406,7 @@ final class VaultStore: ObservableObject {
                 try? keyStore.saveQuickUnlockKey(keyB64, databaseId: created.id)
             }
             activeDatabase = created
+            allGroups = snap.groups
             isReadOnly = false
             revision += 1
             openBrowserRoot(for: created)
@@ -459,6 +461,7 @@ final class VaultStore: ObservableObject {
             AutoFillIdentitySync.sync(entries: snap.entries, databaseId: database.id)
             isReadOnly = readOnly
             activeDatabase = database
+            allGroups = snap.groups
             revision += 1
             openBrowserRoot(for: database)
         } catch {
@@ -492,6 +495,7 @@ final class VaultStore: ObservableObject {
             AutoFillIdentitySync.sync(entries: snap.entries, databaseId: database.id)
             isReadOnly = readOnly
             activeDatabase = database
+            allGroups = snap.groups
             revision += 1
             openBrowserRoot(for: database)
             if database.isRemote && !readOnly {
@@ -530,10 +534,18 @@ final class VaultStore: ObservableObject {
             try bridge.createGroup(parentId: parentId, name: name)
         }.value
         try persistStaged()
+        await refreshAllGroups()
         revision += 1
         showToast(L("已新建文件夹", "Folder created"))
         if activeDatabase?.isRemote == true {
             Task { _ = await self.runSync(silent: true) }
+        }
+    }
+
+    func refreshAllGroups() async {
+        let bridge = ffi
+        if let snap = try? await Task.detached(priority: .utility, operation: { try bridge.list() }).value {
+            allGroups = snap.groups
         }
     }
 
@@ -706,6 +718,7 @@ final class VaultStore: ObservableObject {
                 persistDatabases()
             }
             try persistStaged()
+            await refreshAllGroups()
             revision += 1
             let doneMessage = L("同步完成", "Sync complete")
             if !silent {
@@ -726,6 +739,7 @@ final class VaultStore: ObservableObject {
             clipboardExpiresAt = nil
         }
         activeDatabase = nil
+        allGroups = []
         isReadOnly = false
         navPath.removeAll()
         ffi.lock()
@@ -849,6 +863,7 @@ struct WirePassMobileApp: App {
                 .padding(.bottom, 22)
             }
             .preferredColorScheme(.dark)
+            .autocorrectionDisabled(true)
             .onChange(of: scenePhase) { _, next in
                 store.handleScenePhase(next)
             }
@@ -864,6 +879,7 @@ struct DatabasesView: View {
     @State private var pendingUnlock: SavedDatabase?
     @State private var autofillEnabled = false
     @State private var showingAutofillGuide = false
+    @State private var showingGenerator = false
 
     var body: some View {
         Group {
@@ -983,7 +999,13 @@ struct DatabasesView: View {
                     .accessibilityLabel(L("锁定", "Lock"))
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingGenerator = true
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                }
+                .accessibilityLabel(L("密码生成器", "Password Generator"))
                 Menu {
                     addMenuItems
                 } label: {
@@ -1023,6 +1045,9 @@ struct DatabasesView: View {
         }
         .sheet(item: $pendingUnlock) { db in
             UnlockDatabaseSheet(store: store, databaseId: db.id)
+        }
+        .sheet(isPresented: $showingGenerator) {
+            PasswordGeneratorSheet(store: store, onUse: nil)
         }
         .task {
             let state = await ASCredentialIdentityStore.shared.state()
@@ -1084,16 +1109,32 @@ struct CreateDatabaseSheet: View {
     @State private var confirm = ""
     @State private var busy = false
     @State private var errorMessage: String?
+    @State private var showingGenerator = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     TextField(L("名称", "Name"), text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
                 }
                 Section {
-                    SecureField(L("主密码", "Master Password"), text: $password)
+                    HStack {
+                        SecureField(L("主密码", "Master Password"), text: $password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                        Button {
+                            showingGenerator = true
+                        } label: {
+                            Image(systemName: "wand.and.stars")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(L("密码生成器", "Password Generator"))
+                    }
                     SecureField(L("确认主密码", "Confirm Master Password"), text: $confirm)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
                 }
                 if let err = errorMessage {
                     Section {
@@ -1103,14 +1144,18 @@ struct CreateDatabaseSheet: View {
                     }
                 }
             }
+            .autocorrectionDisabled(true)
+            .disabled(busy)
             .navigationTitle(L("新建数据库", "New Database"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L("取消", "Cancel")) { dismiss() }
+                        .disabled(busy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L("创建", "Create")) {
+                    Button(busy ? L("创建中…", "Creating…") : L("创建", "Create")) {
+                        guard !busy else { return }
                         guard password.count >= 8 else {
                             errorMessage = L("主密码至少 8 位", "Master password must be at least 8 characters")
                             return
@@ -1134,6 +1179,12 @@ struct CreateDatabaseSheet: View {
                         }
                     }
                     .disabled(busy)
+                }
+            }
+            .sheet(isPresented: $showingGenerator) {
+                PasswordGeneratorSheet(store: store) { generated in
+                    password = generated
+                    confirm = generated
                 }
             }
         }
@@ -1329,6 +1380,16 @@ struct GroupBrowserView: View {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var matchedFolders: [KdbxGroupInfo] {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return [] }
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        return store.allGroups.filter { group in
+            let haystack = "\(group.name) \(group.path)".lowercased()
+            return tokens.allSatisfy { haystack.contains($0) }
+        }
+    }
+
     private var effectiveGroupId: String? {
         groupId ?? browseResult?.group_id
     }
@@ -1336,12 +1397,50 @@ struct GroupBrowserView: View {
     var body: some View {
         List {
             if isSearching {
-                if searchResults.isEmpty {
+                if matchedFolders.isEmpty && searchResults.isEmpty {
                     ContentUnavailableView.search(text: searchText)
                 } else {
-                    Section {
-                        ForEach(searchResults) { item in
-                            entryRow(item, showGroup: true)
+                    if !matchedFolders.isEmpty {
+                        Section(L("文件夹", "Folders")) {
+                            ForEach(matchedFolders) { folder in
+                                NavigationLink(value: VaultRoute.folder(id: folder.id, title: folder.name, isRoot: false)) {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "folder.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(Color.blue)
+                                            .frame(width: 26)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(folder.name)
+                                                .font(.body.weight(.medium))
+                                                .lineLimit(1)
+                                            if folder.path != folder.name {
+                                                Text(folder.path.replacingOccurrences(of: "/", with: " / "))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                        Text(L("文件夹", "Folder"))
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(.blue)
+                                        Text("\(folder.entry_count)")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                    if !searchResults.isEmpty {
+                        Section(L("条目", "Items")) {
+                            ForEach(searchResults) { item in
+                                entryRow(item, showGroup: true)
+                            }
                         }
                     }
                 }
@@ -1664,17 +1763,20 @@ struct EntryDetailView: View {
                         }
                     }
 
-                    if !d.url.isEmpty {
-                        HStack {
-                            Text(L("网址", "URL")).foregroundStyle(.secondary)
-                            Spacer()
-                            Text(d.url)
-                                .font(.footnote.monospaced())
-                                .lineLimit(1)
-                            Button { store.copyPlain(d.url, label: L("已复制网址", "URL copied")) } label: {
-                                Image(systemName: "doc.on.doc")
+                    if !d.allUrls.isEmpty {
+                        ForEach(Array(d.allUrls.enumerated()), id: \.offset) { idx, entryUrl in
+                            HStack {
+                                Text(idx == 0 ? L("网址", "URL") : "\(L("网址", "URL")) \(idx + 1)")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(entryUrl)
+                                    .font(.footnote.monospaced())
+                                    .lineLimit(1)
+                                Button { store.copyPlain(entryUrl, label: L("已复制网址", "URL copied")) } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .buttonStyle(.borderless)
                         }
                     }
 
@@ -2067,11 +2169,14 @@ struct HistorySnapshotSheet: View {
                             .buttonStyle(.borderless)
                         }
                     }
-                    if !snapshot.url.isEmpty {
-                        HStack {
-                            Text(L("网址", "URL")).foregroundStyle(.secondary)
-                            Spacer()
-                            Text(snapshot.url).font(.footnote.monospaced()).lineLimit(1)
+                    if !snapshot.allUrls.isEmpty {
+                        ForEach(Array(snapshot.allUrls.enumerated()), id: \.offset) { idx, snapUrl in
+                            HStack {
+                                Text(idx == 0 ? L("网址", "URL") : "\(L("网址", "URL")) \(idx + 1)")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(snapUrl).font(.footnote.monospaced()).lineLimit(1)
+                            }
                         }
                     }
                     if let tags = snapshot.tags, !tags.isEmpty {
@@ -2195,53 +2300,114 @@ struct EntryEditorView: View {
     @State private var title = ""
     @State private var username = ""
     @State private var password = ""
-    @State private var url = ""
+    @State private var urls: [String] = [""]
     @State private var totpSecret = ""
     @State private var notes = ""
+    @State private var isSaving = false
     @State private var saveError: String?
+    @State private var showingGenerator = false
+
+    private func normalizedUrls() -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in urls {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 TextField(L("标题", "Title"), text: $title)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
                 TextField(L("账号", "Username"), text: $username)
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .autocorrectionDisabled(true)
                 HStack {
                     TextField(L("密码", "Password"), text: $password)
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button(L("生成", "Generate")) {
-                        if let gen = try? store.ffi.generatePassword(length: 24, symbols: true) {
-                            password = gen
+                        .autocorrectionDisabled(true)
+                    Button {
+                        showingGenerator = true
+                    } label: {
+                        Label(L("生成", "Generate"), systemImage: "wand.and.stars")
+                            .font(.subheadline)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Section(L("网址", "URLs")) {
+                    ForEach(urls.indices, id: \.self) { idx in
+                        HStack {
+                            TextField(
+                                idx == 0 ? "https://example.com" : "https://mirror-\(idx).example.com",
+                                text: Binding(
+                                    get: { urls.indices.contains(idx) ? urls[idx] : "" },
+                                    set: { val in
+                                        if urls.indices.contains(idx) {
+                                            urls[idx] = val
+                                        }
+                                    }
+                                )
+                            )
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .keyboardType(.URL)
+                            if urls.count > 1 {
+                                Button(role: .destructive) {
+                                    urls.remove(at: idx)
+                                    if urls.isEmpty {
+                                        urls = [""]
+                                    }
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                }
+                                .buttonStyle(.borderless)
+                            }
                         }
                     }
+                    Button {
+                        urls.append("")
+                    } label: {
+                        Label(L("添加网址", "Add URL"), systemImage: "plus.circle")
+                    }
                 }
-                TextField(L("网址", "URL"), text: $url)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
                 TextField(L("动态验证码密钥", "TOTP Secret"), text: $totpSecret)
                     .font(.body.monospaced())
                     .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .autocorrectionDisabled(true)
                 Section(L("备注", "Notes")) {
                     TextEditor(text: $notes)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
                         .frame(minHeight: 80)
                 }
                 if let err = saveError {
                     Text(err).foregroundStyle(.red).font(.footnote)
                 }
             }
+            .autocorrectionDisabled(true)
+            .disabled(isSaving)
             .navigationTitle(existing == nil ? L("新建条目", "New Entry") : L("编辑条目", "Edit Entry"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L("取消", "Cancel")) { dismiss() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L("保存", "Save")) {
+                    Button(isSaving ? L("保存中…", "Saving…") : L("保存", "Save")) {
+                        guard !isSaving else { return }
+                        isSaving = true
+                        saveError = nil
+                        let cleanedUrls = normalizedUrls()
                         let input = MobileEntryInput(
                             id: existing?.id,
                             group_id: existing == nil ? groupId : nil,
@@ -2249,7 +2415,8 @@ struct EntryEditorView: View {
                             title: title,
                             username: username,
                             password: password,
-                            url: url,
+                            url: cleanedUrls.first ?? "",
+                            urls: cleanedUrls,
                             totp_secret: totpSecret,
                             notes: notes
                         )
@@ -2259,10 +2426,16 @@ struct EntryEditorView: View {
                                 dismiss()
                             } catch {
                                 saveError = error.localizedDescription
+                                isSaving = false
                             }
                         }
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .sheet(isPresented: $showingGenerator) {
+                PasswordGeneratorSheet(store: store) { generated in
+                    password = generated
                 }
             }
             .onAppear {
@@ -2270,9 +2443,237 @@ struct EntryEditorView: View {
                     title = e.title
                     username = e.username
                     password = e.password
-                    url = e.url
+                    let existingUrls = e.allUrls
+                    urls = existingUrls.isEmpty ? [""] : existingUrls
                     totpSecret = e.totp_secret ?? ""
                     notes = e.notes
+                }
+            }
+        }
+    }
+}
+
+struct PasswordGeneratorSheet: View {
+    @ObservedObject var store: VaultStore
+    let onUse: ((String) -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var length: Double = 20
+    @State private var useUpper = true
+    @State private var useLower = true
+    @State private var useDigits = true
+    @State private var useSymbols = true
+    @State private var excludeAmbiguous = false
+    @State private var value = ""
+
+    private static let ambiguous = Set("0Oo1lI")
+
+    private func secureRandomIndex(_ upperBound: Int) -> Int {
+        guard upperBound > 1 else { return 0 }
+        var num: UInt32 = 0
+        let limit = UInt32.max - (UInt32.max % UInt32(upperBound))
+        repeat {
+            _ = SecRandomCopyBytes(kSecRandomDefault, MemoryLayout<UInt32>.size, &num)
+        } while num >= limit
+        return Int(num % UInt32(upperBound))
+    }
+
+    private func filter(_ s: String) -> [Character] {
+        excludeAmbiguous ? s.filter { !Self.ambiguous.contains($0) } : Array(s)
+    }
+
+    private func regenerate() {
+        var pools: [[Character]] = []
+        if useUpper { pools.append(filter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")) }
+        if useLower { pools.append(filter("abcdefghijklmnopqrstuvwxyz")) }
+        if useDigits { pools.append(filter("0123456789")) }
+        if useSymbols { pools.append(Array("!@#$%^&*()-_=+[]{};:,.<>?~")) }
+        let active = pools.filter { !$0.isEmpty }
+        let combined = active.flatMap { $0 }
+        guard !combined.isEmpty else {
+            value = ""
+            return
+        }
+        let targetLen = max(4, min(128, Int(length.rounded())))
+        var chars: [Character] = []
+        for pool in active where chars.count < targetLen {
+            chars.append(pool[secureRandomIndex(pool.count)])
+        }
+        while chars.count < targetLen {
+            chars.append(combined[secureRandomIndex(combined.count)])
+        }
+        if chars.count > 1 {
+            for i in stride(from: chars.count - 1, through: 1, by: -1) {
+                let j = secureRandomIndex(i + 1)
+                chars.swapAt(i, j)
+            }
+        }
+        value = String(chars)
+    }
+
+    private var strengthInfo: (score: Int, bits: Int, label: String, color: Color) {
+        let count = value.count
+        guard count > 0 else { return (0, 0, L("空", "Empty"), .secondary) }
+        var pool = 0
+        if value.rangeOfCharacter(from: .lowercaseLetters) != nil { pool += 26 }
+        if value.rangeOfCharacter(from: .uppercaseLetters) != nil { pool += 26 }
+        if value.rangeOfCharacter(from: .decimalDigits) != nil { pool += 10 }
+        if value.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) != nil { pool += 32 }
+        if pool == 0 { pool = 26 }
+        let uniqueRatio = Double(Set(value).count) / Double(count)
+        let bits = Int((Double(count) * log2(Double(pool)) * min(1.0, uniqueRatio + 0.35)).rounded())
+        if bits < 36 || count < 8 {
+            return (1, bits, L("较弱", "Weak"), .red)
+        }
+        if bits < 56 {
+            return (2, bits, L("中等", "Fair"), .orange)
+        }
+        if bits < 84 {
+            return (3, bits, L("强", "Strong"), .blue)
+        }
+        return (4, bits, L("极强", "Very Strong"), .green)
+    }
+
+    private var enabledClassCount: Int {
+        (useUpper ? 1 : 0) + (useLower ? 1 : 0) + (useDigits ? 1 : 0) + (useSymbols ? 1 : 0)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        TextField(L("生成的密码", "Generated Password"), text: $value)
+                            .font(.body.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                        Button {
+                            regenerate()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        Button {
+                            if !value.isEmpty {
+                                store.copySensitive(value, label: L("已复制生成的密码", "Password copied"))
+                            }
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    let info = strengthInfo
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 4) {
+                            ForEach(1...4, id: \.self) { step in
+                                Capsule()
+                                    .fill(info.score >= step ? info.color : Color.secondary.opacity(0.25))
+                                    .frame(height: 5)
+                            }
+                        }
+                        HStack {
+                            Text(info.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(info.color)
+                            Spacer()
+                            Text("\(info.bits) bits · \(value.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(L("长度", "Length"))
+                            Spacer()
+                            Text("\(Int(length.rounded()))")
+                                .font(.body.monospacedDigit().weight(.semibold))
+                        }
+                        Slider(value: $length, in: 6...64, step: 1)
+                            .onChange(of: length) { _, _ in regenerate() }
+                    }
+                    Toggle(L("大写字母 A-Z", "Uppercase A-Z"), isOn: Binding(
+                        get: { useUpper },
+                        set: { next in
+                            if next || enabledClassCount > 1 {
+                                useUpper = next
+                                regenerate()
+                            }
+                        }
+                    ))
+                    Toggle(L("小写字母 a-z", "Lowercase a-z"), isOn: Binding(
+                        get: { useLower },
+                        set: { next in
+                            if next || enabledClassCount > 1 {
+                                useLower = next
+                                regenerate()
+                            }
+                        }
+                    ))
+                    Toggle(L("数字 0-9", "Digits 0-9"), isOn: Binding(
+                        get: { useDigits },
+                        set: { next in
+                            if next || enabledClassCount > 1 {
+                                useDigits = next
+                                regenerate()
+                            }
+                        }
+                    ))
+                    Toggle(L("特殊符号 !@#$", "Symbols !@#$"), isOn: Binding(
+                        get: { useSymbols },
+                        set: { next in
+                            if next || enabledClassCount > 1 {
+                                useSymbols = next
+                                regenerate()
+                            }
+                        }
+                    ))
+                    Toggle(L("排除易混淆字符 0O1lI", "Exclude Ambiguous 0O1lI"), isOn: Binding(
+                        get: { excludeAmbiguous },
+                        set: { next in
+                            excludeAmbiguous = next
+                            regenerate()
+                        }
+                    ))
+                }
+
+                Section {
+                    Button {
+                        if !value.isEmpty {
+                            store.copySensitive(value, label: L("已复制生成的密码", "Password copied"))
+                        }
+                    } label: {
+                        Label(L("复制密码", "Copy Password"), systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    if let onUse {
+                        Button {
+                            if !value.isEmpty {
+                                onUse(value)
+                                dismiss()
+                            }
+                        } label: {
+                            Label(L("填入密码", "Use Password"), systemImage: "checkmark.circle.fill")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
+            .autocorrectionDisabled(true)
+            .navigationTitle(L("密码生成器", "Password Generator"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("关闭", "Close")) { dismiss() }
+                }
+            }
+            .onAppear {
+                if value.isEmpty {
+                    regenerate()
                 }
             }
         }

@@ -458,6 +458,7 @@ pub fn build_router(state: AppState) -> Router {
                 .put(handle_update_entry)
                 .delete(handle_delete_entry),
         )
+        .route("/v1/entries/{id}/clone", post(handle_clone_entry))
         .route("/v1/entries/{id}/totp", get(handle_entry_totp))
         .route(
             "/v1/entries/{id}/attachment",
@@ -766,6 +767,26 @@ async fn handle_update_entry(
         .update_entry(id, req)
         .map_err(|e| mutation_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(updated))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CloneEntryRequest {
+    title: Option<String>,
+}
+
+async fn handle_clone_entry(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Option<Json<CloneEntryRequest>>,
+) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let title = body.and_then(|Json(req)| req.title);
+    let mut daemon = st.daemon.lock().await;
+    let cloned = daemon
+        .clone_entry(id, title)
+        .map_err(|e| mutation_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(cloned))
 }
 
 async fn handle_delete_entry(

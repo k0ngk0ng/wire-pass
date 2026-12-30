@@ -1,4 +1,4 @@
-import { KeyboardEvent as ReactKeyboardEvent, useEffect, useState } from 'react';
+import { KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from 'react';
 import {
   BackupRunReport,
   BackupStatusDto,
@@ -25,7 +25,8 @@ import {
   LockIcon,
   RefreshIcon,
   SettingsIcon,
-  ShieldIcon
+  ShieldIcon,
+  WandIcon
 } from './icons';
 import { useI18n } from './i18n';
 import { LanguagePref } from './locale';
@@ -372,6 +373,7 @@ interface SettingsPageProps {
   onPreviewPassword: (mode: 'password' | 'passphrase', s: DesktopSettings) => Promise<string>;
   onSaveConnection: (url: string, tok: string) => void;
   onOpenWizard: () => void;
+  onOpenPasswordGenerator: () => void;
   onCopyText: (text: string, label?: string) => Promise<void>;
 }
 
@@ -465,11 +467,13 @@ export function SettingsPage({
   onPreviewPassword,
   onSaveConnection,
   onOpenWizard,
+  onOpenPasswordGenerator,
   onCopyText
 }: SettingsPageProps) {
   const { t, pref, setPref } = useI18n();
   const [tab, setTab] = useState<SettingsTab>('general');
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [customExtId, setCustomExtId] = useState('');
   const [extInstallResult, setExtInstallResult] = useState<BrowserExtensionInstallResult | null>(
     null
@@ -606,10 +610,15 @@ export function SettingsPage({
   }
 
   async function commit(patch: Partial<DesktopSettings>) {
+    if (savingRef.current) {
+      return;
+    }
+    savingRef.current = true;
     setSaving(true);
     try {
       await onSaveSettings({ ...settings, ...patch });
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -776,7 +785,7 @@ export function SettingsPage({
                       ? updateInfo.update_available
                         ? t(`可更新 v${updateInfo.latest_version}`, `Update v${updateInfo.latest_version}`)
                         : t(`v${updateInfo.current_version} 最新`, `v${updateInfo.current_version} Latest`)
-                      : 'v0.2.20'}
+                      : 'v0.2.21'}
                   </span>
                 </div>
                 <div className="pill-row">
@@ -859,6 +868,9 @@ export function SettingsPage({
                     <input
                       id="set-url"
                       className="input mono"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       value={draftUrl}
                       onChange={(e) => setDraftUrl(e.target.value)}
                     />
@@ -871,6 +883,9 @@ export function SettingsPage({
                       id="set-tok"
                       className="input mono"
                       type="password"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       value={draftToken}
                       onChange={(e) => setDraftToken(e.target.value)}
                     />
@@ -1070,6 +1085,9 @@ export function SettingsPage({
               <div className="input-row">
                 <input
                   className="input mono"
+                  spellCheck={false}
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   placeholder={t('输入备份目录路径', 'Enter backup folder path')}
                   value={customBackupPath}
                   onChange={(e) => setCustomBackupPath(e.target.value)}
@@ -1259,6 +1277,9 @@ export function SettingsPage({
                     <input
                       id="dav-url"
                       className="input mono"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       placeholder="https://dav.example.com/WirePass.kdbx"
                       value={String(syncDraft['url'] ?? '')}
                       onChange={(e) => setDraftField('url', e.target.value)}
@@ -1272,6 +1293,9 @@ export function SettingsPage({
                       <input
                         id="dav-user"
                         className="input"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['username'] ?? '')}
                         onChange={(e) => setDraftField('username', e.target.value)}
                       />
@@ -1284,6 +1308,9 @@ export function SettingsPage({
                         id="dav-pass"
                         type="password"
                         className="input"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['password'] ?? '')}
                         onChange={(e) => setDraftField('password', e.target.value)}
                       />
@@ -1297,6 +1324,9 @@ export function SettingsPage({
                       id="dav-tok"
                       type="password"
                       className="input mono"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       placeholder={t('留空则使用账号密码', 'Leave empty to use username and password')}
                       value={String(syncDraft['bearer_token'] ?? '')}
                       onChange={(e) => setDraftField('bearer_token', e.target.value)}
@@ -1322,6 +1352,9 @@ export function SettingsPage({
                       <input
                         id="s3-ep"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder="https://s3.amazonaws.com"
                         value={String(syncDraft['endpoint'] ?? '')}
                         onChange={(e) => setDraftField('endpoint', e.target.value)}
@@ -1334,6 +1367,9 @@ export function SettingsPage({
                       <input
                         id="s3-reg"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder="auto"
                         value={String(syncDraft['region'] ?? 'auto')}
                         onChange={(e) => setDraftField('region', e.target.value)}
@@ -1348,6 +1384,9 @@ export function SettingsPage({
                       <input
                         id="s3-bucket"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['bucket'] ?? '')}
                         onChange={(e) => setDraftField('bucket', e.target.value)}
                       />
@@ -1359,6 +1398,9 @@ export function SettingsPage({
                       <input
                         id="s3-key"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder="WirePass.kdbx"
                         value={String(syncDraft['key'] ?? 'WirePass.kdbx')}
                         onChange={(e) => setDraftField('key', e.target.value)}
@@ -1373,6 +1415,9 @@ export function SettingsPage({
                       <input
                         id="s3-ak"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['access_key_id'] ?? '')}
                         onChange={(e) => setDraftField('access_key_id', e.target.value)}
                       />
@@ -1385,6 +1430,9 @@ export function SettingsPage({
                         id="s3-sk"
                         type="password"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['secret_access_key'] ?? '')}
                         onChange={(e) => setDraftField('secret_access_key', e.target.value)}
                       />
@@ -1405,6 +1453,9 @@ export function SettingsPage({
                       <input
                         id="cloud-path"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder={syncKind === 'dropbox' ? '/WirePass.kdbx' : 'WirePass.kdbx'}
                         value={String(
                           syncKind === 'google_drive'
@@ -1427,6 +1478,9 @@ export function SettingsPage({
                       <input
                         id="cloud-cid"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['client_id'] ?? '')}
                         onChange={(e) => setDraftField('client_id', e.target.value)}
                       />
@@ -1440,6 +1494,9 @@ export function SettingsPage({
                       id="cloud-at"
                       type="password"
                       className="input mono"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       value={String(syncDraft['access_token'] ?? '')}
                       onChange={(e) => setDraftField('access_token', e.target.value)}
                     />
@@ -1452,6 +1509,9 @@ export function SettingsPage({
                       id="cloud-rt"
                       type="password"
                       className="input mono"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       value={String(syncDraft['refresh_token'] ?? '')}
                       onChange={(e) => setDraftField('refresh_token', e.target.value)}
                     />
@@ -1469,6 +1529,9 @@ export function SettingsPage({
                       <input
                         id="sftp-host"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder="nas.local"
                         value={String(syncDraft['host'] ?? '')}
                         onChange={(e) => setDraftField('host', e.target.value)}
@@ -1482,6 +1545,9 @@ export function SettingsPage({
                         id="sftp-port"
                         type="number"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={Number(syncDraft['port'] ?? 22)}
                         onChange={(e) => setDraftField('port', Number(e.target.value))}
                       />
@@ -1495,6 +1561,9 @@ export function SettingsPage({
                       <input
                         id="sftp-user"
                         className="input"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         value={String(syncDraft['username'] ?? '')}
                         onChange={(e) => setDraftField('username', e.target.value)}
                       />
@@ -1506,6 +1575,9 @@ export function SettingsPage({
                       <input
                         id="sftp-id"
                         className="input mono"
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
                         placeholder="~/.ssh/id_ed25519"
                         value={String(syncDraft['identity_file'] ?? '')}
                         onChange={(e) => setDraftField('identity_file', e.target.value)}
@@ -1519,6 +1591,9 @@ export function SettingsPage({
                     <input
                       id="sftp-path"
                       className="input mono"
+                      spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       placeholder="/volume1/sync/WirePass.kdbx"
                       value={String(syncDraft['remote_path'] ?? '/WirePass.kdbx')}
                       onChange={(e) => setDraftField('remote_path', e.target.value)}
@@ -1535,6 +1610,9 @@ export function SettingsPage({
                   <input
                     id="mir-path"
                     className="input mono"
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="off"
                     placeholder="/Volumes/NAS/WirePass.kdbx"
                     value={String(syncDraft['path'] ?? '')}
                     onChange={(e) => setDraftField('path', e.target.value)}
@@ -1669,6 +1747,9 @@ export function SettingsPage({
                 <div className="input-row">
                   <input
                     className="input mono"
+                    spellCheck={false}
+                    autoCorrect="off"
+                    autoCapitalize="off"
                     placeholder="smb://nas.local/share"
                     value={shareUrl}
                     onChange={(e) => setShareUrl(e.target.value)}
@@ -1772,6 +1853,7 @@ export function SettingsPage({
                   [t('复制网址', 'Copy URL'), formatShortcutDisplay('CommandOrControl+U')],
                   [t('打开网址', 'Open URL'), formatShortcutDisplay('CommandOrControl+Shift+U')],
                   [t('编辑条目', 'Edit Entry'), formatShortcutDisplay('CommandOrControl+E')],
+                  [t('克隆条目', 'Clone Entry'), formatShortcutDisplay('CommandOrControl+D')],
                   [
                     t('移入回收站', 'Move to Trash'),
                     isMacPlatform() ? '⌘ ⌫' : 'Delete'
@@ -1997,6 +2079,9 @@ export function SettingsPage({
               <input
                 id="ext-id"
                 className="input mono"
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
                 placeholder={t('留空使用默认扩展 ID', 'Leave empty to use default extension ID')}
                 value={customExtId}
                 onChange={(e) => setCustomExtId(e.target.value)}
@@ -2194,9 +2279,19 @@ wirepass run --env API_KEY="${t('wp://AI 凭证/OpenAI', 'wp://AI Credentials/Op
 
         {tab === 'generator' && (
           <div className="panel">
-            <div className="title-with-icon">
-              <LockIcon size={16} />
-              <h2>{t('密码生成', 'Password Generator')}</h2>
+            <div className="section-head">
+              <div className="title-with-icon">
+                <LockIcon size={16} />
+                <h2>{t('密码生成', 'Password Generator')}</h2>
+              </div>
+              <button
+                type="button"
+                className="btn primary compact-btn"
+                onClick={onOpenPasswordGenerator}
+              >
+                <WandIcon size={13} />
+                <span>{t('打开高级生成器', 'Open Generator')}</span>
+              </button>
             </div>
 
             <div className="setting-block">

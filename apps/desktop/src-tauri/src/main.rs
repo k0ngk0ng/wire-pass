@@ -293,6 +293,24 @@ fn hide_main_window_and_return_focus(app: &tauri::AppHandle) {
     let _ = app.hide();
 }
 
+fn handle_window_close_action(app: &tauri::AppHandle) {
+    clear_pending_browser_unlock(app);
+    let prefs = load_prefs();
+    if prefs.settings.minimize_to_tray_on_close {
+        hide_main_window_and_return_focus(app);
+        if prefs.settings.lock_on_minimize {
+            lock_embedded_daemon(app, "window_hidden");
+        }
+    } else if let Some(win) = app.get_webview_window("main") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+fn hide_or_close_window(app: tauri::AppHandle) {
+    handle_window_close_action(&app);
+}
+
 fn mark_pending_browser_unlock(app: &tauri::AppHandle) {
     if let Ok(mut guard) = app.state::<ManagedDesktopState>().holder.lock() {
         guard.pending_browser_unlock_since = Some(Instant::now());
@@ -2540,14 +2558,29 @@ fn build_app_menu(
     )
     .build(app)?;
 
+    let open_generator = MenuItemBuilder::with_id(
+        "open-password-generator",
+        loc.pick("密码生成器…", "Password Generator…"),
+    )
+    .accelerator("CmdOrCtrl+Shift+G")
+    .build(app)?;
+    let close_window = MenuItemBuilder::with_id(
+        "close-window",
+        loc.pick("关闭窗口", "Close Window"),
+    )
+    .accelerator("CmdOrCtrl+W")
+    .build(app)?;
+
     let app_submenu = SubmenuBuilder::new(app, "WirePass")
         .item(&open_settings)
+        .item(&open_generator)
         .separator()
         .item(&open_quick_pick)
         .item(&new_entry)
         .item(&lock_all)
         .item(&lock_db_only)
         .separator()
+        .item(&close_window)
         .item(&PredefinedMenuItem::hide(
             app,
             Some(loc.pick("隐藏 WirePass", "Hide WirePass")),
@@ -2618,6 +2651,10 @@ fn build_app_menu(
     let entry_edit = MenuItemBuilder::with_id("entry-edit", loc.pick("编辑条目", "Edit Entry"))
         .accelerator("CmdOrCtrl+E")
         .build(app)?;
+    let entry_clone =
+        MenuItemBuilder::with_id("entry-clone", loc.pick("克隆条目", "Clone Entry"))
+            .accelerator("CmdOrCtrl+D")
+            .build(app)?;
 
     let entry_submenu = SubmenuBuilder::new(app, loc.pick("条目", "Entry"))
         .item(&entry_copy_password)
@@ -2627,6 +2664,7 @@ fn build_app_menu(
         .item(&entry_open_url)
         .separator()
         .item(&entry_edit)
+        .item(&entry_clone)
         .build()?;
 
     MenuBuilder::new(app)
@@ -2854,6 +2892,13 @@ fn main() {
                 clear_pending_browser_unlock(app);
                 dispatch_window_event(app, "wirepass-open-settings", true);
             }
+            "open-password-generator" => {
+                clear_pending_browser_unlock(app);
+                dispatch_window_event(app, "wirepass-open-generator", true);
+            }
+            "close-window" => {
+                handle_window_close_action(app);
+            }
             "quick-pick" => {
                 clear_pending_browser_unlock(app);
                 dispatch_window_event(app, "wirepass-quick-pick", true);
@@ -2886,6 +2931,9 @@ fn main() {
             "entry-edit" => {
                 dispatch_window_event(app, "wirepass-entry-edit", false);
             }
+            "entry-clone" => {
+                dispatch_window_event(app, "wirepass-entry-clone", false);
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
@@ -2916,6 +2964,7 @@ fn main() {
             pick_attachment_file,
             save_attachment_file,
             sync_tray_lock_state,
+            hide_or_close_window,
             check_app_update,
             install_app_update,
             open_external_url

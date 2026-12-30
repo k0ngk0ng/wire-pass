@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   computeAdjacentEntryUuid,
+  isCloseWindowShortcut,
   resolveEntryShortcut,
   shouldInterceptCopyEvent
 } from '../src/entryShortcuts.ts';
@@ -100,6 +101,16 @@ test('Selected entry supports copy username, TOTP, URL, open URL, edit, delete, 
     resolveEntryShortcut(keyEv('e', { metaKey: true }), { ...baseMacCtx, isReadOnly: true }),
     null
   );
+  assert.equal(resolveEntryShortcut(keyEv('d', { metaKey: true }), baseMacCtx), 'clone_entry');
+  assert.equal(resolveEntryShortcut(keyEv('d', { ctrlKey: true }), baseWinCtx), 'clone_entry');
+  assert.equal(
+    resolveEntryShortcut(keyEv('d', { metaKey: true }), { ...baseMacCtx, isReadOnly: true }),
+    null
+  );
+  assert.equal(
+    resolveEntryShortcut(keyEv('d', { metaKey: true }), { ...baseMacCtx, inTrash: true }),
+    null
+  );
   assert.equal(
     resolveEntryShortcut(keyEv('Backspace', { metaKey: true }), baseMacCtx),
     'delete_entry'
@@ -158,4 +169,15 @@ test('computeAdjacentEntryUuid handles empty lists, initial selection, and bound
   assert.equal(computeAdjacentEntryUuid(['a', 'b', 'c'], 'c', 'next'), 'c');
   assert.equal(computeAdjacentEntryUuid(['a', 'b', 'c'], 'c', 'prev'), 'b');
   assert.equal(computeAdjacentEntryUuid(['a', 'b', 'c'], 'a', 'prev'), 'a');
+});
+
+test('Cmd+W on macOS and Ctrl+W on Windows/Linux match close/minimize-to-tray shortcut', () => {
+  assert.equal(isCloseWindowShortcut(keyEv('w', { metaKey: true }), true), true);
+  assert.equal(isCloseWindowShortcut(keyEv('W', { metaKey: true }), true), true);
+  assert.equal(isCloseWindowShortcut(keyEv('w', { ctrlKey: true }), true), false);
+  assert.equal(isCloseWindowShortcut(keyEv('w', { ctrlKey: true }), false), true);
+  assert.equal(isCloseWindowShortcut(keyEv('W', { ctrlKey: true }), false), true);
+  assert.equal(isCloseWindowShortcut(keyEv('w', { metaKey: true }), false), false);
+  assert.equal(isCloseWindowShortcut(keyEv('w', { metaKey: true, shiftKey: true }), true), false);
+  assert.equal(isCloseWindowShortcut(keyEv('w', { ctrlKey: true, altKey: true }), false), false);
 });

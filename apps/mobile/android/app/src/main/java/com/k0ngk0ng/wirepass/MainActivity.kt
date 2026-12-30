@@ -34,6 +34,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -51,8 +52,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlin.math.log2
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 internal fun isChineseLocale(locale: java.util.Locale = java.util.Locale.getDefault()): Boolean {
     val lang = locale.language.lowercase(java.util.Locale.ROOT)
@@ -111,11 +116,19 @@ data class FolderRow(
     val isRecycleBin: Boolean
 )
 
+data class SearchFolderRow(
+    val id: String,
+    val name: String,
+    val path: String,
+    val entryCount: Int
+)
+
 data class EntryRow(
     val id: String,
     val title: String,
     val username: String,
     val url: String,
+    val urls: List<String>,
     val group: String,
     val hasTotp: Boolean,
     val attachmentCount: Int,
@@ -135,6 +148,7 @@ data class HistorySnapshot(
     val username: String,
     val password: String,
     val url: String,
+    val urls: List<String>,
     val notes: String,
     val tags: List<String>,
     val totpSecret: String,
@@ -183,6 +197,7 @@ class MainActivity : AppCompatActivity() {
 
     private val folderStack = mutableListOf<Pair<String?, String>>()
     private var currentGroupId: String? = null
+    private var allGroups: List<SearchFolderRow> = emptyList()
     private var currentFolders: List<FolderRow> = emptyList()
     private var currentEntries: List<EntryRow> = emptyList()
     private var searchResults: List<EntryRow> = emptyList()
@@ -639,9 +654,11 @@ class MainActivity : AppCompatActivity() {
             background = roundedBg(surfaceColor, borderColor, 10)
             setPadding(dp(14), dp(11), dp(14), dp(11))
             inputType = if (password) {
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             } else {
-                InputType.TYPE_CLASS_TEXT
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             }
         }
     }
@@ -756,6 +773,9 @@ class MainActivity : AppCompatActivity() {
                 lpWrap(6)
             )
         }
+        header.addView(makeSmallButton(tr("密码生成", "Generator")) {
+            showPasswordGeneratorDialog(null)
+        }, lpWrap(6))
         if (activeDbId != null) {
             header.addView(makeButton(tr("锁定", "Lock")) { lockVault(silent = false) }, lpWrap(6))
         }
@@ -945,6 +965,9 @@ class MainActivity : AppCompatActivity() {
             }, lpWrap(8))
         }
         card.addView(keyRow, lpMatchWrap(14))
+        card.addView(makeButton(tr("密码生成器", "Password Generator")) {
+            showPasswordGeneratorDialog(null)
+        }, lpMatchWrap(10))
 
         box.addView(card, lpMatchWrap())
         scroll.addView(box)
@@ -1028,8 +1051,28 @@ class MainActivity : AppCompatActivity() {
         header.addView(makeButton(tr("锁定", "Lock")) { lockVault(silent = false) }, lpWrap(6))
         rootContainer.addView(header, lpMatchWrap())
 
+        val clearSearchBtn = TextView(this).apply {
+            text = "×"
+            textSize = 18f
+            setTextColor(mutedColor)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = if (searchQuery.isEmpty()) View.GONE else View.VISIBLE
+        }
         val searchBox = makeInput(tr("搜索", "Search"), password = false, initial = searchQuery).apply {
+            background = null
+            setPadding(dp(14), dp(11), dp(4), dp(11))
             setSelection(text.length)
+        }
+        clearSearchBtn.setOnClickListener {
+            searchBox.setText("")
+        }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 10)
+            addView(searchBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(clearSearchBtn)
         }
         val listHolder = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1041,6 +1084,7 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val next = s?.toString()?.trim().orEmpty()
+                clearSearchBtn.visibility = if (next.isEmpty()) View.GONE else View.VISIBLE
                 if (next == searchQuery) return
                 searchQuery = next
                 if (next.isEmpty()) {
@@ -1052,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
         rootContainer.addView(
-            searchBox,
+            searchRow,
             lpMatchWrap(2).apply { marginStart = dp(16); marginEnd = dp(16) }
         )
 
@@ -1070,17 +1114,130 @@ class MainActivity : AppCompatActivity() {
         return if (parts.size > 1) parts.drop(1).joinToString(" / ") else raw
     }
 
+    private fun parseSearchGroups(arr: JSONArray?): List<SearchFolderRow> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<SearchFolderRow>()
+        for (i in 0 until arr.length()) {
+            val g = arr.optJSONObject(i) ?: continue
+            val id = g.optString("id")
+            val name = g.optString("name")
+            if (id.isEmpty() || name.isEmpty()) continue
+            out.add(
+                SearchFolderRow(
+                    id = id,
+                    name = name,
+                    path = g.optString("path", name),
+                    entryCount = g.optInt("entry_count", 0)
+                )
+            )
+        }
+        return out
+    }
+
+    private fun refreshAllGroups() {
+        worker.execute {
+            val parsed = WirePassFfi.unwrap(WirePassFfi.sessionList())
+            mainHandler.post {
+                parsed.onSuccess { data ->
+                    val obj = data as? JSONObject ?: return@onSuccess
+                    allGroups = parseSearchGroups(obj.optJSONArray("groups"))
+                    if (searchQuery.isNotEmpty()) {
+                        populateBrowserList()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun matchedSearchFolders(query: String): List<SearchFolderRow> {
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+        return allGroups.filter { g ->
+            val hay = "${g.name} ${g.path}".lowercase()
+            tokens.all { hay.contains(it) }
+        }
+    }
+
+    private fun buildSearchFolderRow(folder: SearchFolderRow): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setOnClickListener {
+                searchQuery = ""
+                searchResults = emptyList()
+                folderStack.add(folder.id to folder.name)
+                render()
+                loadCurrentFolder()
+            }
+        }
+        val icon = TextView(this).apply {
+            text = tr("夹", "F")
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(accentColor)
+            gravity = Gravity.CENTER
+            background = roundedBg(surface2Color, accentColor, 7)
+        }
+        row.addView(icon, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(12) })
+        val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        textCol.addView(TextView(this).apply {
+            text = folder.name
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(textColor)
+        })
+        if (folder.path != folder.name) {
+            textCol.addView(TextView(this).apply {
+                text = folder.path.replace("/", " / ")
+                textSize = 11f
+                setTextColor(mutedColor)
+            })
+        }
+        row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(TextView(this).apply {
+            text = tr("文件夹", "Folder")
+            textSize = 10f
+            setTextColor(accentColor)
+            background = roundedBg(surface2Color, accentColor, 8)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+        }, lpWrap(6))
+        row.addView(TextView(this).apply {
+            text = "${folder.entryCount}  ›"
+            textSize = 13f
+            setTextColor(mutedColor)
+        }, lpWrap(8))
+        return row
+    }
+
     private fun populateBrowserList() {
         val holder = listHolderRef ?: return
         holder.removeAllViews()
         val searching = searchQuery.isNotEmpty()
         if (searching) {
-            if (searchResults.isEmpty()) {
+            val folders = matchedSearchFolders(searchQuery)
+            if (folders.isEmpty() && searchResults.isEmpty()) {
                 holder.addView(emptyTextView(tr("没有匹配结果", "No matching results")), lpMatchWrap())
                 return
             }
-            for (item in searchResults) {
-                holder.addView(buildEntryRow(item, showGroup = true), lpMatchWrap(8))
+            if (folders.isNotEmpty()) {
+                holder.addView(
+                    makeSectionTitle(tr("文件夹 · ${folders.size}", "Folders · ${folders.size}")),
+                    lpMatchWrap(4)
+                )
+                for (folder in folders) {
+                    holder.addView(buildSearchFolderRow(folder), lpMatchWrap(8))
+                }
+            }
+            if (searchResults.isNotEmpty()) {
+                holder.addView(
+                    makeSectionTitle(tr("条目 · ${searchResults.size}", "Items · ${searchResults.size}")),
+                    lpMatchWrap(if (folders.isNotEmpty()) 14 else 4)
+                )
+                for (item in searchResults) {
+                    holder.addView(buildEntryRow(item, showGroup = true), lpMatchWrap(8))
+                }
             }
             return
         }
@@ -1152,7 +1309,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(textColor)
         })
-        val sub = item.username.ifEmpty { item.url }
+        val sub = item.username.ifEmpty { item.urls.firstOrNull().orEmpty().ifEmpty { item.url } }
         if (sub.isNotEmpty()) {
             textCol.addView(TextView(this).apply {
                 text = sub
@@ -1204,12 +1361,17 @@ class MainActivity : AppCompatActivity() {
         val out = mutableListOf<EntryRow>()
         for (i in 0 until arr.length()) {
             val e = arr.optJSONObject(i) ?: continue
+            val singleUrl = e.optString("url")
+            val parsedUrls = parseStringList(e.optJSONArray("urls")).ifEmpty {
+                if (singleUrl.isNotBlank()) listOf(singleUrl) else emptyList()
+            }
             out.add(
                 EntryRow(
                     id = e.optString("id"),
                     title = e.optString("title"),
                     username = e.optString("username"),
-                    url = e.optString("url"),
+                    url = singleUrl,
+                    urls = parsedUrls,
                     group = e.optString("group"),
                     hasTotp = e.optBoolean("has_totp", false),
                     attachmentCount = e.optInt("attachment_count", 0),
@@ -1274,13 +1436,24 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(14), dp(20), dp(8))
             addView(input, lpMatchWrap())
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(tr("新建文件夹", "New Folder"))
             .setView(box)
             .setNegativeButton(tr("取消", "Cancel"), null)
-            .setPositiveButton(tr("创建", "Create")) { _, _ ->
+            .setPositiveButton(tr("创建", "Create"), null)
+            .create()
+        dialog.setOnShowListener {
+            var creating = false
+            val createBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val cancelBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            createBtn.setOnClickListener {
+                if (creating) return@setOnClickListener
                 val name = input.text.toString().trim()
-                if (name.isEmpty()) return@setPositiveButton
+                if (name.isEmpty()) return@setOnClickListener
+                creating = true
+                createBtn.isEnabled = false
+                cancelBtn.isEnabled = false
+                createBtn.text = tr("创建中…", "Creating…")
                 val parentId = currentGroupId ?: folderStack.lastOrNull()?.first
                 worker.execute {
                     val res = WirePassFfi.unwrap(WirePassFfi.sessionCreateGroup(parentId, name))
@@ -1288,14 +1461,21 @@ class MainActivity : AppCompatActivity() {
                     mainHandler.post {
                         res.onSuccess {
                             toast(tr("已新建文件夹", "Folder created"))
+                            dialog.dismiss()
                             loadCurrentFolder()
+                            refreshAllGroups()
                         }.onFailure { err ->
+                            creating = false
+                            createBtn.isEnabled = true
+                            cancelBtn.isEnabled = true
+                            createBtn.text = tr("创建", "Create")
                             toast(err.message ?: tr("创建失败", "Failed to create"))
                         }
                     }
                 }
             }
-            .show()
+        }
+        dialog.show()
     }
 
     private fun showCreatePasswordDialog(targetUri: Uri) {
@@ -1307,27 +1487,49 @@ class MainActivity : AppCompatActivity() {
             .replace(Regex("\\.kdbx$", RegexOption.IGNORE_CASE), "")
             .ifBlank { "WirePass" }
         val nameInput = makeInput(tr("名称", "Name"), initial = defaultName)
+        val pwRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val pwInput = makeInput(tr("主密码", "Master Password"), password = true)
         val confirmInput = makeInput(tr("确认主密码", "Confirm Master Password"), password = true)
+        pwRow.addView(
+            pwInput,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        )
+        pwRow.addView(makeButton(tr("生成", "Generate")) {
+            showPasswordGeneratorDialog { generated ->
+                pwInput.setText(generated)
+                confirmInput.setText(generated)
+            }
+        })
         layout.addView(nameInput, lpMatchWrap())
-        layout.addView(pwInput, lpMatchWrap(10))
+        layout.addView(pwRow, lpMatchWrap(10))
         layout.addView(confirmInput, lpMatchWrap(10))
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(tr("新建数据库", "New Database"))
             .setView(layout)
             .setNegativeButton(tr("取消", "Cancel"), null)
-            .setPositiveButton(tr("创建", "Create")) { _, _ ->
+            .setPositiveButton(tr("创建", "Create"), null)
+            .create()
+        dialog.setOnShowListener {
+            var creating = false
+            val createBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val cancelBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            createBtn.setOnClickListener {
+                if (creating) return@setOnClickListener
                 val pw = pwInput.text.toString()
                 if (pw.length < 8) {
                     toast(tr("主密码至少 8 位", "Master password must be at least 8 characters"))
-                    return@setPositiveButton
+                    return@setOnClickListener
                 }
                 if (pw != confirmInput.text.toString()) {
                     toast(tr("两次输入不一致", "Passwords do not match"))
-                    return@setPositiveButton
+                    return@setOnClickListener
                 }
                 val name = nameInput.text.toString().trim().ifEmpty { "WirePass" }
+                creating = true
+                createBtn.isEnabled = false
+                cancelBtn.isEnabled = false
+                createBtn.text = tr("创建中…", "Creating…")
                 worker.execute {
                     if (activeDbId != null) {
                         runCatching { WirePassFfi.sessionLock() }
@@ -1344,15 +1546,21 @@ class MainActivity : AppCompatActivity() {
                             val added = addFileDatabase(targetUri)
                             added.name = name
                             persistDatabases()
+                            dialog.dismiss()
                             finishUnlock(added, data as JSONObject, readOnly = false)
                             toast(tr("已创建", "Created"))
                         }.onFailure { err ->
+                            creating = false
+                            createBtn.isEnabled = true
+                            cancelBtn.isEnabled = true
+                            createBtn.text = tr("创建", "Create")
                             toast(err.message ?: tr("创建失败", "Failed to create"))
                         }
                     }
                 }
             }
-            .show()
+        }
+        dialog.show()
     }
 
     private fun unlockWithPassword(db: SavedDb, password: String, readOnly: Boolean) {
@@ -1439,6 +1647,7 @@ class MainActivity : AppCompatActivity() {
         isReadOnly = readOnly
         searchQuery = ""
         searchResults = emptyList()
+        allGroups = parseSearchGroups(obj.optJSONArray("groups"))
         currentFolders = emptyList()
         currentEntries = emptyList()
         folderStack.clear()
@@ -1453,6 +1662,7 @@ class MainActivity : AppCompatActivity() {
         isReadOnly = false
         pendingCompositeKey = null
         currentGroupId = null
+        allGroups = emptyList()
         currentFolders = emptyList()
         currentEntries = emptyList()
         searchResults = emptyList()
@@ -1530,13 +1740,18 @@ class MainActivity : AppCompatActivity() {
         val out = mutableListOf<HistorySnapshot>()
         for (i in 0 until arr.length()) {
             val h = arr.optJSONObject(i) ?: continue
+            val singleUrl = h.optNonNullString("url")
+            val parsedUrls = parseStringList(h.optJSONArray("urls")).ifEmpty {
+                if (singleUrl.isNotBlank()) listOf(singleUrl) else emptyList()
+            }
             out.add(
                 HistorySnapshot(
                     index = h.optInt("index", i),
                     title = h.optNonNullString("title"),
                     username = h.optNonNullString("username"),
                     password = h.optNonNullString("password"),
-                    url = h.optNonNullString("url"),
+                    url = singleUrl,
+                    urls = parsedUrls,
                     notes = h.optNonNullString("notes"),
                     tags = parseStringList(h.optJSONArray("tags")),
                     totpSecret = h.optNonNullString("totp_secret"),
@@ -1635,6 +1850,9 @@ class MainActivity : AppCompatActivity() {
         val username = detail.optNonNullString("username")
         val password = detail.optNonNullString("password")
         val url = detail.optNonNullString("url")
+        val urls = parseStringList(detail.optJSONArray("urls")).ifEmpty {
+            if (url.isNotBlank()) listOf(url) else emptyList()
+        }
         val notes = detail.optNonNullString("notes")
         val totp = detail.optNonNullString("totp")
         val remaining = detail.optInt("totp_remaining_secs", 0)
@@ -1673,11 +1891,13 @@ class MainActivity : AppCompatActivity() {
             }
             layout.addView(totpBtn, lpMatchWrap(6))
         }
-        if (url.isNotEmpty()) {
+        for ((idx, entryUrl) in urls.withIndex()) {
+            val label = if (idx == 0) tr("网址", "URL") else "${tr("网址", "URL")} ${idx + 1}"
             layout.addView(TextView(this).apply {
-                text = tr("网址：$url", "URL: $url")
+                text = "$label：$entryUrl"
                 setTextColor(mutedColor)
                 setPadding(0, dp(6), 0, dp(2))
+                setOnClickListener { copyPlain("WirePass", entryUrl) }
             })
         }
         if (notes.isNotEmpty()) {
@@ -2124,7 +2344,14 @@ class MainActivity : AppCompatActivity() {
         }
         layout.addView(passBox, lpMatchWrap())
 
-        addLabeledField(tr("网址", "URL"), snap.url)
+        if (snap.urls.isEmpty()) {
+            addLabeledField(tr("网址", "URL"), "")
+        } else {
+            for ((idx, snapUrl) in snap.urls.withIndex()) {
+                val label = if (idx == 0) tr("网址", "URL") else "${tr("网址", "URL")} ${idx + 1}"
+                addLabeledField(label, snapUrl, mono = true) { copyPlain("WirePass", snapUrl) }
+            }
+        }
         addLabeledField(tr("备注", "Notes"), snap.notes)
         addLabeledField(tr("标签", "Tags"), snap.tags.joinToString(", "))
 
@@ -2313,11 +2540,8 @@ class MainActivity : AppCompatActivity() {
         val passRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val passInput = makeInput(tr("密码", "Password"), password = false, initial = existing?.optString("password").orEmpty())
         val genBtn = makeButton(tr("生成", "Generate")) {
-            worker.execute {
-                val res = WirePassFfi.unwrap(WirePassFfi.generatePassword(24, true, false, 0))
-                mainHandler.post {
-                    res.onSuccess { d -> passInput.setText((d as JSONObject).optString("value")) }
-                }
+            showPasswordGeneratorDialog { generated ->
+                passInput.setText(generated)
             }
         }
         passRow.addView(
@@ -2325,33 +2549,103 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
         )
         passRow.addView(genBtn)
-        val urlInput = makeInput(tr("网址", "URL"), initial = existing?.optString("url").orEmpty())
+
+        val initialUrls = parseStringList(existing?.optJSONArray("urls")).ifEmpty {
+            val single = existing?.optString("url").orEmpty().trim()
+            if (single.isNotEmpty()) listOf(single) else listOf("")
+        }
+        val urlInputs = mutableListOf<EditText>()
+        val urlsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun addUrlInputRow(initialVal: String) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val field = makeInput(
+                if (urlInputs.isEmpty()) "https://example.com" else "https://mirror-${urlInputs.size}.example.com",
+                initial = initialVal
+            )
+            urlInputs.add(field)
+            row.addView(
+                field,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            if (urlInputs.size > 1) {
+                val rmBtn = makeSmallButton("×") {
+                    urlInputs.remove(field)
+                    urlsContainer.removeView(row)
+                }
+                row.addView(rmBtn, lpWrap(6))
+            }
+            urlsContainer.addView(row, lpMatchWrap(if (urlInputs.size == 1) 0 else 6))
+        }
+        for (u in initialUrls) {
+            addUrlInputRow(u)
+        }
+        val urlHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        urlHeader.addView(
+            makeSectionTitle(tr("网址", "URLs")),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        urlHeader.addView(makeSmallButton(tr("+ 添加网址", "+ Add URL")) { addUrlInputRow("") })
+
         val totpInput = makeInput(tr("动态验证码密钥", "TOTP Secret"), initial = existing?.optString("totp_secret").orEmpty())
         val notesInput = makeInput(tr("备注", "Notes"), initial = existing?.optString("notes").orEmpty())
 
         layout.addView(titleInput, lpMatchWrap())
         layout.addView(userInput, lpMatchWrap(8))
         layout.addView(passRow, lpMatchWrap(8))
-        layout.addView(urlInput, lpMatchWrap(8))
+        layout.addView(urlHeader, lpMatchWrap(10))
+        layout.addView(urlsContainer, lpMatchWrap(4))
         layout.addView(totpInput, lpMatchWrap(8))
         layout.addView(notesInput, lpMatchWrap(8))
         scroll.addView(layout)
 
         val targetGroupId = currentGroupId ?: folderStack.lastOrNull()?.first
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(if (existing == null) tr("新建条目", "New Entry") else tr("编辑条目", "Edit Entry"))
             .setView(scroll)
             .setNegativeButton(tr("取消", "Cancel"), null)
-            .setPositiveButton(tr("保存", "Save")) { _, _ ->
+            .setPositiveButton(tr("保存", "Save"), null)
+            .create()
+        dialog.setOnShowListener {
+            var saving = false
+            val saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val cancelBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            saveBtn.setOnClickListener {
+                if (saving) return@setOnClickListener
+                val titleText = titleInput.text.toString().trim()
+                if (titleText.isEmpty()) {
+                    toast(tr("请填写标题", "Title is required"))
+                    return@setOnClickListener
+                }
+                val seen = LinkedHashSet<String>()
+                val cleanedUrls = mutableListOf<String>()
+                for (inp in urlInputs) {
+                    val trimmed = inp.text.toString().trim()
+                    if (trimmed.isNotEmpty() && seen.add(trimmed.lowercase())) {
+                        cleanedUrls.add(trimmed)
+                    }
+                }
+                saving = true
+                saveBtn.isEnabled = false
+                cancelBtn.isEnabled = false
+                saveBtn.text = tr("保存中…", "Saving…")
                 val payload = JSONObject().apply {
                     existing?.optString("id")?.takeIf { it.isNotEmpty() }?.let { put("id", it) }
                     if (existing == null && targetGroupId != null) {
                         put("group_id", targetGroupId)
                     }
-                    put("title", titleInput.text.toString())
+                    put("title", titleText)
                     put("username", userInput.text.toString())
                     put("password", passInput.text.toString())
-                    put("url", urlInput.text.toString())
+                    put("url", cleanedUrls.firstOrNull().orEmpty())
+                    val arr = JSONArray()
+                    for (u in cleanedUrls) arr.put(u)
+                    put("urls", arr)
                     put("totp_secret", totpInput.text.toString())
                     put("notes", notesInput.text.toString())
                 }
@@ -2361,15 +2655,207 @@ class MainActivity : AppCompatActivity() {
                     mainHandler.post {
                         res.onSuccess {
                             toast(tr("已保存", "Saved"))
+                            dialog.dismiss()
                             loadCurrentFolder()
                             if (searchQuery.isNotEmpty()) runSearch(searchQuery)
                         }.onFailure { err ->
+                            saving = false
+                            saveBtn.isEnabled = true
+                            cancelBtn.isEnabled = true
+                            saveBtn.text = tr("保存", "Save")
                             toast(err.message ?: tr("保存失败", "Failed to save"))
                         }
                     }
                 }
             }
-            .show()
+        }
+        dialog.show()
+    }
+
+    private fun showPasswordGeneratorDialog(onUse: ((String) -> Unit)?) {
+        val random = SecureRandom()
+        val ambiguous = setOf('0', 'O', 'o', '1', 'l', 'I')
+        var lengthVal = 20
+        var useUpper = true
+        var useLower = true
+        var useDigits = true
+        var useSymbols = true
+        var excludeAmbiguous = false
+
+        fun filterChars(src: String): String =
+            if (excludeAmbiguous) src.filter { it !in ambiguous } else src
+
+        fun generate(): String {
+            val pools = mutableListOf<String>()
+            if (useUpper) pools.add(filterChars("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+            if (useLower) pools.add(filterChars("abcdefghijklmnopqrstuvwxyz"))
+            if (useDigits) pools.add(filterChars("0123456789"))
+            if (useSymbols) pools.add("!@#$%^&*()-_=+[]{};:,.<>?~")
+            val active = pools.filter { it.isNotEmpty() }
+            val combined = active.joinToString("")
+            if (combined.isEmpty()) return ""
+            val chars = mutableListOf<Char>()
+            for (pool in active) {
+                if (chars.size < lengthVal) {
+                    chars.add(pool[random.nextInt(pool.length)])
+                }
+            }
+            while (chars.size < lengthVal) {
+                chars.add(combined[random.nextInt(combined.length)])
+            }
+            for (i in chars.size - 1 downTo 1) {
+                val j = random.nextInt(i + 1)
+                val tmp = chars[i]
+                chars[i] = chars[j]
+                chars[j] = tmp
+            }
+            return String(chars.toCharArray())
+        }
+
+        fun evaluateStrength(pw: String): Triple<String, Int, Int> {
+            if (pw.isEmpty()) return Triple(tr("空", "Empty"), 0, mutedColor)
+            var pool = 0
+            if (pw.any { it in 'a'..'z' }) pool += 26
+            if (pw.any { it in 'A'..'Z' }) pool += 26
+            if (pw.any { it in '0'..'9' }) pool += 10
+            if (pw.any { !it.isLetterOrDigit() }) pool += 32
+            if (pool == 0) pool = 26
+            val uniqueRatio = pw.toSet().size.toDouble() / pw.length.toDouble()
+            val bits = (pw.length * log2(pool.toDouble()) * min(1.0, uniqueRatio + 0.35)).roundToInt()
+            return when {
+                bits < 36 || pw.length < 8 -> Triple(tr("较弱", "Weak"), bits, dangerColor)
+                bits < 56 -> Triple(tr("中等", "Fair"), bits, warnColor)
+                bits < 84 -> Triple(tr("强", "Strong"), bits, accentColor)
+                else -> Triple(tr("极强", "Very Strong"), bits, okColor)
+            }
+        }
+
+        val scroll = ScrollView(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+
+        val outputInput = makeInput(tr("生成的密码", "Generated Password"), password = false, initial = generate()).apply {
+            typeface = Typeface.MONOSPACE
+        }
+        val strengthView = TextView(this).apply {
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+        }
+        fun updateStrengthLabel(text: String) {
+            val (label, bits, color) = evaluateStrength(text)
+            strengthView.text = "$label · $bits bits · ${text.length}"
+            strengthView.setTextColor(color)
+        }
+        updateStrengthLabel(outputInput.text.toString())
+        outputInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                updateStrengthLabel(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        fun refreshOutput() {
+            val next = generate()
+            outputInput.setText(next)
+            updateStrengthLabel(next)
+        }
+
+        layout.addView(outputInput, lpMatchWrap())
+        layout.addView(strengthView, lpMatchWrap(6))
+
+        val quickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        quickRow.addView(makeSmallButton(tr("换一个", "Regenerate")) { refreshOutput() })
+        quickRow.addView(makeSmallButton(tr("复制", "Copy"), primary = onUse == null) {
+            val pw = outputInput.text.toString()
+            if (pw.isNotEmpty()) copySensitive("WirePass", pw)
+        }, lpWrap(8))
+        layout.addView(quickRow, lpMatchWrap(8))
+
+        val lenLabel = TextView(this).apply {
+            text = tr("长度：$lengthVal", "Length: $lengthVal")
+            textSize = 13f
+            setTextColor(textColor)
+        }
+        val seekBar = SeekBar(this).apply {
+            max = 58
+            progress = lengthVal - 6
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    lengthVal = p + 6
+                    lenLabel.text = tr("长度：$lengthVal", "Length: $lengthVal")
+                    if (fromUser) refreshOutput()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        layout.addView(lenLabel, lpMatchWrap(12))
+        layout.addView(seekBar, lpMatchWrap(4))
+
+        fun enabledCount(): Int =
+            (if (useUpper) 1 else 0) + (if (useLower) 1 else 0) + (if (useDigits) 1 else 0) + (if (useSymbols) 1 else 0)
+
+        fun makeOptionCheck(label: String, checked: Boolean, onToggle: (Boolean, CheckBox) -> Unit): CheckBox {
+            return CheckBox(this).apply {
+                text = label
+                setTextColor(textColor)
+                isChecked = checked
+                setOnCheckedChangeListener { _, next -> onToggle(next, this) }
+            }
+        }
+
+        layout.addView(makeOptionCheck(tr("大写字母 A-Z", "Uppercase A-Z"), useUpper) { next, cb ->
+            if (!next && enabledCount() <= 1) {
+                cb.isChecked = true
+            } else {
+                useUpper = next
+                refreshOutput()
+            }
+        }, lpMatchWrap(6))
+        layout.addView(makeOptionCheck(tr("小写字母 a-z", "Lowercase a-z"), useLower) { next, cb ->
+            if (!next && enabledCount() <= 1) {
+                cb.isChecked = true
+            } else {
+                useLower = next
+                refreshOutput()
+            }
+        }, lpMatchWrap(2))
+        layout.addView(makeOptionCheck(tr("数字 0-9", "Digits 0-9"), useDigits) { next, cb ->
+            if (!next && enabledCount() <= 1) {
+                cb.isChecked = true
+            } else {
+                useDigits = next
+                refreshOutput()
+            }
+        }, lpMatchWrap(2))
+        layout.addView(makeOptionCheck(tr("特殊符号 !@#$", "Symbols !@#$"), useSymbols) { next, cb ->
+            if (!next && enabledCount() <= 1) {
+                cb.isChecked = true
+            } else {
+                useSymbols = next
+                refreshOutput()
+            }
+        }, lpMatchWrap(2))
+        layout.addView(makeOptionCheck(tr("排除易混淆字符 0O1lI", "Exclude Ambiguous 0O1lI"), excludeAmbiguous) { next, _ ->
+            excludeAmbiguous = next
+            refreshOutput()
+        }, lpMatchWrap(2))
+
+        scroll.addView(layout)
+        val builder = AlertDialog.Builder(this)
+            .setTitle(tr("密码生成器", "Password Generator"))
+            .setView(scroll)
+            .setNegativeButton(tr("关闭", "Close"), null)
+        if (onUse != null) {
+            builder.setPositiveButton(tr("填入密码", "Use Password")) { _, _ ->
+                val pw = outputInput.text.toString()
+                if (pw.isNotEmpty()) onUse(pw)
+            }
+        }
+        builder.show()
     }
 
     private fun deleteEntry(uuid: String) {
@@ -2567,6 +3053,7 @@ class MainActivity : AppCompatActivity() {
                                 res.onSuccess {
                                     toast(tr("同步完成", "Sync complete"))
                                     loadCurrentFolder()
+                                    refreshAllGroups()
                                 }.onFailure { err ->
                                     toast(err.message ?: tr("同步失败", "Sync failed"))
                                 }
