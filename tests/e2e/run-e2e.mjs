@@ -1038,24 +1038,37 @@ try {
 
           await evalJs(`document.querySelector('[data-open-password-generator="entry-password"]')?.click()`);
           await waitMs(150);
-          const pwGenOpened = await evalJs(`(() => {
+          const pwGenBeforeCopy = await evalJs(`(() => {
             const modal = document.querySelector('[data-password-generator-modal]');
             const preview = document.getElementById('pwgen-preview-input');
             const strength = document.querySelector('[data-pwgen-strength]')?.getAttribute('data-pwgen-strength');
             const generated = preview ? preview.value : '';
-            document.querySelector('[data-pwgen-apply]')?.click();
+            document.querySelector('[data-pwgen-copy]')?.click();
             return {
               opened: Boolean(modal),
+              generated,
               generatedLen: generated.length,
               strengthScore: Number(strength || '0')
             };
           })()`);
+          await waitMs(450);
+          const pwGenAfterCopy = await evalJs(`(() => {
+            const preview = document.getElementById('pwgen-preview-input');
+            const val = preview ? preview.value : '';
+            document.querySelector('[data-pwgen-apply]')?.click();
+            return val;
+          })()`);
           await waitMs(120);
           const appliedVal = await evalJs("document.getElementById('ed-pass')?.value || ''");
-          assert.equal(pwGenOpened.opened, true, 'Password generator modal must open from editor password field');
-          assert.ok(pwGenOpened.generatedLen >= 16);
-          assert.ok(pwGenOpened.strengthScore >= 3);
-          assert.equal(appliedVal.length, pwGenOpened.generatedLen, 'Use Password must fill entry password');
+          assert.equal(pwGenBeforeCopy.opened, true, 'Password generator modal must open from editor password field');
+          assert.ok(pwGenBeforeCopy.generatedLen >= 16);
+          assert.ok(pwGenBeforeCopy.strengthScore >= 3);
+          assert.equal(
+            pwGenAfterCopy,
+            pwGenBeforeCopy.generated,
+            'Clicking Copy in Password Generator must not roll or regenerate password during clipboard countdown'
+          );
+          assert.equal(appliedVal, pwGenBeforeCopy.generated, 'Use Password must fill exact generated password');
 
           await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
           await waitMs(150);
@@ -2433,7 +2446,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.21 E2E Verification Report',
+  '# WirePass v0.2.22 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

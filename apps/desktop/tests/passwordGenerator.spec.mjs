@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_GENERATOR_OPTIONS,
   evaluatePasswordStrength,
   generateClientPassword,
   generateClientPassphrase,
-  normalizeGeneratorOptions
+  normalizeGeneratorOptions,
+  shouldInitializeGeneratorSession
 } from '../src/passwordGenerator.ts';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DESKTOP_DIR = path.resolve(TESTS_DIR, '..');
 
 test('generateClientPassword respects length and includes all enabled character classes', () => {
   const pw = generateClientPassword({
@@ -97,4 +104,26 @@ test('evaluatePasswordStrength scores empty, weak, fair, strong, and very strong
   const veryStrong = evaluatePasswordStrength('Tr9!kQ2#vN8@pL4$zW7%xM3^');
   assert.equal(veryStrong.score, 4);
   assert.ok(veryStrong.entropyBits >= 100);
+});
+
+test('shouldInitializeGeneratorSession only fires on false-to-true open transitions', () => {
+  assert.equal(shouldInitializeGeneratorSession(false, true), true);
+  assert.equal(shouldInitializeGeneratorSession(true, true), false);
+  assert.equal(shouldInitializeGeneratorSession(true, false), false);
+  assert.equal(shouldInitializeGeneratorSession(false, false), false);
+});
+
+test('PasswordGeneratorModal does not re-roll password on parent re-renders while open', () => {
+  const modalSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'PasswordGeneratorModal.tsx'),
+    'utf8'
+  );
+  assert.ok(
+    modalSrc.includes('shouldInitializeGeneratorSession'),
+    'PasswordGeneratorModal must guard initialization with shouldInitializeGeneratorSession'
+  );
+  assert.ok(
+    !modalSrc.includes('[open, initialMode, defaultOptions]'),
+    'PasswordGeneratorModal useEffect must not depend on defaultOptions reference'
+  );
 });

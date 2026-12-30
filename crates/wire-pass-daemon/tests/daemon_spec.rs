@@ -932,3 +932,39 @@ fn multi_url_and_entry_clone_preserve_fields_attachments_and_respect_read_only()
         .unwrap();
     assert!(daemon.clone_entry(created.uuid, None).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn daemon_core_new_allows_startup_when_db_parent_denies_stat_permission() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let blocked_dir = tmp.path().join("tcc-blocked");
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let db_path = blocked_dir.join("vault.kdbx");
+
+    let composite = CompositeKey::from_credentials(Some("BlockedDir-2026!"), None).unwrap();
+    let db = KdbxDatabase::new("BlockedVault", KdbxKdfParams::fast_for_tests());
+    save_kdbx4_atomic(&db_path, &db, &composite, false).unwrap();
+
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let created = DaemonCore::new(
+        db_path.clone(),
+        None,
+        DaemonConfig::default(),
+        Arc::new(StaticHitlApprover::always_approve()),
+    );
+    let unlock_while_blocked = created
+        .as_ref()
+        .ok()
+        .map(|_| std::fs::read(&db_path).is_err());
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut daemon =
+        created.expect("DaemonCore::new must not fail with NotFound on PermissionDenied");
+    assert_eq!(unlock_while_blocked, Some(true));
+    daemon
+        .unlock(Some("BlockedDir-2026!"), None, false)
+        .expect("unlock must succeed immediately after folder permission is restored");
+    assert!(!daemon.is_locked());
+}

@@ -338,11 +338,24 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 9px 18px;
   font-size: 13px;
   border-bottom: 1px solid rgba(244, 63, 94, 0.4);
   background: var(--danger-soft);
   color: #fda4af;
+}
+
+.banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .banner-close {

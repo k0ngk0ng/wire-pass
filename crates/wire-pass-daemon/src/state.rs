@@ -363,11 +363,16 @@ impl DaemonCore {
         config: DaemonConfig,
         approver: Arc<dyn HitlApprover>,
     ) -> Result<Self, DaemonError> {
-        if !db_path.exists() {
-            return Err(DaemonError::NotFound(format!(
-                "kdbx database not found: {}",
-                db_path.display()
-            )));
+        match db_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(DaemonError::NotFound(format!(
+                    "kdbx database not found: {}",
+                    db_path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(DaemonError::Io(e)),
         }
         let rate_limiter = DomainRateLimiter::new(
             config.max_distinct_domains_in_window,

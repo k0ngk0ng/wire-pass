@@ -2,7 +2,7 @@
 
 [package]
 name = "wire-pass-desktop"
-version = "0.2.21"
+version = "0.2.22"
 edition = "2021"
 
 [build-dependencies]
@@ -23,3 +23,8 @@ wire-pass-cli = { path = "../../../crates/wire-pass-cli" }
 wire-pass-core = { path = "../../../crates/wire-pass-core" }
 wire-pass-daemon = { path = "../../../crates/wire-pass-daemon" }
 wire-pass-sync = { path = "../../../crates/wire-pass-sync" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSURL", "NSArray"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSOpenPanel", "NSSavePanel", "NSApplication", "NSResponder", "NSWindow", "NSPanel"] }

@@ -24,8 +24,8 @@ use rand::RngCore;
 use salsa20::Salsa20;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::Path;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -151,10 +151,24 @@ pub fn save_kdbx4_atomic(
     );
     let tmp_path = path.with_file_name(tmp_name);
 
-    {
+    let create_tmp_res = (|| -> Result<(), CoreError> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+
+    match create_tmp_res {
+        Ok(()) => {}
+        Err(CoreError::Io(io_err))
+            if io_err.kind() == ErrorKind::PermissionDenied && path.exists() =>
+        {
+            let mut direct = OpenOptions::new().write(true).truncate(true).open(path)?;
+            direct.write_all(&bytes)?;
+            direct.sync_all()?;
+            return Ok(hash);
+        }
+        Err(other) => return Err(other),
     }
 
     #[cfg(unix)]

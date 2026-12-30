@@ -144,3 +144,16 @@ export function clampContextMenuPosition(
     top: Math.min(Math.max(margin, y), maxTop)
   };
 }
+
+export function isFilePermissionError(message: string | null | undefined): boolean {
+  if (!message) {
+    return false;
+  }
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('operation not permitted') ||
+    lower.includes('os error 1)') ||
+    lower.includes('permission denied') ||
+    lower.includes('os error 13)')
+  );
+}

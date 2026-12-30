@@ -82,6 +82,7 @@ import {
   clampContextMenuPosition,
   computeNextExpandedGroupsOnSidebarClick,
   getEntryUrls,
+  isFilePermissionError,
   normalizeEntryUrls,
   searchMatchedFolders
 } from './searchHelpers';
@@ -113,6 +114,7 @@ interface BootstrapResponse {
   suggested_kdbx_files: string[];
   ssh_agent_socket: string;
   shortcut_conflict?: string | null;
+  permission_error?: string | null;
   system_locale?: string | null;
   settings: DesktopSettings;
 }
@@ -825,7 +827,9 @@ function AppContent({
         setSshAgentSocket(res.ssh_agent_socket);
         setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
         onSyncLocale(res.settings.language, res.system_locale ?? undefined);
-        if (res.shortcut_conflict) {
+        if (res.permission_error) {
+          setError(res.permission_error);
+        } else if (res.shortcut_conflict) {
           setShortcutConflict(res.shortcut_conflict);
           setError(res.shortcut_conflict);
         } else {
@@ -2722,6 +2726,9 @@ function AppContent({
     setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
     onSyncLocale(res.settings.language, res.system_locale ?? undefined);
     setCanDismissWizard(true);
+    if (res.permission_error) {
+      setError(res.permission_error);
+    }
     void refreshIntegrations();
   }
 
@@ -2752,8 +2759,69 @@ function AppContent({
     setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
     onSyncLocale(res.settings.language, res.system_locale ?? undefined);
     setCanDismissWizard(true);
+    if (res.permission_error) {
+      setError(res.permission_error);
+    }
     void refreshIntegrations();
   }
+
+  const generatorDefaultOptions = useMemo(
+    () => ({
+      length: settings.gen_password_length,
+      symbols: settings.gen_include_symbols,
+      words: settings.gen_passphrase_words,
+      separator: settings.gen_passphrase_separator
+    }),
+    [
+      settings.gen_password_length,
+      settings.gen_include_symbols,
+      settings.gen_passphrase_words,
+      settings.gen_passphrase_separator
+    ]
+  );
+
+  const handleClosePasswordGenerator = useCallback(() => {
+    setPwGenState({ open: false });
+  }, []);
+
+  const handleReauthorizeVault = useCallback(async () => {
+    if (!tauriInvoke) {
+      return;
+    }
+    try {
+      const res = await tauriInvoke<BootstrapResponse | null>('reauthorize_vault_access', {
+        currentDbPath: dbPath || null
+      });
+      if (!res) {
+        return;
+      }
+      setDaemonUrl(res.daemon_url);
+      setToken(res.token);
+      setDbPath(res.db_path);
+      setKeyfilePath(res.keyfile_path);
+      setUnlockKeyfile(res.keyfile_path ?? '');
+      setSshAgentSocket(res.ssh_agent_socket);
+      setSettings({ ...DEFAULT_SETTINGS, ...res.settings });
+      onSyncLocale(res.settings.language, res.system_locale ?? undefined);
+      setCanDismissWizard(true);
+      setShowWizard(false);
+      setError(null);
+      notify(tRef.current('已恢复数据库访问权限，请解锁', 'Vault access restored. Ready to unlock.'));
+    } catch (err) {
+      setError(
+        typeof err === 'string'
+          ? err
+          : tRef.current('重新授权失败，请重试', 'Failed to authorize vault access')
+      );
+    }
+  }, [tauriInvoke, dbPath, onSyncLocale, notify]);
+
+  const handleOpenPrivacySettings = useCallback(async () => {
+    if (!tauriInvoke) {
+      return;
+    }
+    await tauriInvoke('open_macos_privacy_settings').catch(() => null);
+  }, [tauriInvoke]);
 
   if (booting) {
     return (
@@ -2772,13 +2840,8 @@ function AppContent({
     <PasswordGeneratorModal
       open={pwGenState.open}
       initialMode={pwGenState.initialMode}
-      defaultOptions={{
-        length: settings.gen_password_length,
-        symbols: settings.gen_include_symbols,
-        words: settings.gen_passphrase_words,
-        separator: settings.gen_passphrase_separator
-      }}
-      onClose={() => setPwGenState({ open: false })}
+      defaultOptions={generatorDefaultOptions}
+      onClose={handleClosePasswordGenerator}
       onCopy={async (val) => {
         await handleCopy(val, t('已复制生成的密码', 'Generated password copied'), Boolean(token));
       }}
@@ -3146,15 +3209,45 @@ function AppContent({
       <main className="main-stage">
         {error && (
           <div className="banner" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              className="banner-close"
-              aria-label={t('关闭错误提示', 'Dismiss error')}
-              onClick={() => setError(null)}
-            >
-              ×
-            </button>
+            <span className="banner-text">
+              {isFilePermissionError(error)
+                ? t(
+                    '系统拒绝访问数据库文件，请重新授权文件夹或文件权限',
+                    'System denied access to the vault file. Re-authorize folder or file access.'
+                  )
+                : error}
+            </span>
+            <div className="banner-actions">
+              {isFilePermissionError(error) && isTauri && (
+                <>
+                  <button
+                    type="button"
+                    className="btn primary compact-btn"
+                    data-reauthorize-vault="true"
+                    onClick={() => void handleReauthorizeVault()}
+                  >
+                    {t('授权访问', 'Grant Access')}
+                  </button>
+                  {isMacPlatform() && (
+                    <button
+                      type="button"
+                      className="btn ghost compact-btn"
+                      onClick={() => void handleOpenPrivacySettings()}
+                    >
+                      {t('系统隐私设置', 'Privacy Settings')}
+                    </button>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                className="banner-close"
+                aria-label={t('关闭错误提示', 'Dismiss error')}
+                onClick={() => setError(null)}
+              >
+                ×
+              </button>
+            </div>
           </div>
         )}
 

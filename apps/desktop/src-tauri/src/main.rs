@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod macos_dialog;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand::RngCore;
@@ -174,6 +177,7 @@ struct BootstrapResponse {
     suggested_kdbx_files: Vec<String>,
     ssh_agent_socket: String,
     shortcut_conflict: Option<String>,
+    permission_error: Option<String>,
     system_locale: Option<String>,
     settings: DesktopSettings,
 }
@@ -848,7 +852,15 @@ fn bootstrap_desktop(
 
     if !prefs.db_path.trim().is_empty() {
         let path = PathBuf::from(&prefs.db_path);
-        if path.exists() {
+        let (should_start, permission_error) = match path.try_exists() {
+            Ok(true) => (true, None),
+            Ok(false) => (false, None),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                (true, Some(e.to_string()))
+            }
+            Err(_) => (false, None),
+        };
+        if should_start {
             let kf = prefs
                 .keyfile_path
                 .as_ref()
@@ -866,6 +878,7 @@ fn bootstrap_desktop(
                 suggested_kdbx_files,
                 ssh_agent_socket,
                 shortcut_conflict,
+                permission_error,
                 system_locale: cached_system_locale().map(str::to_string),
                 settings: prefs.settings,
             });
@@ -885,6 +898,7 @@ fn bootstrap_desktop(
         suggested_kdbx_files,
         ssh_agent_socket: ssh_agent_socket_path().to_string_lossy().into_owned(),
         shortcut_conflict,
+        permission_error: None,
         system_locale: cached_system_locale().map(str::to_string),
         settings: prefs.settings,
     })
@@ -960,6 +974,7 @@ fn create_and_start_kdbx(
         suggested_kdbx_files,
         ssh_agent_socket,
         shortcut_conflict,
+        permission_error: None,
         system_locale: cached_system_locale().map(str::to_string),
         settings: prefs.settings,
     })
@@ -973,15 +988,20 @@ fn open_and_start_kdbx(
     keyfile_path: Option<String>,
 ) -> Result<BootstrapResponse, String> {
     let path = PathBuf::from(db_path.trim());
-    if !path.exists() {
-        let loc = current_locale();
-        return Err(loc
-            .pick(
-                &format!("找不到数据库文件：{}", path.display()),
-                &format!("Database file not found: {}", path.display()),
-            )
-            .to_string());
-    }
+    let permission_error = match path.try_exists() {
+        Ok(true) => None,
+        Ok(false) => {
+            let loc = current_locale();
+            return Err(loc
+                .pick(
+                    &format!("找不到数据库文件：{}", path.display()),
+                    &format!("Database file not found: {}", path.display()),
+                )
+                .to_string());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(e.to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
     let kf_opt = keyfile_path
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -1014,9 +1034,144 @@ fn open_and_start_kdbx(
         suggested_kdbx_files,
         ssh_agent_socket,
         shortcut_conflict,
+        permission_error,
         system_locale: cached_system_locale().map(str::to_string),
         settings: prefs.settings,
     })
+}
+
+#[tauri::command]
+async fn reauthorize_vault_access(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ManagedDesktopState>,
+    current_db_path: Option<String>,
+) -> Result<Option<BootstrapResponse>, String> {
+    let loc = current_locale();
+    let mut prefs = load_prefs();
+    let existing = current_db_path
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| prefs.db_path.clone());
+    let existing_path = PathBuf::from(existing.trim());
+    let initial_dir = existing_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let chosen: Option<String> = {
+        #[cfg(target_os = "macos")]
+        {
+            macos_dialog::pick_open_path(
+                &app,
+                macos_dialog::OpenPanelOptions {
+                    title: loc
+                        .pick("授权访问数据库", "Authorize Vault Access")
+                        .to_string(),
+                    message: Some(
+                        loc.pick(
+                            "请选择数据库所在文件夹或 .kdbx 文件以授予 WirePass 访问权限",
+                            "Select the vault folder or .kdbx file to grant WirePass access",
+                        )
+                        .to_string(),
+                    ),
+                    prompt: Some(loc.pick("授权访问", "Grant Access").to_string()),
+                    choose_files: true,
+                    choose_directories: true,
+                    show_hidden: false,
+                    initial_dir,
+                },
+            )
+            .await?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = initial_dir;
+            pick_kdbx_file(app.clone()).await?
+        }
+    };
+
+    let Some(chosen_str) = chosen else {
+        return Ok(None);
+    };
+    let chosen_path = PathBuf::from(chosen_str.trim());
+    let target_path = if chosen_path.is_dir() {
+        if !existing.trim().is_empty() && existing_path.starts_with(&chosen_path) {
+            existing_path.clone()
+        } else if let Some(name) = existing_path.file_name() {
+            let candidate = chosen_path.join(name);
+            if candidate.is_file() {
+                candidate
+            } else {
+                fs::read_dir(&chosen_path)
+                    .ok()
+                    .and_then(|rd| {
+                        rd.flatten().map(|e| e.path()).find(|p| {
+                            p.is_file()
+                                && p.extension()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("kdbx"))
+                        })
+                    })
+                    .unwrap_or(existing_path.clone())
+            }
+        } else {
+            existing_path.clone()
+        }
+    } else {
+        chosen_path
+    };
+
+    let target_str = target_path.to_string_lossy().into_owned();
+    if target_str.trim().is_empty() {
+        return Ok(None);
+    }
+    if prefs.db_path != target_str {
+        prefs.db_path = target_str.clone();
+        write_prefs(&prefs)?;
+    }
+
+    let kf_opt = prefs
+        .keyfile_path
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let (daemon_url, token, ssh_agent_socket) =
+        start_embedded_daemon(&app, &state, target_path, kf_opt, None)?;
+    let default_db_path = default_local_db_path();
+    let shortcut_conflict = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.shortcut_conflict.clone());
+    Ok(Some(BootstrapResponse {
+        mode: "ready".to_string(),
+        daemon_url,
+        token,
+        db_path: target_str,
+        keyfile_path: prefs.keyfile_path,
+        default_db_path,
+        suggested_kdbx_files: Vec::new(),
+        ssh_agent_socket,
+        shortcut_conflict,
+        permission_error: None,
+        system_locale: cached_system_locale().map(str::to_string),
+        settings: prefs.settings,
+    }))
+}
+
+#[tauri::command]
+fn open_macos_privacy_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -1054,24 +1209,28 @@ fn save_backup_config_pref(
 }
 
 #[tauri::command]
-fn pick_backup_folder() -> Result<Option<String>, String> {
+async fn pick_backup_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let _ = &app;
     let loc = current_locale();
     let title = loc.pick("选择多云备份目录", "Choose Backup Folder");
     #[cfg(target_os = "macos")]
     {
-        let script = format!("POSIX path of (choose folder with prompt \"{title}\")");
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let chosen = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        Ok((!chosen.is_empty()).then_some(chosen))
+        let chosen = macos_dialog::pick_open_path(
+            &app,
+            macos_dialog::OpenPanelOptions {
+                title: title.to_string(),
+                message: None,
+                prompt: None,
+                choose_files: false,
+                choose_directories: true,
+                show_hidden: false,
+                initial_dir: None,
+            },
+        )
+        .await?;
+        Ok(chosen
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty()))
     }
     #[cfg(target_os = "windows")]
     {
@@ -1855,20 +2014,30 @@ fn install_ai_skill() -> Result<CliAndSkillStatus, String> {
 }
 
 #[tauri::command]
-fn pick_kdbx_file() -> Result<Option<String>, String> {
+async fn pick_kdbx_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let _ = &app;
     let title = current_locale().pick("选择数据库文件", "Choose Database File");
     #[cfg(target_os = "macos")]
     {
-        let script = format!("POSIX path of (choose file with prompt \"{title}\")");
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!chosen.is_empty()).then_some(chosen))
+        let initial_dir = load_prefs().db_path.trim().to_string();
+        let start_dir = if initial_dir.is_empty() {
+            None
+        } else {
+            Path::new(&initial_dir).parent().map(Path::to_path_buf)
+        };
+        macos_dialog::pick_open_path(
+            &app,
+            macos_dialog::OpenPanelOptions {
+                title: title.to_string(),
+                message: None,
+                prompt: None,
+                choose_files: true,
+                choose_directories: false,
+                show_hidden: false,
+                initial_dir: start_dir,
+            },
+        )
+        .await
     }
     #[cfg(target_os = "windows")]
     {
@@ -1902,25 +2071,27 @@ fn pick_kdbx_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn save_kdbx_file() -> Result<Option<String>, String> {
+async fn save_kdbx_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let _ = &app;
     let title = current_locale().pick("新建数据库", "Create Database");
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "POSIX path of (choose file name with prompt \"{title}\" default name \"WirePass.kdbx\")"
-        );
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let mut chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !chosen.is_empty() && !chosen.to_ascii_lowercase().ends_with(".kdbx") {
-            chosen.push_str(".kdbx");
-        }
-        Ok((!chosen.is_empty()).then_some(chosen))
+        let chosen = macos_dialog::pick_save_path(
+            &app,
+            macos_dialog::SavePanelOptions {
+                title: title.to_string(),
+                message: None,
+                default_name: "WirePass.kdbx".to_string(),
+                initial_dir: None,
+            },
+        )
+        .await?;
+        Ok(chosen.map(|mut s| {
+            if !s.to_ascii_lowercase().ends_with(".kdbx") {
+                s.push_str(".kdbx");
+            }
+            s
+        }))
     }
     #[cfg(target_os = "windows")]
     {
@@ -1959,20 +2130,24 @@ fn save_kdbx_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn pick_keyfile() -> Result<Option<String>, String> {
+async fn pick_keyfile(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let _ = &app;
     let title = current_locale().pick("选择密钥文件", "Choose Key File");
     #[cfg(target_os = "macos")]
     {
-        let script = format!("POSIX path of (choose file with prompt \"{title}\")");
-        let out = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!chosen.is_empty()).then_some(chosen))
+        macos_dialog::pick_open_path(
+            &app,
+            macos_dialog::OpenPanelOptions {
+                title: title.to_string(),
+                message: None,
+                prompt: None,
+                choose_files: true,
+                choose_directories: false,
+                show_hidden: false,
+                initial_dir: None,
+            },
+        )
+        .await
     }
     #[cfg(target_os = "windows")]
     {
@@ -2006,32 +2181,29 @@ fn pick_keyfile() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn pick_ssh_key_file() -> Result<Option<String>, String> {
+async fn pick_ssh_key_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let _ = &app;
     let loc = current_locale();
     let title = loc.pick("选择 SSH 私钥文件", "Choose SSH Private Key");
     let chosen: Option<String> = {
         #[cfg(target_os = "macos")]
         {
-            let script = match dirs::home_dir()
+            let ssh_dir = dirs::home_dir()
                 .map(|h| h.join(".ssh"))
-                .filter(|p| p.is_dir())
-            {
-                Some(ssh_dir) => format!(
-                    "POSIX path of (choose file with prompt \"{title}\" default location (POSIX file \"{}\") with invisibles)",
-                    ssh_dir.to_string_lossy().replace('"', "\\\"")
-                ),
-                None => format!("POSIX path of (choose file with prompt \"{title}\" with invisibles)"),
-            };
-            let out = Command::new("osascript")
-                .args(["-e", &script])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                None
-            } else {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                (!s.is_empty()).then_some(s)
-            }
+                .filter(|p| p.is_dir());
+            macos_dialog::pick_open_path(
+                &app,
+                macos_dialog::OpenPanelOptions {
+                    title: title.to_string(),
+                    message: None,
+                    prompt: None,
+                    choose_files: true,
+                    choose_directories: false,
+                    show_hidden: true,
+                    initial_dir: ssh_dir,
+                },
+            )
+            .await?
         }
         #[cfg(target_os = "windows")]
         {
@@ -2092,23 +2264,28 @@ struct PickedAttachmentFile {
 }
 
 #[tauri::command]
-fn pick_attachment_file() -> Result<Option<PickedAttachmentFile>, String> {
+async fn pick_attachment_file(
+    app: tauri::AppHandle,
+) -> Result<Option<PickedAttachmentFile>, String> {
+    let _ = &app;
     let loc = current_locale();
     let title = loc.pick("选择要导入的附件文件", "Choose Attachment File");
     let chosen: Option<String> = {
         #[cfg(target_os = "macos")]
         {
-            let script = format!("POSIX path of (choose file with prompt \"{title}\")");
-            let out = Command::new("osascript")
-                .args(["-e", &script])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                None
-            } else {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                (!s.is_empty()).then_some(s)
-            }
+            macos_dialog::pick_open_path(
+                &app,
+                macos_dialog::OpenPanelOptions {
+                    title: title.to_string(),
+                    message: None,
+                    prompt: None,
+                    choose_files: true,
+                    choose_directories: false,
+                    show_hidden: false,
+                    initial_dir: None,
+                },
+            )
+            .await?
         }
         #[cfg(target_os = "windows")]
         {
@@ -2165,10 +2342,12 @@ fn pick_attachment_file() -> Result<Option<PickedAttachmentFile>, String> {
 }
 
 #[tauri::command]
-fn save_attachment_file(
+async fn save_attachment_file(
+    app: tauri::AppHandle,
     suggested_name: String,
     data_b64: String,
 ) -> Result<Option<String>, String> {
+    let _ = &app;
     let loc = current_locale();
     let title = loc.pick("保存附件", "Save Attachment");
     let clean_name = Path::new(&suggested_name)
@@ -2183,19 +2362,16 @@ fn save_attachment_file(
     let dest: Option<String> = {
         #[cfg(target_os = "macos")]
         {
-            let script = format!(
-                "POSIX path of (choose file name with prompt \"{title}\" default name \"{clean_name}\")"
-            );
-            let out = Command::new("osascript")
-                .args(["-e", &script])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                None
-            } else {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                (!s.is_empty()).then_some(s)
-            }
+            macos_dialog::pick_save_path(
+                &app,
+                macos_dialog::SavePanelOptions {
+                    title: title.to_string(),
+                    message: None,
+                    default_name: clean_name.clone(),
+                    initial_dir: None,
+                },
+            )
+            .await?
         }
         #[cfg(target_os = "windows")]
         {
@@ -2449,7 +2625,7 @@ async fn install_app_update(
                             let staged_q = shell_quote(&staged_app.to_string_lossy());
                             let dmg_q = shell_quote(&dest_path.to_string_lossy());
                             let script = format!(
-                                "#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nrm -rf {target_q}\nmv {staged_q} {target_q}\nrm -f {dmg_q}\nopen -n {target_q}\n"
+                                "#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nrm -rf {target_q}\nmv {staged_q} {target_q}\nxattr -dr com.apple.quarantine {target_q} 2>/dev/null || true\nrm -f {dmg_q}\nopen -n {target_q}\n"
                             );
                             fs::write(&script_path, script).map_err(|e| e.to_string())?;
                             use std::os::unix::fs::PermissionsExt;
@@ -2564,12 +2740,10 @@ fn build_app_menu(
     )
     .accelerator("CmdOrCtrl+Shift+G")
     .build(app)?;
-    let close_window = MenuItemBuilder::with_id(
-        "close-window",
-        loc.pick("关闭窗口", "Close Window"),
-    )
-    .accelerator("CmdOrCtrl+W")
-    .build(app)?;
+    let close_window =
+        MenuItemBuilder::with_id("close-window", loc.pick("关闭窗口", "Close Window"))
+            .accelerator("CmdOrCtrl+W")
+            .build(app)?;
 
     let app_submenu = SubmenuBuilder::new(app, "WirePass")
         .item(&open_settings)
@@ -2619,42 +2793,31 @@ fn build_app_menu(
         )?)
         .build()?;
 
-    let entry_copy_password = MenuItemBuilder::with_id(
-        "entry-copy-password",
-        loc.pick("复制密码", "Copy Password"),
-    )
-    .build(app)?;
-    let entry_copy_username = MenuItemBuilder::with_id(
-        "entry-copy-username",
-        loc.pick("复制账号", "Copy Username"),
-    )
-    .accelerator("CmdOrCtrl+B")
-    .build(app)?;
-    let entry_copy_totp = MenuItemBuilder::with_id(
-        "entry-copy-totp",
-        loc.pick("复制验证码", "Copy TOTP"),
-    )
-    .accelerator("CmdOrCtrl+T")
-    .build(app)?;
-    let entry_copy_url = MenuItemBuilder::with_id(
-        "entry-copy-url",
-        loc.pick("复制网址", "Copy URL"),
-    )
-    .accelerator("CmdOrCtrl+U")
-    .build(app)?;
-    let entry_open_url = MenuItemBuilder::with_id(
-        "entry-open-url",
-        loc.pick("打开网址", "Open URL"),
-    )
-    .accelerator("CmdOrCtrl+Shift+U")
-    .build(app)?;
+    let entry_copy_password =
+        MenuItemBuilder::with_id("entry-copy-password", loc.pick("复制密码", "Copy Password"))
+            .build(app)?;
+    let entry_copy_username =
+        MenuItemBuilder::with_id("entry-copy-username", loc.pick("复制账号", "Copy Username"))
+            .accelerator("CmdOrCtrl+B")
+            .build(app)?;
+    let entry_copy_totp =
+        MenuItemBuilder::with_id("entry-copy-totp", loc.pick("复制验证码", "Copy TOTP"))
+            .accelerator("CmdOrCtrl+T")
+            .build(app)?;
+    let entry_copy_url =
+        MenuItemBuilder::with_id("entry-copy-url", loc.pick("复制网址", "Copy URL"))
+            .accelerator("CmdOrCtrl+U")
+            .build(app)?;
+    let entry_open_url =
+        MenuItemBuilder::with_id("entry-open-url", loc.pick("打开网址", "Open URL"))
+            .accelerator("CmdOrCtrl+Shift+U")
+            .build(app)?;
     let entry_edit = MenuItemBuilder::with_id("entry-edit", loc.pick("编辑条目", "Edit Entry"))
         .accelerator("CmdOrCtrl+E")
         .build(app)?;
-    let entry_clone =
-        MenuItemBuilder::with_id("entry-clone", loc.pick("克隆条目", "Clone Entry"))
-            .accelerator("CmdOrCtrl+D")
-            .build(app)?;
+    let entry_clone = MenuItemBuilder::with_id("entry-clone", loc.pick("克隆条目", "Clone Entry"))
+        .accelerator("CmdOrCtrl+D")
+        .build(app)?;
 
     let entry_submenu = SubmenuBuilder::new(app, loc.pick("条目", "Entry"))
         .item(&entry_copy_password)
@@ -2941,6 +3104,8 @@ fn main() {
             discover_cloud_kdbx_files,
             create_and_start_kdbx,
             open_and_start_kdbx,
+            reauthorize_vault_access,
+            open_macos_privacy_settings,
             generate_local_keyfile,
             get_desktop_settings,
             save_sync_target_pref,

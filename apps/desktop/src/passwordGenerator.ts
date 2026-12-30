@@ -123,6 +123,10 @@ function filterAmbiguous(chars: string, excludeAmbiguous: boolean): string {
   return out;
 }
 
+export function shouldInitializeGeneratorSession(wasOpen: boolean, isOpen: boolean): boolean {
+  return !wasOpen && isOpen;
+}
+
 export function normalizeGeneratorOptions(
   input: Partial<PasswordGeneratorOptions>
 ): PasswordGeneratorOptions {

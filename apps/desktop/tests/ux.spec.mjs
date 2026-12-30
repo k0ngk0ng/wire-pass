@@ -8,6 +8,7 @@ import {
   clampContextMenuPosition,
   computeNextExpandedGroupsOnSidebarClick,
   getEntryUrls,
+  isFilePermissionError,
   normalizeEntryUrls,
   searchMatchedFolders
 } from '../src/searchHelpers.ts';
@@ -223,4 +224,40 @@ test('clampContextMenuPosition keeps floating menu inside viewport bounds', () =
     left: 8,
     top: 8
   });
+});
+
+test('isFilePermissionError recognizes macOS EPERM and permission-denied errors', () => {
+  assert.equal(isFilePermissionError('core error: io error: Operation not permitted (os error 1)'), true);
+  assert.equal(isFilePermissionError('Permission denied (os error 13)'), true);
+  assert.equal(isFilePermissionError('operation not permitted'), true);
+  assert.equal(isFilePermissionError('authentication failed'), false);
+  assert.equal(isFilePermissionError(''), false);
+  assert.equal(isFilePermissionError(null), false);
+});
+
+test('macOS desktop bundle uses native NSOpenPanel, Info.plist usage descriptions, and bound signing', () => {
+  const tauriDir = path.join(DESKTOP_DIR, 'src-tauri');
+  const plistPath = path.join(tauriDir, 'Info.plist');
+  assert.ok(fs.existsSync(plistPath), 'apps/desktop/src-tauri/Info.plist must exist');
+  const plist = fs.readFileSync(plistPath, 'utf8');
+  assert.ok(plist.includes('NSDocumentsFolderUsageDescription'));
+  assert.ok(plist.includes('NSDesktopFolderUsageDescription'));
+  assert.ok(plist.includes('NSDownloadsFolderUsageDescription'));
+
+  const tauriConf = JSON.parse(fs.readFileSync(path.join(tauriDir, 'tauri.conf.json'), 'utf8'));
+  assert.ok(tauriConf.bundle?.macOS?.signingIdentity, 'tauri.conf.json must configure bundle.macOS.signingIdentity');
+
+  const mainRs = fs.readFileSync(path.join(tauriDir, 'src', 'main.rs'), 'utf8');
+  assert.ok(
+    !mainRs.includes('Command::new("osascript")'),
+    'macOS file pickers must use native in-process NSOpenPanel/NSSavePanel instead of osascript'
+  );
+  assert.ok(
+    mainRs.includes('reauthorize_vault_access'),
+    'Tauri backend must expose reauthorize_vault_access command'
+  );
+  assert.ok(
+    mainRs.includes('open_macos_privacy_settings'),
+    'Tauri backend must expose open_macos_privacy_settings command'
+  );
 });

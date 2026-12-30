@@ -545,3 +545,43 @@ fn entry_multi_url_uses_kdbx_standard_fields_and_roundtrips_kdbx4() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn save_kdbx4_atomic_falls_back_to_direct_write_when_parent_dir_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let locked_dir = tmp.path().join("vault-dir");
+    std::fs::create_dir_all(&locked_dir).unwrap();
+    let db_path = locked_dir.join("vault.kdbx");
+
+    let composite = CompositeKey::from_credentials(Some("ReadOnlyDir-2026!"), None).unwrap();
+    let mut db = KdbxDatabase::new("FallbackVault", KdbxKdfParams::fast_for_tests());
+    let gid = db.ensure_group_by_name("General");
+    let mut entry = KdbxEntry::new("Initial");
+    entry.set_str("Password", "pw-1", true);
+    db.root.find_group_mut(gid).unwrap().entries.push(entry);
+    save_kdbx4_atomic(&db_path, &db, &composite, false).unwrap();
+
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let mut second = KdbxEntry::new("SavedViaFallback");
+    second.set_str("Password", "pw-2", true);
+    db.root.find_group_mut(gid).unwrap().entries.push(second);
+    let save_res = save_kdbx4_atomic(&db_path, &db, &composite, true);
+
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    save_res.expect("direct write fallback must succeed when sibling temp creation is denied");
+    let (reopened, _) = open_kdbx_file(&db_path, &composite).unwrap();
+    let titles: Vec<String> = reopened
+        .root
+        .find_group(gid)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.title().to_string())
+        .collect();
+    assert!(titles.contains(&"SavedViaFallback".to_string()));
+}

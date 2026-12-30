@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>WirePass needs access to Desktop folders when you open or back up KeePass databases stored there.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>WirePass needs access to Documents folders when you open or back up KeePass databases stored there.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>WirePass needs access to Downloads folders when you open or import files stored there.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>WirePass needs access to removable volumes when you open or back up KeePass databases on external drives.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>WirePass needs access to network volumes when you sync or back up KeePass databases on network shares.</string>
+</dict>
+</plist>

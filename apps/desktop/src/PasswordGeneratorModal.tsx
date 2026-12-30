@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from './i18n';
 import { CheckIcon, CopyIcon, RefreshIcon, WandIcon, XIcon } from './icons';
 import {
@@ -7,7 +7,8 @@ import {
   loadSavedGeneratorOptions,
   normalizeGeneratorOptions,
   PasswordGeneratorOptions,
-  saveGeneratorOptions
+  saveGeneratorOptions,
+  shouldInitializeGeneratorSession
 } from './passwordGenerator';
 
 export interface PasswordGeneratorModalProps {
@@ -42,16 +43,26 @@ export function PasswordGeneratorModal({
     loadSavedGeneratorOptions(defaultOptions)
   );
   const [value, setValue] = useState('');
+  const wasOpenRef = useRef(false);
+  const defaultOptionsRef = useRef(defaultOptions);
+  defaultOptionsRef.current = defaultOptions;
+  const initialModeRef = useRef(initialMode);
+  initialModeRef.current = initialMode;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (!open) {
+    const shouldInit = shouldInitializeGeneratorSession(wasOpenRef.current, open);
+    wasOpenRef.current = open;
+    if (!shouldInit) {
       return;
     }
-    const loaded = loadSavedGeneratorOptions(defaultOptions);
-    const next = initialMode ? normalizeGeneratorOptions({ ...loaded, mode: initialMode }) : loaded;
+    const loaded = loadSavedGeneratorOptions(defaultOptionsRef.current);
+    const mode = initialModeRef.current;
+    const next = mode ? normalizeGeneratorOptions({ ...loaded, mode }) : loaded;
     setOptions(next);
     setValue(generateByOptions(next));
-  }, [open, initialMode, defaultOptions]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -61,12 +72,12 @@ export function PasswordGeneratorModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose]);
+  }, [open]);
 
   const strength = useMemo(() => evaluatePasswordStrength(value), [value]);
 
@@ -167,6 +178,7 @@ export function PasswordGeneratorModal({
                 className="btn ghost icon-only"
                 aria-label={t('复制密码', 'Copy password')}
                 title={t('复制密码', 'Copy password')}
+                data-pwgen-copy="true"
                 onClick={() => {
                   if (value) {
                     void onCopy(value);
