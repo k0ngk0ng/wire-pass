@@ -10,9 +10,10 @@ use wire_pass_core::kdbx::save_kdbx4_atomic;
 use wire_pass_core::kdbx_model::{CompositeKey, KdbxDatabase, KdbxEntry, KdbxKdfParams};
 use wire_pass_core::keyfile::{parse_keyfile_bytes, write_keyfile_v2};
 use wire_pass_ffi::{
-    wire_pass_free_string, wire_pass_generate_password, wire_pass_kdbx_derive_composite,
-    wire_pass_kdbx_find_by_origin, wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries,
-    wire_pass_session_browse, wire_pass_session_create_db, wire_pass_session_create_group,
+    wire_pass_ed25519_generate, wire_pass_ed25519_sign, wire_pass_free_string,
+    wire_pass_generate_password, wire_pass_kdbx_derive_composite, wire_pass_kdbx_find_by_origin,
+    wire_pass_kdbx_get_entry, wire_pass_kdbx_list_entries, wire_pass_session_browse,
+    wire_pass_session_create_db, wire_pass_session_create_group,
     wire_pass_session_delete_attachment, wire_pass_session_delete_entry,
     wire_pass_session_find_by_origin, wire_pass_session_get_attachment,
     wire_pass_session_get_entry, wire_pass_session_get_history_attachment, wire_pass_session_list,
@@ -519,4 +520,21 @@ fn ffi_autofill_matches_urls_bare_domains_android_packages_and_emits_live_totp()
     assert!(miss["data"].as_array().unwrap().is_empty());
 
     let _ = consume(wire_pass_session_lock());
+}
+
+#[test]
+fn ffi_ed25519_generate_and_sign_roundtrip() {
+    let gen = consume(wire_pass_ed25519_generate());
+    assert_eq!(gen["ok"], true);
+    let seed_b64 = gen["data"]["seed_b64"].as_str().unwrap();
+    let pub_b64 = gen["data"]["pub_b64"].as_str().unwrap();
+    assert!(!seed_b64.is_empty());
+    assert!(!pub_b64.is_empty());
+
+    let c_seed = CString::new(seed_b64).unwrap();
+    let c_msg = CString::new("GET\n/lan/v1/pending\n1700000000").unwrap();
+    let signed = consume(unsafe { wire_pass_ed25519_sign(c_seed.as_ptr(), c_msg.as_ptr()) });
+    assert_eq!(signed["ok"], true);
+    let sig_b64 = signed["data"]["signature_b64"].as_str().unwrap();
+    assert!(!sig_b64.is_empty());
 }

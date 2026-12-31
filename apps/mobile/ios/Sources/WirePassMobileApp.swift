@@ -880,6 +880,7 @@ struct DatabasesView: View {
     @State private var autofillEnabled = false
     @State private var showingAutofillGuide = false
     @State private var showingGenerator = false
+    @State private var showingLanApprover = false
 
     var body: some View {
         Group {
@@ -1001,6 +1002,12 @@ struct DatabasesView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    showingLanApprover = true
+                } label: {
+                    Image(systemName: "checkmark.shield")
+                }
+                .accessibilityLabel(L("局域网审批", "LAN Approver"))
+                Button {
                     showingGenerator = true
                 } label: {
                     Image(systemName: "wand.and.stars")
@@ -1026,6 +1033,9 @@ struct DatabasesView: View {
         }
         .sheet(isPresented: $showingCreate) {
             CreateDatabaseSheet(store: store)
+        }
+        .sheet(isPresented: $showingLanApprover) {
+            LanApproverSheet()
         }
         .sheet(isPresented: $showingAddRemote) {
             SyncSettingsView(

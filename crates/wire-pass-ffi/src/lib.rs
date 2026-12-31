@@ -1612,6 +1612,51 @@ pub extern "C" fn wire_pass_generate_password(
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn wire_pass_ed25519_generate() -> *mut c_char {
+    use ed25519_dalek::SigningKey;
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let key = SigningKey::from_bytes(&seed);
+    let pub_b64 = B64.encode(key.verifying_key().to_bytes());
+    let seed_b64 = B64.encode(seed);
+    seed.zeroize();
+    ok_json(json!({ "seed_b64": seed_b64, "pub_b64": pub_b64 }))
+}
+
+#[no_mangle]
+#[allow(unsafe_code, clippy::missing_safety_doc)]
+pub unsafe extern "C" fn wire_pass_ed25519_sign(
+    seed_b64: *const c_char,
+    message: *const c_char,
+) -> *mut c_char {
+    use ed25519_dalek::{Signer, SigningKey};
+    let seed_str = match read_c_str(seed_b64) {
+        Ok(s) => s,
+        Err(e) => return err_json(e),
+    };
+    let msg_str = match read_c_str(message) {
+        Ok(s) => s,
+        Err(e) => return err_json(e),
+    };
+    let Ok(mut raw) = B64.decode(seed_str.trim()) else {
+        return err_json("invalid seed base64");
+    };
+    if raw.len() != 32 {
+        raw.zeroize();
+        return err_json("seed must be 32 bytes");
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    raw.zeroize();
+    let key = SigningKey::from_bytes(&arr);
+    arr.zeroize();
+    let sig = key.sign(msg_str.as_bytes());
+    ok_json(json!({ "signature_b64": B64.encode(sig.to_bytes()) }))
+}
+
+#[no_mangle]
 #[allow(unsafe_code, clippy::missing_safety_doc)]
 pub unsafe extern "C" fn wire_pass_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {

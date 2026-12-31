@@ -1196,3 +1196,397 @@ fn p0_cli_directory_totp_biometric_and_proxy_sanitization_are_enforced() {
         "https://api.github.com/repos/a/b"
     );
 }
+
+#[test]
+fn p1_scoped_leases_enforce_uuid_action_method_path_and_invalidate_on_entry_change() {
+    use std::collections::BTreeMap;
+    use wire_pass_core::kdbx_model::AiEntryPolicy;
+    use wire_pass_daemon::hitl::StaticBiometricGate;
+    use wire_pass_daemon::state::LeaseScopeInput;
+
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon.set_biometric_gate(Arc::new(StaticBiometricGate::allow()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let root = daemon.list_groups().unwrap().uuid;
+    let entry = daemon
+        .create_entry(EntryMutationInput {
+            group_uuid: Some(root),
+            group_name: None,
+            title: "CI GitHub".to_string(),
+            username: Some("bot".to_string()),
+            password: Some("ghp_v1_secret".to_string()),
+            url: Some("https://api.github.com".to_string()),
+            urls: None,
+            notes: None,
+            tags: Some(vec![]),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            ssh_private_key: None,
+            custom_fields: Some(BTreeMap::new()),
+            ai_policy: Some(AiEntryPolicy {
+                allow_run: false,
+                allow_proxy: true,
+                allowed_hosts: vec!["api.github.com".to_string()],
+                inject_header: Some("Authorization: Bearer {{secret}}".to_string()),
+                require_biometric: false,
+            }),
+        })
+        .unwrap();
+
+    let lease = daemon
+        .grant_scoped_lease(
+            "codex",
+            LeaseScopeInput {
+                allowed_entries: vec!["CI GitHub".to_string()],
+                allowed_actions: vec!["cli_proxy".to_string()],
+                allowed_methods: vec!["GET".to_string()],
+                allowed_path_prefixes: vec!["/repos/k0ngk0ng/wire-pass/actions/runs".to_string()],
+                ttl_secs: 300,
+                max_uses: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(lease.allowed_entry_uuids, vec![entry.uuid]);
+    assert_eq!(lease.allowed_actions, vec!["cli_proxy".to_string()]);
+
+    assert!(daemon
+        .resolve_cli_proxy_credential_with_method(
+            "codex",
+            "CI GitHub",
+            "POST",
+            "https://api.github.com/repos/k0ngk0ng/wire-pass/actions/runs",
+            Some(&lease.lease_id),
+        )
+        .is_err());
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 2);
+
+    assert!(daemon
+        .resolve_cli_proxy_credential_with_method(
+            "codex",
+            "CI GitHub",
+            "GET",
+            "https://api.github.com/repos/other/repo/actions/runs",
+            Some(&lease.lease_id),
+        )
+        .is_err());
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 2);
+
+    assert!(daemon
+        .resolve_cli_totp("codex", "CI GitHub", Some(&lease.lease_id))
+        .is_err());
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 2);
+
+    let ok_cred = daemon
+        .resolve_cli_proxy_credential_with_method(
+            "codex",
+            "CI GitHub",
+            "GET",
+            "https://api.github.com/repos/k0ngk0ng/wire-pass/actions/runs?per_page=5",
+            Some(&lease.lease_id),
+        )
+        .unwrap();
+    assert_eq!(ok_cred.reference, "CI GitHub");
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 1);
+
+    let _ = daemon
+        .update_entry(
+            entry.uuid,
+            EntryMutationInput {
+                group_uuid: Some(root),
+                group_name: None,
+                title: "CI GitHub".to_string(),
+                username: Some("bot".to_string()),
+                password: Some("ghp_v2_rotated".to_string()),
+                url: Some("https://api.github.com".to_string()),
+                urls: None,
+                notes: None,
+                tags: Some(vec![]),
+                totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+                ssh_private_key: None,
+                custom_fields: Some(BTreeMap::new()),
+                ai_policy: Some(AiEntryPolicy {
+                    allow_run: false,
+                    allow_proxy: true,
+                    allowed_hosts: vec!["api.github.com".to_string()],
+                    inject_header: Some("Authorization: Bearer {{secret}}".to_string()),
+                    require_biometric: false,
+                }),
+            },
+        )
+        .unwrap();
+
+    assert!(daemon
+        .resolve_cli_proxy_credential_with_method(
+            "codex",
+            "CI GitHub",
+            "GET",
+            "https://api.github.com/repos/k0ngk0ng/wire-pass/actions/runs",
+            Some(&lease.lease_id),
+        )
+        .is_err());
+
+    let _ = daemon
+        .grant_lease("other-agent", vec!["CI GitHub".to_string()], 300, 3)
+        .unwrap();
+    let revoked = daemon.revoke_caller_leases("codex");
+    assert_eq!(revoked, 1);
+    assert_eq!(daemon.list_leases().len(), 1);
+    assert_eq!(daemon.list_leases()[0].caller, "other-agent");
+}
+
+#[tokio::test]
+async fn p1_async_approval_queue_supports_narrowing_challenge_binding_and_lock_cancel() {
+    use wire_pass_daemon::approval::{
+        ApprovalDecisionInput, ApprovalDecisionKind, ApprovalQueue, PendingApprovalCreate,
+    };
+
+    let queue = ApprovalQueue::new();
+    let (pending, rx) = queue.submit(PendingApprovalCreate {
+        caller: "codex".to_string(),
+        action: "cli_proxy".to_string(),
+        target: "https://api.github.com/repos/a/b/actions/runs".to_string(),
+        entry_uuids: vec![uuid::Uuid::new_v4()],
+        entry_titles: vec!["CI GitHub".to_string()],
+        method: Some("GET".to_string()),
+        path: Some("/repos/a/b/actions/runs".to_string()),
+        reason: Some("check build status".to_string()),
+        require_biometric: false,
+        timeout_secs: 60,
+    });
+    assert_eq!(queue.list_pending().len(), 1);
+
+    assert!(queue
+        .decide(
+            &pending.request_id,
+            ApprovalDecisionInput {
+                decision: ApprovalDecisionKind::ApproveOnce,
+                version: pending.version,
+                challenge_nonce: "wrong-nonce".to_string(),
+                ttl_secs: None,
+                max_uses: None,
+                allowed_methods: None,
+                allowed_path_prefixes: None,
+                approver_device: Some("desktop".to_string()),
+            },
+        )
+        .is_err());
+
+    let decided = queue
+        .decide(
+            &pending.request_id,
+            ApprovalDecisionInput {
+                decision: ApprovalDecisionKind::ApproveLease,
+                version: pending.version,
+                challenge_nonce: pending.challenge_nonce.clone(),
+                ttl_secs: Some(300),
+                max_uses: Some(2),
+                allowed_methods: Some(vec!["GET".to_string()]),
+                allowed_path_prefixes: Some(vec!["/repos/a/b/actions/runs".to_string()]),
+                approver_device: Some("desktop".to_string()),
+            },
+        )
+        .unwrap();
+    assert_eq!(decided.outcome, "approved_lease");
+    assert!(queue.list_pending().is_empty());
+
+    let resolution = rx.await.unwrap();
+    assert_eq!(resolution.decision, ApprovalDecisionKind::ApproveLease);
+    assert_eq!(resolution.max_uses, Some(2));
+    assert_eq!(resolution.allowed_methods, vec!["GET".to_string()]);
+
+    let (_pending2, rx2) = queue.submit(PendingApprovalCreate {
+        caller: "codex".to_string(),
+        action: "cli_proxy".to_string(),
+        target: "https://api.github.com/repos/a/b/actions/runs".to_string(),
+        entry_uuids: vec![],
+        entry_titles: vec!["CI GitHub".to_string()],
+        method: Some("GET".to_string()),
+        path: Some("/repos/a/b/actions/runs".to_string()),
+        reason: None,
+        require_biometric: false,
+        timeout_secs: 60,
+    });
+    let cancelled = queue.cancel_all("vault_locked");
+    assert_eq!(cancelled, 1);
+    let res2 = rx2.await.unwrap();
+    assert_eq!(res2.decision, ApprovalDecisionKind::Deny);
+    assert!(queue.list_history().len() >= 2);
+}
+
+#[test]
+fn p2_lan_mobile_approver_pairs_verifies_ed25519_signatures_and_rejects_public_ips() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::net::IpAddr;
+    use wire_pass_daemon::approval::ApprovalDecisionKind;
+    use wire_pass_daemon::lan_approver::{
+        canonical_decision_payload, canonical_poll_payload, is_private_lan_ip, LanApproverManager,
+        LanSignedDecisionPayload,
+    };
+
+    assert!(is_private_lan_ip("192.168.1.20".parse::<IpAddr>().unwrap()));
+    assert!(is_private_lan_ip("10.0.0.5".parse::<IpAddr>().unwrap()));
+    assert!(is_private_lan_ip("172.16.0.9".parse::<IpAddr>().unwrap()));
+    assert!(is_private_lan_ip("100.64.12.3".parse::<IpAddr>().unwrap()));
+    assert!(!is_private_lan_ip("8.8.8.8".parse::<IpAddr>().unwrap()));
+    assert!(!is_private_lan_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+
+    let mut mgr = LanApproverManager::new();
+    let pairing = mgr.start_pairing(vec!["http://192.168.1.10:47892".to_string()]);
+
+    let phone_key = SigningKey::from_bytes(&[7u8; 32]);
+    let phone_pub_b64 = B64.encode(phone_key.verifying_key().to_bytes());
+
+    assert!(mgr
+        .complete_pairing(&pairing.pair_id, "000000", "iPhone-j", &phone_pub_b64)
+        .is_err());
+
+    let paired = mgr
+        .complete_pairing(
+            &pairing.pair_id,
+            &pairing.pair_code,
+            "iPhone-j",
+            &phone_pub_b64,
+        )
+        .unwrap();
+    assert_eq!(paired.name, "iPhone-j");
+    assert_eq!(mgr.list_devices().len(), 1);
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let poll_msg = canonical_poll_payload("GET", "/lan/v1/pending", now_ts);
+    let poll_sig = B64.encode(phone_key.sign(poll_msg.as_bytes()).to_bytes());
+    assert!(mgr
+        .verify_poll_auth(
+            &paired.device_id,
+            "GET",
+            "/lan/v1/pending",
+            now_ts,
+            &poll_sig
+        )
+        .is_ok());
+    assert!(mgr
+        .verify_poll_auth(
+            &paired.device_id,
+            "GET",
+            "/lan/v1/pending",
+            now_ts - 120,
+            &poll_sig
+        )
+        .is_err());
+
+    let decision_payload = LanSignedDecisionPayload {
+        request_id: "req-1".to_string(),
+        version: 1,
+        challenge_nonce: "nonce-abc".to_string(),
+        decision: ApprovalDecisionKind::ApproveLease,
+        ttl_secs: Some(300),
+        max_uses: Some(2),
+        allowed_methods: Some(vec!["GET".to_string()]),
+        allowed_path_prefixes: Some(vec!["/repos/a/b/actions/runs".to_string()]),
+    };
+    let canon = canonical_decision_payload(&decision_payload);
+    let dec_sig = B64.encode(phone_key.sign(canon.as_bytes()).to_bytes());
+    assert_eq!(
+        mgr.verify_signed_decision(&paired.device_id, &decision_payload, &dec_sig)
+            .unwrap(),
+        "iPhone-j"
+    );
+
+    let mut tampered = decision_payload.clone();
+    tampered.max_uses = Some(50);
+    assert!(mgr
+        .verify_signed_decision(&paired.device_id, &tampered, &dec_sig)
+        .is_err());
+
+    assert!(mgr.remove_device(&paired.device_id));
+    assert!(mgr
+        .verify_signed_decision(&paired.device_id, &decision_payload, &dec_sig)
+        .is_err());
+}
+
+#[test]
+fn p2_local_sdk_gateway_resolves_bound_lease_and_blocks_wrong_method_or_revoked_token() {
+    use std::collections::BTreeMap;
+    use wire_pass_core::kdbx_model::AiEntryPolicy;
+    use wire_pass_daemon::state::LeaseScopeInput;
+
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let root = daemon.list_groups().unwrap().uuid;
+    let entry = daemon
+        .create_entry(EntryMutationInput {
+            group_uuid: Some(root),
+            group_name: None,
+            title: "OpenAI SDK".to_string(),
+            username: Some("api".to_string()),
+            password: Some("sk-test-gateway-999".to_string()),
+            url: Some("https://api.openai.com".to_string()),
+            urls: None,
+            notes: None,
+            tags: Some(vec![]),
+            totp_secret: None,
+            ssh_private_key: None,
+            custom_fields: Some(BTreeMap::new()),
+            ai_policy: Some(AiEntryPolicy {
+                allow_run: false,
+                allow_proxy: true,
+                allowed_hosts: vec!["api.openai.com".to_string()],
+                inject_header: Some("Authorization: Bearer {{secret}}".to_string()),
+                require_biometric: false,
+            }),
+        })
+        .unwrap();
+
+    let lease = daemon
+        .grant_scoped_lease(
+            "sdk-task",
+            LeaseScopeInput {
+                allowed_entries: vec![entry.uuid.to_string()],
+                allowed_actions: vec!["cli_proxy".to_string()],
+                allowed_methods: vec!["POST".to_string()],
+                allowed_path_prefixes: vec!["/v1/responses".to_string()],
+                ttl_secs: 300,
+                max_uses: 2,
+            },
+        )
+        .unwrap();
+    let gw = daemon.mint_gateway_token(&lease.lease_id).unwrap();
+
+    assert!(daemon
+        .resolve_gateway_request(
+            &gw.gateway_token,
+            &entry.uuid.to_string(),
+            "DELETE",
+            "/v1/files"
+        )
+        .is_err());
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 2);
+
+    let resolved = daemon
+        .resolve_gateway_request(
+            &gw.gateway_token,
+            &entry.uuid.to_string(),
+            "POST",
+            "/v1/responses",
+        )
+        .unwrap();
+    assert_eq!(resolved.upstream_url, "https://api.openai.com/v1/responses");
+    assert_eq!(resolved.secret_value.as_str(), "sk-test-gateway-999");
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 1);
+
+    daemon.revoke_lease(&lease.lease_id).unwrap();
+    assert!(daemon
+        .resolve_gateway_request(
+            &gw.gateway_token,
+            &entry.uuid.to_string(),
+            "POST",
+            "/v1/responses",
+        )
+        .is_err());
+}

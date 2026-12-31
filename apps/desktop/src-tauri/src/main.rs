@@ -789,11 +789,19 @@ fn start_embedded_daemon(
     let state_arc = Arc::clone(&daemon_arc);
     let summon_app = app.clone();
     let unlocked_app = app.clone();
+    let approval_app = app.clone();
     let app_state = AppState::new_with_roles(
         daemon_arc,
         Arc::new(bearer_token.clone()),
         Arc::new(client_token),
     )
+    .with_async_approval_queue(true)
+    .with_approval_callback(move || {
+        let app_for_main = approval_app.clone();
+        let _ = approval_app.run_on_main_thread(move || {
+            dispatch_window_event(&app_for_main, "wirepass-approval-requested", true);
+        });
+    })
         .with_unlock_callback(move || {
             mark_pending_browser_unlock(&summon_app);
             let app_for_main = summon_app.clone();

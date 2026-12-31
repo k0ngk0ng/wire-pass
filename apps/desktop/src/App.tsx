@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 're
 import {
   AgentLease,
   AiEntryPolicy,
+  ApprovalHistoryItem,
   AttachmentDataDto,
   AuditEvent,
   BackupStatusDto,
@@ -22,12 +23,15 @@ import {
   EntrySummaryDto,
   GroupNodeDto,
   HistoryItemDto,
+  LanApproverStatus,
   LoadedSshEntryDto,
+  PendingApproval,
   QuickUnlockSlotInfo,
   SyncStatusDto,
   SyncTarget,
   UpdateCheckResult
 } from './api';
+import { AuthorizationCenter } from './AuthorizationCenter';
 import {
   ArrowLeftIcon,
   BotIcon,
@@ -573,6 +577,9 @@ function AppContent({
     window.localStorage.setItem('wirepass.biokey.mode', bioKeyMode);
   }, [bioKeyMode]);
   const [leases, setLeases] = useState<AgentLease[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>([]);
+  const [lanApproverStatus, setLanApproverStatus] = useState<LanApproverStatus | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
   const [error, setError] = useState<string | null>(null);
@@ -595,6 +602,19 @@ function AppContent({
       setBioKeyPort(detectedBioKeyPort);
     }
   }, [bioDevices, bioKeyPort, detectedBioKeyPort]);
+
+  useEffect(() => {
+    if (!token || !status || status.locked) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void client
+        .pendingApprovals()
+        .then((items) => setPendingApprovals(items))
+        .catch(() => null);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [client, token, status]);
 
   useEffect(() => {
     if (nav !== 'biometrics') {
@@ -702,15 +722,21 @@ function AppContent({
       setBackupStatus(bStat);
 
       if (!st.locked) {
-        const [groups, list, leaseList, audit] = await Promise.all([
+        const [groups, list, leaseList, pendingList, histList, lanStat, audit] = await Promise.all([
           client.listGroups(),
           client.listEntries(true),
           client.cliLeases().catch(() => []),
+          client.pendingApprovals().catch(() => []),
+          client.approvalHistory().catch(() => []),
+          client.lanApproverStatus().catch(() => null),
           client.auditEvents().catch(() => [])
         ]);
         setGroupRoot(groups);
         setEntries(list);
         setLeases(leaseList);
+        setPendingApprovals(pendingList);
+        setApprovalHistory(histList);
+        setLanApproverStatus(lanStat);
         setAuditEvents(audit);
         if (!wasUnlockedRef.current) {
           wasUnlockedRef.current = true;
@@ -1651,6 +1677,11 @@ function AppContent({
     const onStateChanged = () => {
       void refresh();
     };
+    const onApprovalRequested = () => {
+      setShowWizard(false);
+      setNav('biometrics');
+      void refresh();
+    };
     const runIfEntryReady = (action: EntryShortcutAction) => () => {
       if (entryShortcutReady) {
         void entryActionRef.current(action);
@@ -1672,6 +1703,7 @@ function AppContent({
     window.addEventListener('wirepass-new-entry', onNewEntry);
     window.addEventListener('wirepass-lock', onLockEvent);
     window.addEventListener('wirepass-state-changed', onStateChanged);
+    window.addEventListener('wirepass-approval-requested', onApprovalRequested);
     window.addEventListener('wirepass-entry-copy-password', onEntryCopyPassword);
     window.addEventListener('wirepass-entry-copy-username', onEntryCopyUsername);
     window.addEventListener('wirepass-entry-copy-totp', onEntryCopyTotp);
@@ -1689,6 +1721,7 @@ function AppContent({
       window.removeEventListener('wirepass-new-entry', onNewEntry);
       window.removeEventListener('wirepass-lock', onLockEvent);
       window.removeEventListener('wirepass-state-changed', onStateChanged);
+      window.removeEventListener('wirepass-approval-requested', onApprovalRequested);
       window.removeEventListener('wirepass-entry-copy-password', onEntryCopyPassword);
       window.removeEventListener('wirepass-entry-copy-username', onEntryCopyUsername);
       window.removeEventListener('wirepass-entry-copy-totp', onEntryCopyTotp);
@@ -3246,8 +3279,10 @@ function AppContent({
               onClick={() => setNav('biometrics')}
             >
               <FingerprintIcon size={15} />
-              <span className="nav-label">{t('指纹设备', 'Biometrics')}</span>
-              <span className="nav-count">{bioDevices.length}</span>
+              <span className="nav-label">{t('授权与设备', 'Auth & Bio')}</span>
+              <span className="nav-count">
+                {pendingApprovals.length > 0 ? pendingApprovals.length : bioDevices.length}
+              </span>
             </button>
             <button
               type="button"
@@ -3614,46 +3649,18 @@ function AppContent({
                 )}
               </div>
 
-              <div className="panel">
-                <div className="section-head">
-                  <div className="title-with-icon">
-                    <BotIcon size={16} />
-                    <h2>{t('活跃 AI CLI 租约', 'Active AI CLI Leases')}</h2>
-                  </div>
-                  <span className="badge">{leases.length}</span>
-                </div>
-                <div className="card-list">
-                  {leases.length === 0 ? (
-                    <div className="empty-box">{t('当前无活跃 CLI 租约', 'No active CLI leases')}</div>
-                  ) : (
-                    leases.map((lease) => (
-                      <div key={lease.lease_id} className="device-card">
-                        <div className="entry-text">
-                          <span className="entry-title">{lease.caller}</span>
-                          <span className="entry-sub mono">
-                            {t(
-                              `剩余 ${lease.remaining_uses} 次 · 截止 ${formatDateTime(lease.expires_at, locale)}`,
-                              `${lease.remaining_uses} uses left · Expires ${formatDateTime(lease.expires_at, locale)}`
-                            )}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn danger-ghost compact-btn"
-                          onClick={() =>
-                            void client
-                              .revokeLease(lease.lease_id)
-                              .then(() => refresh())
-                              .then(() => notify(t('已吊销租约', 'Lease revoked')))
-                          }
-                        >
-                          {t('吊销', 'Revoke')}
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
+              <AuthorizationCenter
+                client={client}
+                daemonUrl={daemonUrl}
+                locale={locale}
+                pending={pendingApprovals}
+                leases={leases}
+                history={approvalHistory}
+                lanStatus={lanApproverStatus}
+                onRefresh={refresh}
+                onCopy={handleCopy}
+                onNotify={notify}
+              />
             </div>
 
             <div className="page-col">

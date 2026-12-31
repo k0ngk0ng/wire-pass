@@ -2395,3 +2395,68 @@ select.input {
   color: #fda4af;
   word-break: break-all;
 }
+
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid rgba(250, 204, 21, 0.35);
+}
+
+.approval-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.approval-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.compact-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.compact-num .input {
+  width: 68px;
+  padding: 4px 8px;
+  height: 28px;
+}
+
+.lan-pair-box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.38);
+  border: 1px solid var(--border);
+}
+
+.lan-qr-box {
+  width: 148px;
+  height: 148px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #ffffff;
+  padding: 6px;
+}
+
+.lan-qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}

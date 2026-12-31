@@ -1,25 +1,35 @@
+use crate::approval::{
+    ApprovalDecisionInput, ApprovalDecisionKind, ApprovalHistoryItem, ApprovalQueue,
+    ApprovalResolution, PendingApproval, PendingApprovalCreate,
+};
 use crate::audit::AuditEvent;
 use crate::broker::{
     execute_proxy_http_request, run_with_injected_secrets, BrokerExecResult, ProxyCallResult,
 };
 use crate::clipboard::{clear_clipboard_if_ours, copy_concealed_with_auto_clear};
 use crate::error::DaemonError;
+use crate::lan_approver::{
+    build_lan_approver_router, detect_private_lan_urls, ActiveLanPairing, LanApproverManager,
+    LanApproverState, LanApproverStatus, DEFAULT_LAN_APPROVER_PORT,
+};
 use crate::quick_unlock::QuickUnlockSlotInfo;
 use crate::state::{
     bind_biokey_secret, read_verified_biokey_secret_cancellable, AgentLease, BackupStatusDto,
     BioKeyBindResult, DaemonCore, DaemonStatus, EntryDetailDto, EntryMutationInput,
-    EntrySshPolicyInput, EntrySummaryDto, GroupNodeDto, LoadedSshEntryDto, SyncStatusDto,
+    EntrySshPolicyInput, EntrySummaryDto, GatewayTokenDto, GroupNodeDto, LeaseScopeInput,
+    LoadedSshEntryDto, SyncStatusDto,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -89,7 +99,12 @@ pub struct AppState {
     pub biokey_hid_status: Arc<StdMutex<BioKeyHidLiveStatus>>,
     pub on_unlock_requested: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_unlocked: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_approval_requested: Option<Arc<dyn Fn() + Send + Sync>>,
     pub unlock_notify: Arc<tokio::sync::Notify>,
+    pub approvals: ApprovalQueue,
+    pub use_async_approval_queue: bool,
+    pub lan_approver: Arc<StdMutex<LanApproverManager>>,
+    pub lan_server_shutdown: Arc<StdMutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl AppState {
@@ -119,7 +134,31 @@ impl AppState {
             })),
             on_unlock_requested: None,
             on_unlocked: None,
+            on_approval_requested: None,
             unlock_notify: Arc::new(tokio::sync::Notify::new()),
+            approvals: ApprovalQueue::new(),
+            use_async_approval_queue: false,
+            lan_approver: Arc::new(StdMutex::new(LanApproverManager::new())),
+            lan_server_shutdown: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    pub fn with_async_approval_queue(mut self, enabled: bool) -> Self {
+        self.use_async_approval_queue = enabled;
+        self
+    }
+
+    pub fn with_approval_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_approval_requested = Some(Arc::new(callback));
+        self
+    }
+
+    pub fn notify_approval_requested(&self) {
+        if let Some(cb) = &self.on_approval_requested {
+            cb();
         }
     }
 
@@ -360,8 +399,29 @@ pub struct CliTotpRequest {
 pub struct GrantLeaseRequest {
     pub caller: String,
     pub allowed_entries: Vec<String>,
+    #[serde(default)]
+    pub allowed_actions: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
     pub ttl_secs: u64,
     pub max_uses: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeCallerRequest {
+    pub caller: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MintGatewayTokenRequest {
+    pub lease_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EnableLanApproverRequest {
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -562,7 +622,27 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/cli/leases",
             get(handle_list_leases).post(handle_grant_lease),
         )
+        .route("/v1/cli/leases/revoke-caller", post(handle_revoke_caller))
         .route("/v1/cli/leases/{id}/revoke", post(handle_revoke_lease))
+        .route("/v1/approvals/pending", get(handle_list_pending_approvals))
+        .route("/v1/approvals/history", get(handle_list_approval_history))
+        .route("/v1/approvals/{id}/decide", post(handle_decide_approval))
+        .route("/v1/gateway/tokens", post(handle_mint_gateway_token))
+        .route("/v1/gw/{entry}/{*upstream_path}", any(handle_sdk_gateway))
+        .route("/v1/lan-approver/status", get(handle_lan_approver_status))
+        .route("/v1/lan-approver/enable", post(handle_lan_approver_enable))
+        .route(
+            "/v1/lan-approver/disable",
+            post(handle_lan_approver_disable),
+        )
+        .route(
+            "/v1/lan-approver/pair/start",
+            post(handle_lan_approver_pair_start),
+        )
+        .route(
+            "/v1/lan-approver/devices/{id}",
+            delete(handle_lan_approver_remove_device),
+        )
         .route("/v1/bio/devices", get(handle_bio_devices))
         .route("/v1/bio/quick-enroll", post(handle_bio_quick_enroll))
         .route("/v1/bio/quick-clear", post(handle_bio_quick_clear))
@@ -818,6 +898,7 @@ async fn handle_lock(
         serde_json::from_slice::<LockRequest>(&body).unwrap_or_default()
     };
     let clear_override = req.keep_ssh_keys.map(|keep| !keep);
+    st.approvals.cancel_all("cancelled_on_lock");
     let mut daemon = st.daemon.lock().await;
     daemon.lock_with_options("api_requested", clear_override);
     Ok(Json(daemon.status()))
@@ -1089,6 +1170,37 @@ async fn handle_cli_list(
     Ok(Json(items))
 }
 
+async fn await_queued_approval(
+    st: &AppState,
+    create: PendingApprovalCreate,
+) -> Result<ApprovalResolution, (StatusCode, Json<ApiErrorBody>)> {
+    let timeout_secs = create.timeout_secs.clamp(5, 300);
+    let (pending, rx) = st.approvals.submit(create);
+    let req_id = pending.request_id.clone();
+    st.notify_approval_requested();
+    let resolution =
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "approval request cancelled",
+                ));
+            }
+            Err(_) => {
+                let _ = st.approvals.cancel_request(&req_id, "expired");
+                return Err(err_resp(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "approval request timed out",
+                ));
+            }
+        };
+    if resolution.decision == ApprovalDecisionKind::Deny {
+        return Err(err_resp(StatusCode::FORBIDDEN, "user denied request"));
+    }
+    Ok(resolution)
+}
+
 async fn handle_cli_run(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1096,7 +1208,48 @@ async fn handle_cli_run(
 ) -> Result<Json<BrokerExecResult>, (StatusCode, Json<ApiErrorBody>)> {
     let _ = check_client_auth(&headers, &st)?;
     let preview = req.command.join(" ");
-    let injected = {
+    let injected = if st.use_async_approval_queue && req.lease_id.is_none() {
+        let prep = {
+            let mut daemon = st.daemon.lock().await;
+            daemon
+                .prepare_cli_run_approval(&req.caller, &preview, &req.env_refs)
+                .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?
+        };
+        let resolution = await_queued_approval(
+            &st,
+            PendingApprovalCreate {
+                caller: req.caller.clone(),
+                action: "cli_run".to_string(),
+                target: prep.target,
+                entry_uuids: prep.entry_uuids,
+                entry_titles: prep.entry_titles,
+                method: None,
+                path: None,
+                reason: None,
+                require_biometric: prep.require_biometric,
+                timeout_secs: 120,
+            },
+        )
+        .await?;
+        let mut daemon = st.daemon.lock().await;
+        if resolution.decision == ApprovalDecisionKind::ApproveLease {
+            let refs: Vec<String> = req.env_refs.iter().map(|(_, r)| r.clone()).collect();
+            let _ = daemon.grant_scoped_lease(
+                &req.caller,
+                LeaseScopeInput {
+                    allowed_entries: refs,
+                    allowed_actions: vec!["cli_run".to_string()],
+                    allowed_methods: Vec::new(),
+                    allowed_path_prefixes: Vec::new(),
+                    ttl_secs: resolution.ttl_secs.unwrap_or(300),
+                    max_uses: resolution.max_uses.unwrap_or(5).saturating_sub(1).max(1),
+                },
+            );
+        }
+        daemon
+            .resolve_cli_run_secrets_approved(&req.caller, &preview, &req.env_refs)
+            .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?
+    } else {
         let mut daemon = st.daemon.lock().await;
         daemon
             .resolve_cli_run_secrets(
@@ -1118,12 +1271,63 @@ async fn handle_cli_proxy(
     Json(req): Json<CliProxyRequest>,
 ) -> Result<Json<ProxyCallResult>, (StatusCode, Json<ApiErrorBody>)> {
     let _ = check_client_auth(&headers, &st)?;
-    let cred = {
+    let cred = if st.use_async_approval_queue && req.lease_id.is_none() {
+        let prep = {
+            let mut daemon = st.daemon.lock().await;
+            daemon
+                .prepare_cli_proxy_approval(&req.caller, &req.entry, &req.method, &req.url)
+                .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?
+        };
+        let resolution = await_queued_approval(
+            &st,
+            PendingApprovalCreate {
+                caller: req.caller.clone(),
+                action: "cli_proxy".to_string(),
+                target: prep.target,
+                entry_uuids: prep.entry_uuids,
+                entry_titles: prep.entry_titles,
+                method: prep.method.clone(),
+                path: prep.path.clone(),
+                reason: None,
+                require_biometric: prep.require_biometric,
+                timeout_secs: 120,
+            },
+        )
+        .await?;
+        let mut daemon = st.daemon.lock().await;
+        if resolution.decision == ApprovalDecisionKind::ApproveLease {
+            let methods = if resolution.allowed_methods.is_empty() {
+                prep.method.into_iter().collect()
+            } else {
+                resolution.allowed_methods
+            };
+            let prefixes = if resolution.allowed_path_prefixes.is_empty() {
+                prep.path.into_iter().collect()
+            } else {
+                resolution.allowed_path_prefixes
+            };
+            let _ = daemon.grant_scoped_lease(
+                &req.caller,
+                LeaseScopeInput {
+                    allowed_entries: vec![req.entry.clone()],
+                    allowed_actions: vec!["cli_proxy".to_string()],
+                    allowed_methods: methods,
+                    allowed_path_prefixes: prefixes,
+                    ttl_secs: resolution.ttl_secs.unwrap_or(300),
+                    max_uses: resolution.max_uses.unwrap_or(5).saturating_sub(1).max(1),
+                },
+            );
+        }
+        daemon
+            .resolve_cli_proxy_credential_approved(&req.caller, &req.entry, &req.method, &req.url)
+            .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?
+    } else {
         let mut daemon = st.daemon.lock().await;
         daemon
-            .resolve_cli_proxy_credential(
+            .resolve_cli_proxy_credential_with_method(
                 &req.caller,
                 &req.entry,
+                &req.method,
                 &req.url,
                 req.lease_id.as_deref(),
             )
@@ -1161,14 +1365,47 @@ async fn handle_cli_totp(
 ) -> Result<Json<TotpApiResponse>, (StatusCode, Json<ApiErrorBody>)> {
     let _ = check_client_auth(&headers, &st)?;
     let caller = req.caller.as_deref().unwrap_or("cli");
-    let mut daemon = st.daemon.lock().await;
-    let (code, remaining_secs) = daemon
-        .resolve_cli_totp(caller, &req.entry, req.lease_id.as_deref())
-        .map_err(|e| match e {
-            DaemonError::PolicyDenied(_) => err_resp(StatusCode::FORBIDDEN, e.to_string()),
-            DaemonError::VaultLocked => err_resp(StatusCode::LOCKED, e.to_string()),
-            _ => err_resp(StatusCode::NOT_FOUND, e.to_string()),
-        })?;
+    let (code, remaining_secs) = if st.use_async_approval_queue && req.lease_id.is_none() {
+        let prep = {
+            let mut daemon = st.daemon.lock().await;
+            daemon
+                .prepare_cli_totp_approval(caller, &req.entry)
+                .map_err(|e| match e {
+                    DaemonError::PolicyDenied(_) => err_resp(StatusCode::FORBIDDEN, e.to_string()),
+                    DaemonError::VaultLocked => err_resp(StatusCode::LOCKED, e.to_string()),
+                    _ => err_resp(StatusCode::NOT_FOUND, e.to_string()),
+                })?
+        };
+        let _ = await_queued_approval(
+            &st,
+            PendingApprovalCreate {
+                caller: caller.to_string(),
+                action: "cli_totp".to_string(),
+                target: prep.target,
+                entry_uuids: prep.entry_uuids,
+                entry_titles: prep.entry_titles,
+                method: None,
+                path: None,
+                reason: None,
+                require_biometric: prep.require_biometric,
+                timeout_secs: 60,
+            },
+        )
+        .await?;
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .resolve_cli_totp_approved(caller, &req.entry)
+            .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?
+    } else {
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .resolve_cli_totp(caller, &req.entry, req.lease_id.as_deref())
+            .map_err(|e| match e {
+                DaemonError::PolicyDenied(_) => err_resp(StatusCode::FORBIDDEN, e.to_string()),
+                DaemonError::VaultLocked => err_resp(StatusCode::LOCKED, e.to_string()),
+                _ => err_resp(StatusCode::NOT_FOUND, e.to_string()),
+            })?
+    };
     Ok(Json(TotpApiResponse {
         code,
         remaining_secs,
@@ -1192,9 +1429,306 @@ async fn handle_grant_lease(
     check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let lease = daemon
-        .grant_lease(&req.caller, req.allowed_entries, req.ttl_secs, req.max_uses)
+        .grant_scoped_lease(
+            &req.caller,
+            LeaseScopeInput {
+                allowed_entries: req.allowed_entries,
+                allowed_actions: req.allowed_actions,
+                allowed_methods: req.allowed_methods,
+                allowed_path_prefixes: req.allowed_path_prefixes,
+                ttl_secs: req.ttl_secs,
+                max_uses: req.max_uses,
+            },
+        )
         .map_err(|e| err_resp(StatusCode::LOCKED, e.to_string()))?;
     Ok(Json(lease))
+}
+
+async fn handle_revoke_caller(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeCallerRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let mut daemon = st.daemon.lock().await;
+    let revoked = daemon.revoke_caller_leases(&req.caller);
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
+
+async fn handle_list_pending_approvals(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PendingApproval>>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    Ok(Json(st.approvals.list_pending()))
+}
+
+async fn handle_list_approval_history(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ApprovalHistoryItem>>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    Ok(Json(st.approvals.list_history()))
+}
+
+async fn handle_decide_approval(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ApprovalDecisionInput>,
+) -> Result<Json<ApprovalResolution>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let res = st
+        .approvals
+        .decide(&id, input)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_mint_gateway_token(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MintGatewayTokenRequest>,
+) -> Result<Json<GatewayTokenDto>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let mut daemon = st.daemon.lock().await;
+    let dto = daemon
+        .mint_gateway_token(&req.lease_id)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(dto))
+}
+
+async fn handle_sdk_gateway(
+    State(st): State<AppState>,
+    Path((entry, upstream_path)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, (StatusCode, Json<ApiErrorBody>)> {
+    let method = req.method().as_str().to_string();
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let full_path = format!("/{}{}", upstream_path.trim_start_matches('/'), query);
+    let headers = req.headers().clone();
+    let gw_token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| s.starts_with("wpgw_"))
+        .map(str::to_string)
+        .ok_or_else(|| err_resp(StatusCode::UNAUTHORIZED, "missing gateway token"))?;
+
+    let mut forward_headers = Vec::new();
+    for (k, v) in &headers {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("x-api-key")
+            || name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            forward_headers.push((name.to_string(), val.to_string()));
+        }
+    }
+
+    let body_bytes = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let body_str = if body_bytes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&body_bytes).into_owned())
+    };
+
+    let resolved = {
+        let mut daemon = st.daemon.lock().await;
+        daemon
+            .resolve_gateway_request(&gw_token, &entry, &method, &full_path)
+            .map_err(|e| match e {
+                DaemonError::Unauthorized(_) => err_resp(StatusCode::UNAUTHORIZED, e.to_string()),
+                _ => err_resp(StatusCode::FORBIDDEN, e.to_string()),
+            })?
+    };
+
+    let call = execute_proxy_http_request(
+        &method,
+        &resolved.upstream_url,
+        &resolved.allowed_hosts,
+        &resolved.inject_header,
+        &resolved.secret_value,
+        &forward_headers,
+        body_str,
+    )
+    .await;
+
+    match call {
+        Ok(res) => {
+            let outcome = format!("gw_http_{}", res.status);
+            {
+                let mut daemon = st.daemon.lock().await;
+                daemon.record_proxy_outcome(&resolved.caller, &resolved.upstream_url, &outcome);
+            }
+            let status = StatusCode::from_u16(res.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(status);
+            for (k, v) in res.headers {
+                if k.eq_ignore_ascii_case("transfer-encoding")
+                    || k.eq_ignore_ascii_case("content-length")
+                {
+                    continue;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            builder
+                .body(axum::body::Body::from(res.body))
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        Err(err) => {
+            let mut daemon = st.daemon.lock().await;
+            daemon.record_proxy_outcome(
+                &resolved.caller,
+                &resolved.upstream_url,
+                "gw_upstream_error",
+            );
+            Err(err_resp(StatusCode::BAD_GATEWAY, err.to_string()))
+        }
+    }
+}
+
+async fn handle_lan_approver_status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LanApproverStatus>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    Ok(Json(mgr.status()))
+}
+
+async fn handle_lan_approver_enable(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<LanApproverStatus>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let req: EnableLanApproverRequest = if body.is_empty() {
+        EnableLanApproverRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let port = req.port.unwrap_or(DEFAULT_LAN_APPROVER_PORT);
+    {
+        if let Ok(mut guard) = st.lan_server_shutdown.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| {
+            err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("bind LAN port failed: {e}"),
+            )
+        })?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let lan_urls = detect_private_lan_urls(actual_port);
+    let lan_state = LanApproverState {
+        manager: Arc::clone(&st.lan_approver),
+        approvals: st.approvals.clone(),
+    };
+    let router = build_lan_approver_router(lan_state);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut guard) = st.lan_server_shutdown.lock() {
+        *guard = Some(tx);
+    }
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    mgr.set_enabled(true, Some(format!("0.0.0.0:{actual_port}")), lan_urls);
+    Ok(Json(mgr.status()))
+}
+
+async fn handle_lan_approver_disable(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LanApproverStatus>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    if let Ok(mut guard) = st.lan_server_shutdown.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(());
+        }
+    }
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    mgr.set_enabled(false, None, Vec::new());
+    Ok(Json(mgr.status()))
+}
+
+async fn handle_lan_approver_pair_start(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ActiveLanPairing>, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    let urls = {
+        let st_now = mgr.status();
+        if !st_now.enabled {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "enable LAN mobile approver first",
+            ));
+        }
+        st_now.lan_urls
+    };
+    Ok(Json(mgr.start_pairing(urls)))
+}
+
+async fn handle_lan_approver_remove_device(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
+    check_admin_auth(&headers, &st)?;
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    if mgr.remove_device(&id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err_resp(StatusCode::NOT_FOUND, "paired device not found"))
+    }
 }
 
 async fn handle_revoke_lease(

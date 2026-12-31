@@ -52,6 +52,8 @@ object WirePassFfi {
         passphrase: Boolean,
         words: Int
     ): String
+    external fun ed25519Generate(): String
+    external fun ed25519Sign(seedB64: String, message: String): String
 
     fun unwrap(rawJson: String): Result<Any?> {
         return try {

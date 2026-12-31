@@ -1,9 +1,11 @@
+pub mod approval;
 pub mod audit;
 pub mod broker;
 pub mod clipboard;
 pub mod error;
 pub mod hardening;
 pub mod hitl;
+pub mod lan_approver;
 pub mod quick_unlock;
 pub mod server;
 pub mod ssh_agent;

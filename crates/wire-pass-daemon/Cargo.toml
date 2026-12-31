@@ -21,6 +21,7 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 libc.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

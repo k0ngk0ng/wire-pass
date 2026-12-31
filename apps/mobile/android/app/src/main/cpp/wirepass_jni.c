@@ -351,3 +351,21 @@ Java_com_k0ngk0ng_wirepass_WirePassFfi_generatePassword(
     );
     return finish_json(env, res);
 }
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_ed25519Generate(JNIEnv *env, jobject thiz) {
+    (void)thiz;
+    return finish_json(env, wire_pass_ed25519_generate());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_k0ngk0ng_wirepass_WirePassFfi_ed25519Sign(
+    JNIEnv *env, jobject thiz, jstring seed_b64, jstring message) {
+    (void)thiz;
+    const char *s = borrow_utf(env, seed_b64);
+    const char *m = borrow_utf(env, message);
+    char *res = wire_pass_ed25519_sign(s, m);
+    release_utf(env, seed_b64, s);
+    release_utf(env, message, m);
+    return finish_json(env, res);
+}

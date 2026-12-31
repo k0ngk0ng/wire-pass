@@ -735,12 +735,14 @@ class MainActivity : AppCompatActivity() {
         menu.menu.add(0, 2, 1, tr("新建数据库", "New Database"))
         if (BuildConfig.SYNC_ENABLED) {
             menu.menu.add(0, 3, 2, tr("连接远程", "Connect Remote"))
+            menu.menu.add(0, 4, 3, tr("局域网审批", "LAN Approver"))
         }
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> pickDbLauncher.launch(arrayOf("*/*"))
                 2 -> createDbLauncher.launch("WirePass.kdbx")
                 3 -> showRemoteDialog(null)
+                4 -> LanApproverDialog.show(this) { zh, en -> tr(zh, en) }
             }
             true
         }

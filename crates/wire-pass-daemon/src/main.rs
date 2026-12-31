@@ -108,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     write_restricted_file(&token_path, &client_token)?;
 
+    let use_queue = args.hitl == "queue";
     let app_state = if let Some(admin_path) = args.admin_token_file {
         let mut admin_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut admin_bytes);
@@ -121,8 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(admin_token),
             Arc::new(client_token),
         )
+        .with_async_approval_queue(use_queue)
     } else {
         AppState::new(Arc::clone(&daemon_arc), Arc::new(client_token))
+            .with_async_approval_queue(use_queue)
     };
     let router = build_router(app_state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;

@@ -36,6 +36,8 @@ char *wire_pass_sync_test(const char *target_json);
 char *wire_pass_session_set_read_only(int read_only);
 char *wire_pass_session_lock(void);
 char *wire_pass_generate_password(int length, int include_symbols, int passphrase, int words);
+char *wire_pass_ed25519_generate(void);
+char *wire_pass_ed25519_sign(const char *seed_b64, const char *message);
 void wire_pass_free_string(char *ptr);
 
 #ifdef __cplusplus

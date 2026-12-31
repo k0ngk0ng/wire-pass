@@ -14,7 +14,9 @@ use crate::ssh_agent::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ed25519_dalek::{Signer, VerifyingKey};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,8 +81,60 @@ pub struct AgentLease {
     pub lease_id: String,
     pub caller: String,
     pub allowed_entries: Vec<String>,
+    #[serde(default)]
+    pub allowed_entry_uuids: Vec<Uuid>,
+    #[serde(default)]
+    pub allowed_actions: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
+    #[serde(default)]
+    pub entry_versions: BTreeMap<Uuid, String>,
     pub expires_at: DateTime<Utc>,
     pub remaining_uses: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LeaseScopeInput {
+    pub allowed_entries: Vec<String>,
+    #[serde(default)]
+    pub allowed_actions: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
+    pub ttl_secs: u64,
+    pub max_uses: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayTokenDto {
+    pub gateway_token: String,
+    pub lease_id: String,
+    pub caller: String,
+    pub allowed_entry_uuids: Vec<Uuid>,
+    pub expires_at: DateTime<Utc>,
+    pub remaining_uses: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedGatewayRequest {
+    pub caller: String,
+    pub upstream_url: String,
+    pub allowed_hosts: Vec<String>,
+    pub inject_header: String,
+    pub secret_value: Zeroizing<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalPreparation {
+    pub entry_uuids: Vec<Uuid>,
+    pub entry_titles: Vec<String>,
+    pub require_biometric: bool,
+    pub target: String,
+    pub method: Option<String>,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +392,7 @@ pub struct DaemonCore {
     pending_browser_pairings: BTreeMap<String, (EphemeralSession, String)>,
     paired_browser_sessions: BTreeMap<String, EphemeralSession>,
     leases: BTreeMap<String, AgentLease>,
+    gateway_tokens: BTreeMap<String, String>,
     audit: AuditLog,
     sync_target: SyncTarget,
     last_sync_etag: Option<String>,
@@ -398,6 +453,7 @@ impl DaemonCore {
             pending_browser_pairings: BTreeMap::new(),
             paired_browser_sessions: BTreeMap::new(),
             leases: BTreeMap::new(),
+            gateway_tokens: BTreeMap::new(),
             audit: AuditLog::default(),
             sync_target: SyncTarget::None,
             last_sync_etag: None,
@@ -954,6 +1010,7 @@ impl DaemonCore {
         self.active_composite = None;
         self.last_activity = None;
         self.leases.clear();
+        self.gateway_tokens.clear();
         self.session_ssh_loaded_entries.clear();
         self.session_ssh_unloaded_entries.clear();
         clear_clipboard_if_ours();
@@ -1800,17 +1857,65 @@ impl DaemonCore {
         ttl_secs: u64,
         max_uses: u32,
     ) -> Result<AgentLease, DaemonError> {
+        self.grant_scoped_lease(
+            caller,
+            LeaseScopeInput {
+                allowed_entries,
+                allowed_actions: Vec::new(),
+                allowed_methods: Vec::new(),
+                allowed_path_prefixes: Vec::new(),
+                ttl_secs,
+                max_uses,
+            },
+        )
+    }
+
+    pub fn grant_scoped_lease(
+        &mut self,
+        caller: &str,
+        scope: LeaseScopeInput,
+    ) -> Result<AgentLease, DaemonError> {
         self.check_idle_timeout();
-        if self.open_db.is_none() {
-            return Err(DaemonError::VaultLocked);
+        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let mut allowed_entry_uuids = Vec::new();
+        let mut entry_versions = BTreeMap::new();
+        for reference in &scope.allowed_entries {
+            if let Some((entry, _, _)) = db.resolve_reference(reference) {
+                if !allowed_entry_uuids.contains(&entry.uuid) {
+                    allowed_entry_uuids.push(entry.uuid);
+                }
+                entry_versions.insert(entry.uuid, entry_policy_version(entry));
+            }
         }
+        let allowed_actions: Vec<String> = scope
+            .allowed_actions
+            .into_iter()
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let allowed_methods: Vec<String> = scope
+            .allowed_methods
+            .into_iter()
+            .map(|m| m.trim().to_ascii_uppercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let allowed_path_prefixes: Vec<String> = scope
+            .allowed_path_prefixes
+            .into_iter()
+            .filter_map(|p| normalize_path_prefix(&p))
+            .collect();
         let lease_id = Uuid::new_v4().to_string();
         let lease = AgentLease {
             lease_id: lease_id.clone(),
             caller: caller.to_string(),
-            allowed_entries,
-            expires_at: Utc::now() + ChronoDuration::seconds(ttl_secs.clamp(10, 3600) as i64),
-            remaining_uses: max_uses.clamp(1, 50),
+            allowed_entries: scope.allowed_entries,
+            allowed_entry_uuids,
+            allowed_actions,
+            allowed_methods,
+            allowed_path_prefixes,
+            entry_versions,
+            expires_at: Utc::now() + ChronoDuration::seconds(scope.ttl_secs.clamp(10, 3600) as i64),
+            remaining_uses: scope.max_uses.clamp(1, 50),
         };
         self.leases.insert(lease_id, lease.clone());
         self.audit
@@ -1831,39 +1936,265 @@ impl DaemonCore {
         self.leases
             .remove(lease_id)
             .ok_or_else(|| DaemonError::NotFound(lease_id.to_string()))?;
+        self.gateway_tokens.retain(|_, lid| lid != lease_id);
         self.audit.record("admin", "lease_revoke", lease_id, "ok");
         Ok(())
     }
 
+    pub fn revoke_caller_leases(&mut self, caller: &str) -> usize {
+        let to_remove: Vec<String> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.caller == caller)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = to_remove.len();
+        for id in &to_remove {
+            self.leases.remove(id);
+            self.gateway_tokens.retain(|_, lid| lid != id);
+        }
+        if count > 0 {
+            self.audit
+                .record("admin", "lease_revoke_caller", caller, "ok");
+        }
+        count
+    }
+
+    pub fn mint_gateway_token(&mut self, lease_id: &str) -> Result<GatewayTokenDto, DaemonError> {
+        self.check_idle_timeout();
+        if self.open_db.is_none() {
+            return Err(DaemonError::VaultLocked);
+        }
+        let now = Utc::now();
+        let lease = self
+            .leases
+            .get(lease_id)
+            .filter(|l| l.expires_at > now && l.remaining_uses > 0)
+            .ok_or_else(|| DaemonError::NotFound(format!("active lease {lease_id}")))?
+            .clone();
+        if !lease.allowed_actions.is_empty()
+            && !lease.allowed_actions.iter().any(|a| a == "cli_proxy")
+        {
+            return Err(DaemonError::PolicyDenied(
+                "lease does not allow proxy gateway access".to_string(),
+            ));
+        }
+        let mut raw = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut raw);
+        let token = format!("wpgw_{}", hex::encode(raw));
+        self.gateway_tokens
+            .insert(token.clone(), lease.lease_id.clone());
+        self.audit
+            .record(&lease.caller, "gateway_token_mint", &lease.lease_id, "ok");
+        Ok(GatewayTokenDto {
+            gateway_token: token,
+            lease_id: lease.lease_id,
+            caller: lease.caller,
+            allowed_entry_uuids: lease.allowed_entry_uuids,
+            expires_at: lease.expires_at,
+            remaining_uses: lease.remaining_uses,
+        })
+    }
+
+    pub fn resolve_gateway_request(
+        &mut self,
+        gateway_token: &str,
+        entry_ref: &str,
+        method: &str,
+        upstream_path: &str,
+    ) -> Result<ResolvedGatewayRequest, DaemonError> {
+        self.check_idle_timeout();
+        let lease_id = self
+            .gateway_tokens
+            .get(gateway_token)
+            .cloned()
+            .ok_or_else(|| {
+                DaemonError::Unauthorized("invalid or revoked gateway token".to_string())
+            })?;
+        let caller = self
+            .leases
+            .get(&lease_id)
+            .map(|l| l.caller.clone())
+            .ok_or_else(|| {
+                DaemonError::Unauthorized("expired or revoked gateway lease".to_string())
+            })?;
+        let base_origin = {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            let (entry, _, _) = db
+                .resolve_reference(entry_ref)
+                .ok_or_else(|| DaemonError::NotFound(entry_ref.to_string()))?;
+            let primary_url = entry.url().trim().to_string();
+            if !primary_url.is_empty() {
+                if let Ok(parsed) = url::Url::parse(&primary_url) {
+                    if let Some(host) = parsed.host_str() {
+                        let scheme = parsed.scheme();
+                        if let Some(port) = parsed.port() {
+                            format!("{scheme}://{host}:{port}")
+                        } else {
+                            format!("{scheme}://{host}")
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                entry
+                    .ai_policy()
+                    .allowed_hosts
+                    .first()
+                    .map(|h| format!("https://{}", h.trim().trim_start_matches("*.")))
+                    .unwrap_or_default()
+            }
+        };
+        if base_origin.is_empty() {
+            return Err(DaemonError::PolicyDenied(
+                "entry has no valid upstream origin for gateway".to_string(),
+            ));
+        }
+        let clean_path = if upstream_path.starts_with('/') {
+            upstream_path.to_string()
+        } else {
+            format!("/{upstream_path}")
+        };
+        let upstream_url = format!("{}{}", base_origin.trim_end_matches('/'), clean_path);
+        let cred = self.resolve_cli_proxy_credential_with_method(
+            &caller,
+            entry_ref,
+            method,
+            &upstream_url,
+            Some(&lease_id),
+        )?;
+        Ok(ResolvedGatewayRequest {
+            caller,
+            upstream_url,
+            allowed_hosts: cred.allowed_hosts,
+            inject_header: cred.inject_header,
+            secret_value: cred.secret_value,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_consume_lease(
+        &mut self,
+        caller: &str,
+        action: &str,
+        refs: &[String],
+        entry_uuids: &[Uuid],
+        entry_versions: &[(Uuid, String)],
+        method: Option<&str>,
+        url_path: Option<&str>,
+        lease_id: &str,
+    ) -> Result<(), DaemonError> {
+        let now = Utc::now();
+        let Some(lease) = self.leases.get_mut(lease_id) else {
+            return Err(DaemonError::PolicyDenied(
+                "invalid, expired, or unscoped lease".to_string(),
+            ));
+        };
+        if lease.caller != caller || lease.expires_at <= now || lease.remaining_uses == 0 {
+            return Err(DaemonError::PolicyDenied(
+                "invalid, expired, or unscoped lease".to_string(),
+            ));
+        }
+        let covers_entries = if !lease.allowed_entry_uuids.is_empty() && !entry_uuids.is_empty() {
+            entry_uuids
+                .iter()
+                .all(|u| lease.allowed_entry_uuids.contains(u))
+        } else {
+            refs.iter().all(|r| {
+                lease
+                    .allowed_entries
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(r))
+            })
+        };
+        if !covers_entries {
+            return Err(DaemonError::PolicyDenied(
+                "lease does not cover target entry".to_string(),
+            ));
+        }
+        for (uid, current_ver) in entry_versions {
+            if let Some(bound_ver) = lease.entry_versions.get(uid) {
+                if bound_ver != current_ver {
+                    return Err(DaemonError::PolicyDenied(
+                        "lease invalidated because entry credentials or policy changed".to_string(),
+                    ));
+                }
+            }
+        }
+        if !lease.allowed_actions.is_empty()
+            && !lease
+                .allowed_actions
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(action))
+        {
+            return Err(DaemonError::PolicyDenied(format!(
+                "lease does not allow action '{action}'"
+            )));
+        }
+        if !lease.allowed_methods.is_empty() {
+            let Some(m) = method else {
+                return Err(DaemonError::PolicyDenied(
+                    "lease requires matching HTTP method".to_string(),
+                ));
+            };
+            if !lease
+                .allowed_methods
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(m))
+            {
+                return Err(DaemonError::PolicyDenied(format!(
+                    "lease does not allow HTTP method '{m}'"
+                )));
+            }
+        }
+        if !lease.allowed_path_prefixes.is_empty() {
+            let Some(actual_path) = url_path else {
+                return Err(DaemonError::PolicyDenied(
+                    "lease requires matching request path".to_string(),
+                ));
+            };
+            let norm_actual = normalize_request_path(actual_path);
+            let path_ok = lease
+                .allowed_path_prefixes
+                .iter()
+                .any(|prefix| path_matches_prefix(&norm_actual, prefix));
+            if !path_ok {
+                return Err(DaemonError::PolicyDenied(format!(
+                    "lease does not allow path '{norm_actual}'"
+                )));
+            }
+        }
+        lease.remaining_uses -= 1;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn consume_or_approve_cli(
         &mut self,
         caller: &str,
         action: &str,
         target: &str,
         refs: &[String],
+        entry_uuids: &[Uuid],
+        entry_versions: &[(Uuid, String)],
+        method: Option<&str>,
+        url_path: Option<&str>,
         lease_id: Option<&str>,
     ) -> Result<(), DaemonError> {
         if let Some(id) = lease_id {
-            let now = Utc::now();
-            if let Some(lease) = self.leases.get_mut(id) {
-                let covers_all = refs.iter().all(|r| {
-                    lease
-                        .allowed_entries
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(r))
-                });
-                if lease.caller == caller
-                    && lease.expires_at > now
-                    && lease.remaining_uses > 0
-                    && covers_all
-                {
-                    lease.remaining_uses -= 1;
-                    return Ok(());
-                }
-            }
-            return Err(DaemonError::PolicyDenied(
-                "invalid, expired, or unscoped lease".to_string(),
-            ));
+            return self.try_consume_lease(
+                caller,
+                action,
+                refs,
+                entry_uuids,
+                entry_versions,
+                method,
+                url_path,
+                id,
+            );
         }
 
         let decision = self.approver.request_approval(&ApprovalRequest {
@@ -1875,7 +2206,19 @@ impl DaemonCore {
         match decision {
             ApprovalDecision::ApproveOnce => Ok(()),
             ApprovalDecision::ApproveLease { ttl_secs, max_uses } => {
-                let _ = self.grant_lease(caller, refs.to_vec(), ttl_secs, max_uses);
+                let _ = self.grant_scoped_lease(
+                    caller,
+                    LeaseScopeInput {
+                        allowed_entries: refs.to_vec(),
+                        allowed_actions: vec![action.to_string()],
+                        allowed_methods: method.map(|m| vec![m.to_string()]).unwrap_or_default(),
+                        allowed_path_prefixes: url_path
+                            .map(|p| vec![normalize_request_path(p)])
+                            .unwrap_or_default(),
+                        ttl_secs,
+                        max_uses,
+                    },
+                );
                 Ok(())
             }
             ApprovalDecision::Deny => {
@@ -1885,6 +2228,169 @@ impl DaemonCore {
         }
     }
 
+    pub fn prepare_cli_run_approval(
+        &mut self,
+        caller: &str,
+        command_preview: &str,
+        env_refs: &[(String, String)],
+    ) -> Result<ApprovalPreparation, DaemonError> {
+        self.check_idle_timeout();
+        let mut entry_uuids = Vec::new();
+        let mut entry_titles = Vec::new();
+        let mut require_biometric = false;
+        let mut denied_ref = None;
+        {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            for (_, reference) in env_refs {
+                let (entry, _, _) = db
+                    .resolve_reference(reference)
+                    .ok_or_else(|| DaemonError::NotFound(reference.clone()))?;
+                let policy = entry.ai_policy();
+                if !policy.allow_run {
+                    denied_ref = Some(reference.clone());
+                    break;
+                }
+                if entry.password().is_empty() {
+                    return Err(DaemonError::NotFound(format!(
+                        "entry '{reference}' has empty secret"
+                    )));
+                }
+                if policy.require_biometric {
+                    require_biometric = true;
+                }
+                entry_uuids.push(entry.uuid);
+                entry_titles.push(entry.title().to_string());
+            }
+        }
+        if let Some(reference) = denied_ref {
+            self.audit.record(caller, "cli_run", &reference, "denied");
+            return Err(DaemonError::PolicyDenied(format!(
+                "entry '{reference}' does not allow CLI run injection (enable WirePass.AI.AllowRun)"
+            )));
+        }
+        Ok(ApprovalPreparation {
+            entry_uuids,
+            entry_titles,
+            require_biometric,
+            target: command_preview.to_string(),
+            method: None,
+            path: None,
+        })
+    }
+
+    pub fn prepare_cli_proxy_approval(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        method: &str,
+        url: &str,
+    ) -> Result<ApprovalPreparation, DaemonError> {
+        self.check_idle_timeout();
+        let safe_url = sanitize_url_for_audit(url);
+        let parsed = url::Url::parse(url)
+            .map_err(|err| DaemonError::ProxyFailed(format!("invalid url: {err}")))?;
+        let mut denied = false;
+        let res = {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            let (entry, _, _) = db
+                .resolve_reference(reference)
+                .ok_or_else(|| DaemonError::NotFound(reference.to_string()))?;
+            let policy = entry.ai_policy();
+            if !policy.allow_proxy {
+                denied = true;
+                None
+            } else {
+                validate_proxy_target(url, &policy.allowed_hosts)?;
+                if entry.password().is_empty() {
+                    return Err(DaemonError::NotFound(format!(
+                        "entry '{reference}' has empty secret"
+                    )));
+                }
+                Some((
+                    entry.uuid,
+                    entry.title().to_string(),
+                    policy.require_biometric,
+                ))
+            }
+        };
+        if denied {
+            self.audit.record(caller, "cli_proxy", reference, "denied");
+            return Err(DaemonError::PolicyDenied(format!(
+                "entry '{reference}' does not allow CLI proxy injection (enable WirePass.AI.AllowProxy)"
+            )));
+        }
+        let Some((uuid, title, require_biometric)) = res else {
+            return Err(DaemonError::PolicyDenied(
+                "proxy policy resolution failed".to_string(),
+            ));
+        };
+        Ok(ApprovalPreparation {
+            entry_uuids: vec![uuid],
+            entry_titles: vec![title],
+            require_biometric,
+            target: safe_url,
+            method: Some(method.trim().to_ascii_uppercase()),
+            path: Some(normalize_request_path(parsed.path())),
+        })
+    }
+
+    pub fn prepare_cli_totp_approval(
+        &mut self,
+        caller: &str,
+        reference: &str,
+    ) -> Result<ApprovalPreparation, DaemonError> {
+        self.check_idle_timeout();
+        let mut denied = false;
+        let res = {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            let (entry, _, _) = db
+                .resolve_reference(reference)
+                .ok_or_else(|| DaemonError::NotFound(reference.to_string()))?;
+            let policy = entry.ai_policy();
+            if !(policy.allow_run || policy.allow_proxy) {
+                denied = true;
+                None
+            } else {
+                let _ = entry.totp_secret().ok_or_else(|| {
+                    DaemonError::NotFound("entry has no TOTP configured".to_string())
+                })?;
+                Some((
+                    entry.uuid,
+                    entry.title().to_string(),
+                    policy.require_biometric,
+                ))
+            }
+        };
+        if denied {
+            self.audit.record(caller, "cli_totp", reference, "denied");
+            return Err(DaemonError::PolicyDenied(format!(
+                "entry '{reference}' does not allow AI CLI access"
+            )));
+        }
+        let Some((uuid, title, require_biometric)) = res else {
+            return Err(DaemonError::PolicyDenied(
+                "totp policy resolution failed".to_string(),
+            ));
+        };
+        Ok(ApprovalPreparation {
+            entry_uuids: vec![uuid],
+            entry_titles: vec![title],
+            require_biometric,
+            target: reference.to_string(),
+            method: None,
+            path: None,
+        })
+    }
+
+    pub fn resolve_cli_run_secrets_approved(
+        &mut self,
+        caller: &str,
+        command_preview: &str,
+        env_refs: &[(String, String)],
+    ) -> Result<Vec<InjectedEnvSecret>, DaemonError> {
+        self.resolve_cli_run_secrets_inner(caller, command_preview, env_refs, None, true)
+    }
+
     pub fn resolve_cli_run_secrets(
         &mut self,
         caller: &str,
@@ -1892,10 +2398,23 @@ impl DaemonCore {
         env_refs: &[(String, String)],
         lease_id: Option<&str>,
     ) -> Result<Vec<InjectedEnvSecret>, DaemonError> {
+        self.resolve_cli_run_secrets_inner(caller, command_preview, env_refs, lease_id, false)
+    }
+
+    fn resolve_cli_run_secrets_inner(
+        &mut self,
+        caller: &str,
+        command_preview: &str,
+        env_refs: &[(String, String)],
+        lease_id: Option<&str>,
+        preapproved: bool,
+    ) -> Result<Vec<InjectedEnvSecret>, DaemonError> {
         self.check_idle_timeout();
         let ref_names: Vec<String> = env_refs.iter().map(|(_, r)| r.clone()).collect();
         let mut needs_biometric = false;
         let mut out = Vec::with_capacity(env_refs.len());
+        let mut entry_uuids = Vec::with_capacity(env_refs.len());
+        let mut entry_versions = Vec::with_capacity(env_refs.len());
         let mut denied_ref: Option<String> = None;
         {
             let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
@@ -1917,6 +2436,8 @@ impl DaemonCore {
                         "entry '{reference}' has empty secret"
                     )));
                 }
+                entry_uuids.push(entry.uuid);
+                entry_versions.push((entry.uuid, entry_policy_version(entry)));
                 out.push(InjectedEnvSecret {
                     env_name: env_var.clone(),
                     handle: reference.clone(),
@@ -1938,7 +2459,19 @@ impl DaemonCore {
                 return Err(DaemonError::PolicyDenied(err));
             }
         }
-        self.consume_or_approve_cli(caller, "cli_run", command_preview, &ref_names, lease_id)?;
+        if !preapproved {
+            self.consume_or_approve_cli(
+                caller,
+                "cli_run",
+                command_preview,
+                &ref_names,
+                &entry_uuids,
+                &entry_versions,
+                None,
+                None,
+                lease_id,
+            )?;
+        }
         self.touch_activity();
         self.audit.record(caller, "cli_run", command_preview, "ok");
         Ok(out)
@@ -1951,8 +2484,42 @@ impl DaemonCore {
         url: &str,
         lease_id: Option<&str>,
     ) -> Result<ResolvedProxyCredential, DaemonError> {
+        self.resolve_cli_proxy_credential_with_method(caller, reference, "GET", url, lease_id)
+    }
+
+    pub fn resolve_cli_proxy_credential_approved(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        method: &str,
+        url: &str,
+    ) -> Result<ResolvedProxyCredential, DaemonError> {
+        self.resolve_cli_proxy_credential_inner(caller, reference, method, url, None, true)
+    }
+
+    pub fn resolve_cli_proxy_credential_with_method(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        method: &str,
+        url: &str,
+        lease_id: Option<&str>,
+    ) -> Result<ResolvedProxyCredential, DaemonError> {
+        self.resolve_cli_proxy_credential_inner(caller, reference, method, url, lease_id, false)
+    }
+
+    fn resolve_cli_proxy_credential_inner(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        method: &str,
+        url: &str,
+        lease_id: Option<&str>,
+        preapproved: bool,
+    ) -> Result<ResolvedProxyCredential, DaemonError> {
         self.check_idle_timeout();
         let safe_url = sanitize_url_for_audit(url);
+        let parsed = validate_proxy_target(url, &["*".to_string()]).ok();
         let mut denied = false;
         let resolved = {
             let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
@@ -1964,7 +2531,7 @@ impl DaemonCore {
                 denied = true;
                 None
             } else {
-                validate_proxy_target(url, &policy.allowed_hosts)?;
+                let valid_url = validate_proxy_target(url, &policy.allowed_hosts)?;
                 let secret = entry.password();
                 if secret.is_empty() {
                     return Err(DaemonError::NotFound(format!(
@@ -1975,6 +2542,9 @@ impl DaemonCore {
                     .inject_header
                     .unwrap_or_else(|| "Authorization: Bearer {{secret}}".to_string());
                 Some((
+                    entry.uuid,
+                    entry_policy_version(entry),
+                    valid_url.path().to_string(),
                     policy.allowed_hosts,
                     inject_header,
                     Zeroizing::new(secret.to_string()),
@@ -1982,13 +2552,23 @@ impl DaemonCore {
                 ))
             }
         };
+        let _ = parsed;
         if denied {
             self.audit.record(caller, "cli_proxy", reference, "denied");
             return Err(DaemonError::PolicyDenied(format!(
                 "entry '{reference}' does not allow CLI proxy injection (enable WirePass.AI.AllowProxy)"
             )));
         }
-        let Some((allowed_hosts, inject_header, secret_val, require_biometric)) = resolved else {
+        let Some((
+            entry_uuid,
+            entry_ver,
+            req_path,
+            allowed_hosts,
+            inject_header,
+            secret_val,
+            require_biometric,
+        )) = resolved
+        else {
             return Err(DaemonError::PolicyDenied(
                 "proxy policy resolution failed".to_string(),
             ));
@@ -2001,8 +2581,22 @@ impl DaemonCore {
                 return Err(DaemonError::PolicyDenied(err));
             }
         }
-        let refs = vec![reference.to_string()];
-        self.consume_or_approve_cli(caller, "cli_proxy", &safe_url, &refs, lease_id)?;
+        if !preapproved {
+            let refs = vec![reference.to_string()];
+            let uuids = vec![entry_uuid];
+            let versions = vec![(entry_uuid, entry_ver)];
+            self.consume_or_approve_cli(
+                caller,
+                "cli_proxy",
+                &safe_url,
+                &refs,
+                &uuids,
+                &versions,
+                Some(method),
+                Some(&req_path),
+                lease_id,
+            )?;
+        }
         self.touch_activity();
         self.audit
             .record(caller, "cli_proxy_approved", &safe_url, "ok");
@@ -2019,11 +2613,29 @@ impl DaemonCore {
         self.audit.record(caller, "cli_proxy", &safe_url, outcome);
     }
 
+    pub fn resolve_cli_totp_approved(
+        &mut self,
+        caller: &str,
+        reference: &str,
+    ) -> Result<(String, u64), DaemonError> {
+        self.resolve_cli_totp_inner(caller, reference, None, true)
+    }
+
     pub fn resolve_cli_totp(
         &mut self,
         caller: &str,
         reference: &str,
         lease_id: Option<&str>,
+    ) -> Result<(String, u64), DaemonError> {
+        self.resolve_cli_totp_inner(caller, reference, lease_id, false)
+    }
+
+    fn resolve_cli_totp_inner(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        lease_id: Option<&str>,
+        preapproved: bool,
     ) -> Result<(String, u64), DaemonError> {
         self.check_idle_timeout();
         let mut denied = false;
@@ -2040,7 +2652,12 @@ impl DaemonCore {
                 let secret = entry.totp_secret().ok_or_else(|| {
                     DaemonError::NotFound("entry has no TOTP configured".to_string())
                 })?;
-                Some((secret, policy.require_biometric))
+                Some((
+                    entry.uuid,
+                    entry_policy_version(entry),
+                    secret,
+                    policy.require_biometric,
+                ))
             }
         };
         if denied {
@@ -2049,7 +2666,7 @@ impl DaemonCore {
                 "entry '{reference}' does not allow AI CLI access"
             )));
         }
-        let Some((secret, require_biometric)) = resolved else {
+        let Some((entry_uuid, entry_ver, secret, require_biometric)) = resolved else {
             return Err(DaemonError::PolicyDenied(
                 "totp policy resolution failed".to_string(),
             ));
@@ -2062,8 +2679,14 @@ impl DaemonCore {
                 return Err(DaemonError::PolicyDenied(err));
             }
         }
-        let refs = vec![reference.to_string()];
-        self.consume_or_approve_cli(caller, "cli_totp", reference, &refs, lease_id)?;
+        if !preapproved {
+            let refs = vec![reference.to_string()];
+            let uuids = vec![entry_uuid];
+            let versions = vec![(entry_uuid, entry_ver)];
+            self.consume_or_approve_cli(
+                caller, "cli_totp", reference, &refs, &uuids, &versions, None, None, lease_id,
+            )?;
+        }
         let now = Utc::now().timestamp().max(0) as u64;
         let code = generate_totp(&secret, now, 6, 30, TotpAlgorithm::Sha1)?;
         let remaining = 30 - (now % 30);
@@ -2586,4 +3209,67 @@ fn apply_mutation_fields(entry: &mut KdbxEntry, input: &EntryMutationInput) {
     if let Some(policy) = &input.ai_policy {
         entry.set_ai_policy(policy);
     }
+}
+
+fn entry_policy_version(entry: &KdbxEntry) -> String {
+    let policy = entry.ai_policy();
+    let mut h = Sha256::new();
+    h.update(entry.uuid.as_bytes());
+    h.update(b"\0");
+    h.update(entry.password().as_bytes());
+    h.update(b"\0");
+    h.update(entry.totp_secret().unwrap_or_default().as_bytes());
+    h.update(b"\0");
+    h.update([
+        u8::from(policy.allow_run),
+        u8::from(policy.allow_proxy),
+        u8::from(policy.require_biometric),
+    ]);
+    for host in &policy.allowed_hosts {
+        h.update(host.as_bytes());
+        h.update(b",");
+    }
+    h.update(b"\0");
+    h.update(policy.inject_header.unwrap_or_default().as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn normalize_path_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = normalize_request_path(trimmed);
+    Some(normalized)
+}
+
+fn normalize_request_path(raw: &str) -> String {
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in without_query.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn path_matches_prefix(actual: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return actual.starts_with('/');
+    }
+    let clean_prefix = prefix.trim_end_matches('/');
+    actual == clean_prefix
+        || actual
+            .strip_prefix(clean_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }

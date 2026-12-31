@@ -289,6 +289,36 @@ test('macOS desktop bundle uses native NSOpenPanel, Info.plist usage description
     mainRs.includes('new_with_roles('),
     'Desktop backend must isolate in-memory admin_token from on-disk cli_token'
   );
+  assert.ok(
+    appTsx.includes('AuthorizationCenter') && appTsx.includes('wirepass-approval-requested'),
+    'Desktop UI must mount AuthorizationCenter and listen for wirepass-approval-requested'
+  );
+  const iosSyncSwift = fs.readFileSync(
+    path.join(DESKTOP_DIR, '..', 'mobile', 'ios', 'Sources', 'SyncSettingsView.swift'),
+    'utf8'
+  );
+  assert.ok(
+    iosSyncSwift.includes('LanApproverSheet'),
+    'iOS app must provide LanApproverSheet for private-LAN approval'
+  );
+  const androidLanKt = path.join(
+    DESKTOP_DIR,
+    '..',
+    'mobile',
+    'android',
+    'app',
+    'src',
+    'main',
+    'java',
+    'com',
+    'k0ngk0ng',
+    'wirepass',
+    'LanApproverDialog.kt'
+  );
+  assert.ok(
+    fs.existsSync(androidLanKt),
+    'Android sync flavor must provide LanApproverDialog.kt for private-LAN approval'
+  );
 });
 
 test('shouldFocusUnlockPassword focuses master password box only on visible locked vault view', () => {

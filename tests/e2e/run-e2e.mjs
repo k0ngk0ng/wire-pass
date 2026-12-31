@@ -2622,6 +2622,304 @@ try {
       isoDaemon.kill('SIGTERM');
     }
   });
+
+  await scenario('P1/P2 async approval queue, SDK gateway & Ed25519 LAN mobile approver', async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const gwReceivedAuth = [];
+    const gwApiPort = await findFreePort();
+    const gwApiUrl = `http://127.0.0.1:${gwApiPort}`;
+    const gwApiServer = http.createServer((req, res) => {
+      gwReceivedAuth.push(`${req.method} ${req.url} ${req.headers.authorization ?? ''}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    await new Promise((resolve) => gwApiServer.listen(gwApiPort, '127.0.0.1', resolve));
+
+    const qPort = await findFreePort();
+    const lanPort = await findFreePort();
+    const qUrl = `http://127.0.0.1:${qPort}`;
+    const qCliTokFile = path.join(tmpDir, 'queue-cli.token');
+    const qAdminTokFile = path.join(tmpDir, 'queue-admin.token');
+    const qDaemon = spawn(
+      DAEMON_BIN,
+      [
+        '--db',
+        dbPath,
+        '--keyfile',
+        keyfilePath,
+        '--bind',
+        `127.0.0.1:${qPort}`,
+        '--token-file',
+        qCliTokFile,
+        '--admin-token-file',
+        qAdminTokFile,
+        '--hitl',
+        'queue'
+      ],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    try {
+      const cliTok = await waitForFile(qCliTokFile);
+      const adminTok = await waitForFile(qAdminTokFile);
+      await waitForDaemon(qUrl, cliTok);
+
+      await runCli(
+        [
+          '--daemon',
+          qUrl,
+          '--token-file',
+          qCliTokFile,
+          'unlock',
+          '--password-env',
+          'WP_Q_PW'
+        ],
+        { WP_Q_PW: MASTER_PW }
+      );
+
+      const targetEntry = await runCli(
+        [
+          '--daemon',
+          qUrl,
+          '--token-file',
+          qAdminTokFile,
+          'add',
+          '--group',
+          'AI 凭证',
+          '--title',
+          'Gateway Mock API',
+          '--username',
+          'gw-bot',
+          '--password-env',
+          'GW_API_SECRET',
+          '--url',
+          gwApiUrl,
+          '--ai-proxy',
+          '--allowed-host',
+          '127.0.0.1',
+          '--inject-header',
+          'Authorization: Bearer {{secret}}'
+        ],
+        { GW_API_SECRET: 'gw_secret_token_987654' }
+      );
+      assert.ok(targetEntry.uuid, 'must create gateway mock API entry');
+
+      const pendingProxyPromise = fetch(`${qUrl}/v1/cli/proxy`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cliTok}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          caller: 'codex-e2e',
+          entry: targetEntry.uuid,
+          method: 'GET',
+          url: `${gwApiUrl}/v1/models`,
+          headers: []
+        })
+      });
+
+      let pendingList = [];
+      for (let i = 0; i < 40; i += 1) {
+        const r = await fetch(`${qUrl}/v1/approvals/pending`, {
+          headers: { Authorization: `Bearer ${adminTok}` }
+        });
+        pendingList = await r.json();
+        if (pendingList.length > 0) {
+          break;
+        }
+        await sleep(50);
+      }
+      assert.equal(pendingList.length, 1, 'async approval queue must expose pending request without deadlocking');
+      const reqItem = pendingList[0];
+
+      const decideResp = await fetch(`${qUrl}/v1/approvals/${reqItem.request_id}/decide`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminTok}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          decision: 'approve_lease',
+          version: reqItem.version,
+          challenge_nonce: reqItem.challenge_nonce,
+          ttl_secs: 300,
+          max_uses: 3,
+          allowed_methods: ['GET'],
+          allowed_path_prefixes: ['/v1/models'],
+          approver_device: 'desktop'
+        })
+      });
+      assert.equal(decideResp.status, 200);
+
+      const proxyResp = await pendingProxyPromise;
+      assert.equal(proxyResp.status, 200);
+      const proxyJson = await proxyResp.json();
+      assert.equal(proxyJson.status, 200);
+
+      const leasesResp = await fetch(`${qUrl}/v1/cli/leases`, {
+        headers: { Authorization: `Bearer ${adminTok}` }
+      });
+      const activeLeases = await leasesResp.json();
+      assert.equal(activeLeases.length, 1);
+      const leaseId = activeLeases[0].lease_id;
+
+      const mintResp = await fetch(`${qUrl}/v1/gateway/tokens`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminTok}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ lease_id: leaseId })
+      });
+      assert.equal(mintResp.status, 200);
+      const minted = await mintResp.json();
+      assert.ok(minted.gateway_token.startsWith('wpgw_'));
+
+      const gwDenied = await fetch(`${qUrl}/v1/gw/${targetEntry.uuid}/v1/models`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${minted.gateway_token}` }
+      });
+      assert.equal(gwDenied.status, 403, 'SDK gateway must enforce lease allowed_methods');
+
+      const gwOk = await fetch(`${qUrl}/v1/gw/${targetEntry.uuid}/v1/models`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${minted.gateway_token}` }
+      });
+      assert.equal(gwOk.status, 200, 'SDK gateway must forward approved request with injected secret');
+      assert.ok(
+        gwReceivedAuth.some((h) => h === 'GET /v1/models Bearer gw_secret_token_987654'),
+        'SDK gateway must inject real secret header to upstream'
+      );
+
+      const lanEnableResp = await fetch(`${qUrl}/v1/lan-approver/enable`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminTok}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ port: lanPort })
+      });
+      assert.equal(lanEnableResp.status, 200);
+
+      const pairStartResp = await fetch(`${qUrl}/v1/lan-approver/pair/start`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminTok}` }
+      });
+      assert.equal(pairStartResp.status, 200);
+      const pairInfo = await pairStartResp.json();
+      assert.ok(pairInfo.qr_svg.includes('<svg'), 'LAN pairing must produce SVG QR code');
+
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+      const spki = publicKey.export({ type: 'spki', format: 'der' });
+      const rawPubB64 = spki.subarray(spki.length - 32).toString('base64');
+
+      const lanBase = `http://127.0.0.1:${lanPort}`;
+      const pairCompleteResp = await fetch(`${lanBase}/lan/v1/pair/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pair_id: pairInfo.pair_id,
+          pair_code: pairInfo.pair_code,
+          device_name: 'Pixel 8 E2E',
+          device_pub_key_b64: rawPubB64
+        })
+      });
+      assert.equal(pairCompleteResp.status, 200);
+      const pairedDev = await pairCompleteResp.json();
+
+      const pendingProxy2 = fetch(`${qUrl}/v1/cli/proxy`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cliTok}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          caller: 'mobile-approved-task',
+          entry: targetEntry.uuid,
+          method: 'GET',
+          url: `${gwApiUrl}/v1/models`,
+          headers: []
+        })
+      });
+
+      let lanPending = [];
+      for (let i = 0; i < 40; i += 1) {
+        const ts = Math.floor(Date.now() / 1000);
+        const pollSig = crypto
+          .sign(null, Buffer.from(`GET\n/lan/v1/pending\n${ts}`), privateKey)
+          .toString('base64');
+        const r = await fetch(`${lanBase}/lan/v1/pending`, {
+          headers: {
+            'X-WP-Device': pairedDev.device_id,
+            'X-WP-Timestamp': String(ts),
+            'X-WP-Signature': pollSig
+          }
+        });
+        assert.equal(r.status, 200);
+        lanPending = await r.json();
+        if (lanPending.length > 0) {
+          break;
+        }
+        await sleep(50);
+      }
+      assert.equal(lanPending.length, 1);
+      const lanItem = lanPending[0];
+      const decCanon = [
+        'decide',
+        lanItem.request_id,
+        String(lanItem.version),
+        lanItem.challenge_nonce,
+        'approve_once',
+        '',
+        '',
+        '',
+        ''
+      ].join('\n');
+      const decSig = crypto.sign(null, Buffer.from(decCanon), privateKey).toString('base64');
+      const lanDecideResp = await fetch(`${lanBase}/lan/v1/approvals/${lanItem.request_id}/decide`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_id: pairedDev.device_id,
+          signature_b64: decSig,
+          payload: {
+            request_id: lanItem.request_id,
+            version: lanItem.version,
+            challenge_nonce: lanItem.challenge_nonce,
+            decision: 'approve_once'
+          }
+        })
+      });
+      assert.equal(lanDecideResp.status, 200);
+
+      const proxy2Resp = await pendingProxy2;
+      assert.equal(proxy2Resp.status, 200);
+
+      const histResp = await fetch(`${qUrl}/v1/approvals/history`, {
+        headers: { Authorization: `Bearer ${adminTok}` }
+      });
+      const hist = await histResp.json();
+      assert.ok(
+        hist.some((h) => h.approver_device === 'Pixel 8 E2E' && h.outcome === 'approved_once'),
+        'approval history must attribute LAN mobile approver device'
+      );
+
+      await fetch(`${qUrl}/v1/lan-approver/disable`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminTok}` }
+      });
+
+      return {
+        asyncApprovalQueueVerified: true,
+        sdkGatewayVerified: true,
+        lanMobileEd25519ApproverVerified: true
+      };
+    } finally {
+      qDaemon.kill('SIGTERM');
+      gwApiServer.closeAllConnections?.();
+      gwApiServer.close();
+    }
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -2647,7 +2945,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.26 E2E Verification Report',
+  '# WirePass v0.2.27 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

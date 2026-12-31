@@ -17,6 +17,8 @@ workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }

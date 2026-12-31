@@ -240,8 +240,87 @@ export interface AgentLease {
   lease_id: string;
   caller: string;
   allowed_entries: string[];
+  allowed_entry_uuids?: string[];
+  allowed_actions?: string[];
+  allowed_methods?: string[];
+  allowed_path_prefixes?: string[];
   expires_at: string;
   remaining_uses: number;
+}
+
+export type ApprovalDecisionKind = 'approve_once' | 'approve_lease' | 'deny';
+
+export interface PendingApproval {
+  request_id: string;
+  version: number;
+  challenge_nonce: string;
+  caller: string;
+  action: string;
+  target: string;
+  entry_uuids: string[];
+  entry_titles: string[];
+  method: string | null;
+  path: string | null;
+  reason: string | null;
+  require_biometric: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface ApprovalDecisionInput {
+  decision: ApprovalDecisionKind;
+  version: number;
+  challenge_nonce: string;
+  ttl_secs?: number | null;
+  max_uses?: number | null;
+  allowed_methods?: string[] | null;
+  allowed_path_prefixes?: string[] | null;
+  approver_device?: string | null;
+}
+
+export interface ApprovalHistoryItem {
+  request_id: string;
+  caller: string;
+  action: string;
+  target: string;
+  entry_titles: string[];
+  outcome: string;
+  approver_device: string;
+  decided_at: string;
+}
+
+export interface GatewayTokenDto {
+  gateway_token: string;
+  lease_id: string;
+  caller: string;
+  allowed_entry_uuids: string[];
+  expires_at: string;
+  remaining_uses: number;
+}
+
+export interface PairedApproverDevice {
+  device_id: string;
+  name: string;
+  pub_key_b64: string;
+  paired_at: string;
+}
+
+export interface ActiveLanPairing {
+  pair_id: string;
+  pair_code: string;
+  desktop_pub_key_b64: string;
+  lan_urls: string[];
+  qr_payload: string;
+  qr_svg: string;
+  expires_at: string;
+}
+
+export interface LanApproverStatus {
+  enabled: boolean;
+  listen_addr: string | null;
+  lan_urls: string[];
+  paired_devices: PairedApproverDevice[];
+  active_pairing: ActiveLanPairing | null;
 }
 
 export interface AuditEvent {
@@ -874,6 +953,67 @@ export class DaemonClient {
   revokeLease(leaseId: string): Promise<void> {
     return this.request<void>(`/v1/cli/leases/${encodeURIComponent(leaseId)}/revoke`, {
       method: 'POST'
+    });
+  }
+
+  revokeCallerLeases(caller: string): Promise<{ revoked: number }> {
+    return this.request<{ revoked: number }>('/v1/cli/leases/revoke-caller', {
+      method: 'POST',
+      body: JSON.stringify({ caller })
+    });
+  }
+
+  pendingApprovals(): Promise<PendingApproval[]> {
+    return this.request<PendingApproval[]>('/v1/approvals/pending');
+  }
+
+  approvalHistory(): Promise<ApprovalHistoryItem[]> {
+    return this.request<ApprovalHistoryItem[]>('/v1/approvals/history');
+  }
+
+  decideApproval(requestId: string, input: ApprovalDecisionInput): Promise<{ outcome: string }> {
+    return this.request<{ outcome: string }>(
+      `/v1/approvals/${encodeURIComponent(requestId)}/decide`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
+  mintGatewayToken(leaseId: string): Promise<GatewayTokenDto> {
+    return this.request<GatewayTokenDto>('/v1/gateway/tokens', {
+      method: 'POST',
+      body: JSON.stringify({ lease_id: leaseId })
+    });
+  }
+
+  lanApproverStatus(): Promise<LanApproverStatus> {
+    return this.request<LanApproverStatus>('/v1/lan-approver/status');
+  }
+
+  enableLanApprover(port?: number): Promise<LanApproverStatus> {
+    return this.request<LanApproverStatus>('/v1/lan-approver/enable', {
+      method: 'POST',
+      body: JSON.stringify(port ? { port } : {})
+    });
+  }
+
+  disableLanApprover(): Promise<LanApproverStatus> {
+    return this.request<LanApproverStatus>('/v1/lan-approver/disable', {
+      method: 'POST'
+    });
+  }
+
+  startLanPairing(): Promise<ActiveLanPairing> {
+    return this.request<ActiveLanPairing>('/v1/lan-approver/pair/start', {
+      method: 'POST'
+    });
+  }
+
+  removeLanDevice(deviceId: string): Promise<void> {
+    return this.request<void>(`/v1/lan-approver/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE'
     });
   }
 
