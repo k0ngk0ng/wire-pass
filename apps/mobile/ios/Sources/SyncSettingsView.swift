@@ -418,17 +418,22 @@ struct LanApproverSheet: View {
         let maxUses: Int? = decision == "approve_lease" ? 3 : nil
         let methods: [String]? = decision == "approve_lease" ? (item.method.map { [$0] }) : nil
         let paths: [String]? = decision == "approve_lease" ? (item.path.map { [$0] }) : nil
-        let canon = [
+        let ttlStr: String = ttl.map(String.init) ?? ""
+        let maxUsesStr: String = maxUses.map(String.init) ?? ""
+        let methodsStr: String = methods?.joined(separator: ",") ?? ""
+        let pathsStr: String = paths?.joined(separator: ",") ?? ""
+        let canonParts: [String] = [
             "decide",
             item.request_id,
             String(item.version),
             item.challenge_nonce,
             decision,
-            ttl.map(String.init) ?? "",
-            maxUses.map(String.init) ?? "",
-            methods?.joined(separator: ",") ?? "",
-            paths?.joined(separator: ",") ?? ""
-        ].joined(separator: "\n")
+            ttlStr,
+            maxUsesStr,
+            methodsStr,
+            pathsStr
+        ]
+        let canon = canonParts.joined(separator: "\n")
         guard let sig = try? priv.signature(for: Data(canon.utf8)) else {
             return
         }
