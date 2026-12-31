@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::process::Command;
-#[cfg(target_os = "macos")]
 use wire_pass_bio::error::BioError;
-#[cfg(target_os = "macos")]
 use wire_pass_bio::platform::verify_native_os_biometric;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +9,46 @@ pub struct ApprovalRequest {
     pub action: String,
     pub target: String,
     pub detail: String,
+}
+
+pub trait BiometricGate: Send + Sync {
+    fn verify(&self, reason: &str) -> Result<(), String>;
+}
+
+pub struct NativeBiometricGate;
+
+impl BiometricGate for NativeBiometricGate {
+    fn verify(&self, reason: &str) -> Result<(), String> {
+        verify_native_os_biometric(reason).map_err(|e| match e {
+            BioError::UserCancelled => "biometric verification cancelled".to_string(),
+            BioError::VerificationFailed(msg) => format!("biometric verification failed: {msg}"),
+            other => format!("biometric verification required but unavailable: {other}"),
+        })
+    }
+}
+
+pub struct StaticBiometricGate {
+    allow: bool,
+}
+
+impl StaticBiometricGate {
+    pub fn allow() -> Self {
+        Self { allow: true }
+    }
+
+    pub fn deny() -> Self {
+        Self { allow: false }
+    }
+}
+
+impl BiometricGate for StaticBiometricGate {
+    fn verify(&self, _reason: &str) -> Result<(), String> {
+        if self.allow {
+            Ok(())
+        } else {
+            Err("biometric verification denied".to_string())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

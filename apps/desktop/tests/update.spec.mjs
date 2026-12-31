@@ -85,4 +85,16 @@ test('updater streams chunks with progress, supports cancel, and never calls Git
   );
   assert.ok(mainRs.includes('cancel_app_update'), 'Tauri backend must expose cancel_app_update');
   assert.ok(mainRs.includes('wirepass-update-progress'), 'Tauri backend must emit wirepass-update-progress');
+
+  const installFnIdx = mainRs.indexOf('async fn install_app_update(');
+  assert.ok(installFnIdx >= 0, 'install_app_update must exist');
+  const installFnBody = mainRs.slice(installFnIdx, installFnIdx + 12000);
+  assert.ok(
+    !installFnBody.includes('lock_embedded_daemon_sync('),
+    'async install_app_update must never call blocking lock_embedded_daemon_sync inside Tokio runtime'
+  );
+  assert.ok(
+    installFnBody.includes('lock_embedded_daemon_async('),
+    'async install_app_update must await lock_embedded_daemon_async before spawning updater script'
+  );
 });

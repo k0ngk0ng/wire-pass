@@ -447,15 +447,64 @@ try {
     );
     githubEntryUuid = dailyEntry.uuid;
 
-    const totpCli = await runCli([
+    let totpPrivateDenied = false;
+    try {
+      await runCli([
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'totp',
+        'wp://日常网站/GitHub Web'
+      ]);
+    } catch {
+      totpPrivateDenied = true;
+    }
+    assert.equal(
+      totpPrivateDenied,
+      true,
+      'CLI totp must reject non-AI entries instead of bypassing AI policy'
+    );
+
+    const adminTotpResp = await fetch(`${daemonUrl}/v1/entries/${githubEntryUuid}/totp`, {
+      headers: { Authorization: `Bearer ${bearerToken}` }
+    });
+    assert.equal(adminTotpResp.status, 200);
+    const totpCli = await adminTotpResp.json();
+    assert.equal(totpCli.code.length, 6);
+
+    const aiTotpEntry = await runCli(
+      [
+        '--daemon',
+        daemonUrl,
+        '--token-file',
+        tokenFile,
+        'add',
+        '--group',
+        'AI 凭证',
+        '--title',
+        'AI TOTP Service',
+        '--username',
+        'bot',
+        '--password-env',
+        'AI_TOTP_PASS',
+        '--totp-env',
+        'AI_TOTP_SEED',
+        '--ai-proxy',
+        '--allowed-host',
+        '127.0.0.1'
+      ],
+      { AI_TOTP_PASS: 'ai-totp-pass-123', AI_TOTP_SEED: 'JBSWY3DPEHPK3PXP' }
+    );
+    const aiTotpRes = await runCli([
       '--daemon',
       daemonUrl,
       '--token-file',
       tokenFile,
       'totp',
-      'wp://日常网站/GitHub Web'
+      aiTotpEntry.uuid
     ]);
-    assert.equal(totpCli.code.length, 6);
+    assert.equal(aiTotpRes.code.length, 6);
 
     const clientPub = Buffer.alloc(32, 7).toString('base64');
     const nmhBatch = Buffer.concat([
@@ -2486,6 +2535,93 @@ try {
       androidAutofillServiceAndAuthVerified: true
     };
   });
+
+  await scenario('P0 role isolation: admin_token vs restricted cli_token and server-side AI directory', async () => {
+    const isoPort = await findFreePort();
+    const isoUrl = `http://127.0.0.1:${isoPort}`;
+    const isoCliTokFile = path.join(tmpDir, 'iso-cli.token');
+    const isoAdminTokFile = path.join(tmpDir, 'iso-admin.token');
+    const isoDaemon = spawn(
+      DAEMON_BIN,
+      [
+        '--db',
+        dbPath,
+        '--keyfile',
+        keyfilePath,
+        '--bind',
+        `127.0.0.1:${isoPort}`,
+        '--token-file',
+        isoCliTokFile,
+        '--admin-token-file',
+        isoAdminTokFile,
+        '--hitl',
+        'auto-approve'
+      ],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    try {
+      const cliTok = await waitForFile(isoCliTokFile);
+      const adminTok = await waitForFile(isoAdminTokFile);
+      assert.notEqual(cliTok, adminTok, 'admin and cli tokens must be distinct');
+      await waitForDaemon(isoUrl, cliTok);
+
+      await runCli(
+        [
+          '--daemon',
+          isoUrl,
+          '--token-file',
+          isoCliTokFile,
+          'unlock',
+          '--password-env',
+          'WP_ISO_PW'
+        ],
+        { WP_ISO_PW: MASTER_PW }
+      );
+
+      for (const [method, endpoint, body] of [
+        ['GET', '/v1/entries', null],
+        ['GET', `/v1/entries/${githubEntryUuid}`, null],
+        ['GET', '/v1/audit', null],
+        ['POST', '/v1/cli/leases', { caller: 'evil', allowed_entries: ['GitHub Web'], ttl_secs: 60, max_uses: 5 }]
+      ]) {
+        const r = await fetch(`${isoUrl}${endpoint}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${cliTok}`,
+            ...(body ? { 'Content-Type': 'application/json' } : {})
+          },
+          body: body ? JSON.stringify(body) : undefined
+        });
+        assert.equal(r.status, 403, `cli_token must receive 403 Forbidden on ${method} ${endpoint}`);
+      }
+
+      const cliListResp = await fetch(`${isoUrl}/v1/cli/entries?ai_only=false`, {
+        headers: { Authorization: `Bearer ${cliTok}` }
+      });
+      assert.equal(cliListResp.status, 200);
+      const cliList = await cliListResp.json();
+      assert.ok(cliList.length >= 1, 'cli_token must still see AI-enabled entries');
+      assert.ok(
+        cliList.every((e) => e.title !== 'GitHub Web' && !e.match_snippet),
+        'server must enforce ai_only and strip match_snippet for cli_token even when ai_only=false'
+      );
+
+      const adminEntryResp = await fetch(`${isoUrl}/v1/entries/${githubEntryUuid}`, {
+        headers: { Authorization: `Bearer ${adminTok}` }
+      });
+      assert.equal(adminEntryResp.status, 200, 'admin_token must retain full entry access');
+      const adminEntry = await adminEntryResp.json();
+      assert.equal(adminEntry.password, 'daily-web-password-456');
+
+      return {
+        distinctTokensVerified: true,
+        cliBlockedOnAdminRoutes: true,
+        serverEnforcedAiOnlyDirectory: true
+      };
+    } finally {
+      isoDaemon.kill('SIGTERM');
+    }
+  });
 } finally {
   if (targetApiServer) {
     targetApiServer.closeAllConnections?.();
@@ -2511,7 +2647,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.25 E2E Verification Report',
+  '# WirePass v0.2.26 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

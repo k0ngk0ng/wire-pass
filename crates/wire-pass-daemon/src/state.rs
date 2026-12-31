@@ -1,8 +1,10 @@
 use crate::audit::{AuditEvent, AuditLog};
-use crate::broker::{validate_proxy_target, InjectedEnvSecret};
+use crate::broker::{sanitize_url_for_audit, validate_proxy_target, InjectedEnvSecret};
 use crate::clipboard::clear_clipboard_if_ours;
 use crate::error::DaemonError;
-use crate::hitl::{ApprovalDecision, ApprovalRequest, HitlApprover};
+use crate::hitl::{
+    ApprovalDecision, ApprovalRequest, BiometricGate, HitlApprover, NativeBiometricGate,
+};
 use crate::quick_unlock::{QuickUnlockSlotInfo, QuickUnlockStore};
 use crate::ssh_agent::{
     add_keys_to_system_agent, entry_has_ssh_key, entry_ssh_candidate_attachments,
@@ -325,6 +327,7 @@ pub struct DaemonCore {
     keyfile_path: Option<PathBuf>,
     config: DaemonConfig,
     approver: Arc<dyn HitlApprover>,
+    bio_gate: Arc<dyn BiometricGate>,
     open_db: Option<KdbxDatabase>,
     read_only: bool,
     active_composite: Option<CompositeKey>,
@@ -384,6 +387,7 @@ impl DaemonCore {
             keyfile_path,
             config,
             approver,
+            bio_gate: Arc::new(NativeBiometricGate),
             open_db: None,
             read_only: false,
             active_composite: None,
@@ -412,6 +416,10 @@ impl DaemonCore {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn set_biometric_gate(&mut self, gate: Arc<dyn BiometricGate>) {
+        self.bio_gate = gate;
     }
 
     pub fn is_locked(&self) -> bool {
@@ -1729,14 +1737,52 @@ impl DaemonCore {
         search: Option<&str>,
         ai_only: bool,
     ) -> Result<Vec<EntrySummaryDto>, DaemonError> {
-        let all = self.search_entries(false, search)?;
         let gf = group_filter.map(|s| s.trim().to_ascii_lowercase());
+        if ai_only {
+            let all = self.search_entries(false, None)?;
+            let q = search
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            return Ok(all
+                .into_iter()
+                .filter(|item| {
+                    if !(item.ai_policy.allow_run || item.ai_policy.allow_proxy) {
+                        return false;
+                    }
+                    if let Some(g) = &gf {
+                        if !item.group_path.to_ascii_lowercase().contains(g) {
+                            return false;
+                        }
+                    }
+                    if let Some(needle) = &q {
+                        let matched = item.title.to_ascii_lowercase().contains(needle)
+                            || item.group_path.to_ascii_lowercase().contains(needle)
+                            || item.username.to_ascii_lowercase().contains(needle)
+                            || item.url.to_ascii_lowercase().contains(needle)
+                            || item
+                                .urls
+                                .iter()
+                                .any(|u| u.to_ascii_lowercase().contains(needle))
+                            || item
+                                .tags
+                                .iter()
+                                .any(|t| t.to_ascii_lowercase().contains(needle));
+                        if !matched {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|mut item| {
+                    item.match_snippet = None;
+                    item
+                })
+                .collect());
+        }
+        let all = self.search_entries(false, search)?;
         Ok(all
             .into_iter()
             .filter(|item| {
-                if ai_only && !(item.ai_policy.allow_run || item.ai_policy.allow_proxy) {
-                    return false;
-                }
                 if let Some(g) = &gf {
                     if !item.group_path.to_ascii_lowercase().contains(g) {
                         return false;
@@ -1848,33 +1894,51 @@ impl DaemonCore {
     ) -> Result<Vec<InjectedEnvSecret>, DaemonError> {
         self.check_idle_timeout();
         let ref_names: Vec<String> = env_refs.iter().map(|(_, r)| r.clone()).collect();
-        self.consume_or_approve_cli(caller, "cli_run", command_preview, &ref_names, lease_id)?;
-
-        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+        let mut needs_biometric = false;
         let mut out = Vec::with_capacity(env_refs.len());
-        for (env_var, reference) in env_refs {
-            let (entry, _, _) = db
-                .resolve_reference(reference)
-                .ok_or_else(|| DaemonError::NotFound(reference.clone()))?;
-            let policy = entry.ai_policy();
-            if !policy.allow_run {
-                self.audit.record(caller, "cli_run", reference, "denied");
-                return Err(DaemonError::PolicyDenied(format!(
-                    "entry '{reference}' does not allow CLI run injection (enable WirePass.AI.AllowRun)"
-                )));
+        let mut denied_ref: Option<String> = None;
+        {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            for (env_var, reference) in env_refs {
+                let (entry, _, _) = db
+                    .resolve_reference(reference)
+                    .ok_or_else(|| DaemonError::NotFound(reference.clone()))?;
+                let policy = entry.ai_policy();
+                if !policy.allow_run {
+                    denied_ref = Some(reference.clone());
+                    break;
+                }
+                if policy.require_biometric {
+                    needs_biometric = true;
+                }
+                let secret = entry.password();
+                if secret.is_empty() {
+                    return Err(DaemonError::NotFound(format!(
+                        "entry '{reference}' has empty secret"
+                    )));
+                }
+                out.push(InjectedEnvSecret {
+                    env_name: env_var.clone(),
+                    handle: reference.clone(),
+                    secret_value: Zeroizing::new(secret.to_string()),
+                });
             }
-            let secret = entry.password();
-            if secret.is_empty() {
-                return Err(DaemonError::NotFound(format!(
-                    "entry '{reference}' has empty secret"
-                )));
-            }
-            out.push(InjectedEnvSecret {
-                env_name: env_var.clone(),
-                handle: reference.clone(),
-                secret_value: Zeroizing::new(secret.to_string()),
-            });
         }
+        if let Some(reference) = denied_ref {
+            self.audit.record(caller, "cli_run", &reference, "denied");
+            return Err(DaemonError::PolicyDenied(format!(
+                "entry '{reference}' does not allow CLI run injection (enable WirePass.AI.AllowRun)"
+            )));
+        }
+        if needs_biometric {
+            let reason = format!("WirePass biometric approval for {caller}: {command_preview}");
+            if let Err(err) = self.bio_gate.verify(&reason) {
+                self.audit
+                    .record(caller, "cli_run", command_preview, "bio_denied");
+                return Err(DaemonError::PolicyDenied(err));
+            }
+        }
+        self.consume_or_approve_cli(caller, "cli_run", command_preview, &ref_names, lease_id)?;
         self.touch_activity();
         self.audit.record(caller, "cli_run", command_preview, "ok");
         Ok(out)
@@ -1888,39 +1952,124 @@ impl DaemonCore {
         lease_id: Option<&str>,
     ) -> Result<ResolvedProxyCredential, DaemonError> {
         self.check_idle_timeout();
-        let refs = vec![reference.to_string()];
-        self.consume_or_approve_cli(caller, "cli_proxy", url, &refs, lease_id)?;
-
-        let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
-        let (entry, _, _) = db
-            .resolve_reference(reference)
-            .ok_or_else(|| DaemonError::NotFound(reference.to_string()))?;
-        let policy = entry.ai_policy();
-        if !policy.allow_proxy {
+        let safe_url = sanitize_url_for_audit(url);
+        let mut denied = false;
+        let resolved = {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            let (entry, _, _) = db
+                .resolve_reference(reference)
+                .ok_or_else(|| DaemonError::NotFound(reference.to_string()))?;
+            let policy = entry.ai_policy();
+            if !policy.allow_proxy {
+                denied = true;
+                None
+            } else {
+                validate_proxy_target(url, &policy.allowed_hosts)?;
+                let secret = entry.password();
+                if secret.is_empty() {
+                    return Err(DaemonError::NotFound(format!(
+                        "entry '{reference}' has empty secret"
+                    )));
+                }
+                let inject_header = policy
+                    .inject_header
+                    .unwrap_or_else(|| "Authorization: Bearer {{secret}}".to_string());
+                Some((
+                    policy.allowed_hosts,
+                    inject_header,
+                    Zeroizing::new(secret.to_string()),
+                    policy.require_biometric,
+                ))
+            }
+        };
+        if denied {
             self.audit.record(caller, "cli_proxy", reference, "denied");
             return Err(DaemonError::PolicyDenied(format!(
                 "entry '{reference}' does not allow CLI proxy injection (enable WirePass.AI.AllowProxy)"
             )));
         }
-        validate_proxy_target(url, &policy.allowed_hosts)?;
-        let secret = entry.password();
-        if secret.is_empty() {
-            return Err(DaemonError::NotFound(format!(
-                "entry '{reference}' has empty secret"
-            )));
+        let Some((allowed_hosts, inject_header, secret_val, require_biometric)) = resolved else {
+            return Err(DaemonError::PolicyDenied(
+                "proxy policy resolution failed".to_string(),
+            ));
+        };
+        if require_biometric {
+            let reason = format!("WirePass biometric approval for {caller}: {safe_url}");
+            if let Err(err) = self.bio_gate.verify(&reason) {
+                self.audit
+                    .record(caller, "cli_proxy", &safe_url, "bio_denied");
+                return Err(DaemonError::PolicyDenied(err));
+            }
         }
-        let secret_val = Zeroizing::new(secret.to_string());
-        let inject_header = policy
-            .inject_header
-            .unwrap_or_else(|| "Authorization: Bearer {{secret}}".to_string());
+        let refs = vec![reference.to_string()];
+        self.consume_or_approve_cli(caller, "cli_proxy", &safe_url, &refs, lease_id)?;
         self.touch_activity();
-        self.audit.record(caller, "cli_proxy", url, "ok");
+        self.audit
+            .record(caller, "cli_proxy_approved", &safe_url, "ok");
         Ok(ResolvedProxyCredential {
             reference: reference.to_string(),
-            allowed_hosts: policy.allowed_hosts,
+            allowed_hosts,
             inject_header,
             secret_value: secret_val,
         })
+    }
+
+    pub fn record_proxy_outcome(&mut self, caller: &str, url: &str, outcome: &str) {
+        let safe_url = sanitize_url_for_audit(url);
+        self.audit.record(caller, "cli_proxy", &safe_url, outcome);
+    }
+
+    pub fn resolve_cli_totp(
+        &mut self,
+        caller: &str,
+        reference: &str,
+        lease_id: Option<&str>,
+    ) -> Result<(String, u64), DaemonError> {
+        self.check_idle_timeout();
+        let mut denied = false;
+        let resolved = {
+            let db = self.open_db.as_ref().ok_or(DaemonError::VaultLocked)?;
+            let (entry, _, _) = db
+                .resolve_reference(reference)
+                .ok_or_else(|| DaemonError::NotFound(reference.to_string()))?;
+            let policy = entry.ai_policy();
+            if !(policy.allow_run || policy.allow_proxy) {
+                denied = true;
+                None
+            } else {
+                let secret = entry.totp_secret().ok_or_else(|| {
+                    DaemonError::NotFound("entry has no TOTP configured".to_string())
+                })?;
+                Some((secret, policy.require_biometric))
+            }
+        };
+        if denied {
+            self.audit.record(caller, "cli_totp", reference, "denied");
+            return Err(DaemonError::PolicyDenied(format!(
+                "entry '{reference}' does not allow AI CLI access"
+            )));
+        }
+        let Some((secret, require_biometric)) = resolved else {
+            return Err(DaemonError::PolicyDenied(
+                "totp policy resolution failed".to_string(),
+            ));
+        };
+        if require_biometric {
+            let reason = format!("WirePass biometric approval for {caller}: totp {reference}");
+            if let Err(err) = self.bio_gate.verify(&reason) {
+                self.audit
+                    .record(caller, "cli_totp", reference, "bio_denied");
+                return Err(DaemonError::PolicyDenied(err));
+            }
+        }
+        let refs = vec![reference.to_string()];
+        self.consume_or_approve_cli(caller, "cli_totp", reference, &refs, lease_id)?;
+        let now = Utc::now().timestamp().max(0) as u64;
+        let code = generate_totp(&secret, now, 6, 30, TotpAlgorithm::Sha1)?;
+        let remaining = 30 - (now % 30);
+        self.touch_activity();
+        self.audit.record(caller, "cli_totp", reference, "ok");
+        Ok((code, remaining))
     }
 
     pub fn handle_browser_request(&mut self, req: BrowserRequest) -> BrowserResponse {

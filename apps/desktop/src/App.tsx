@@ -1213,7 +1213,7 @@ function AppContent({
       ...EMPTY_FORM,
       urls: [''],
       groupUuid: activeGroupUuid,
-      allowRun: nav === 'ai'
+      allowRun: false
     });
     setShowFormPassword(false);
     setEditorMode('create');

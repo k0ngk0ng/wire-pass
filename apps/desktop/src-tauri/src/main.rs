@@ -419,7 +419,24 @@ fn lock_embedded_daemon_sync(app: &tauri::AppHandle, reason: &str) {
         .ok()
         .and_then(|guard| guard.daemon.clone());
     if let Some(daemon) = maybe_daemon {
-        let mut d = daemon.blocking_lock();
+        if let Ok(mut d) = daemon.try_lock() {
+            d.lock_with_options(reason, Some(true));
+        } else if tokio::runtime::Handle::try_current().is_err() {
+            let mut d = daemon.blocking_lock();
+            d.lock_with_options(reason, Some(true));
+        }
+    }
+}
+
+async fn lock_embedded_daemon_async(app: &tauri::AppHandle, reason: &str) {
+    let state = app.state::<ManagedDesktopState>();
+    let maybe_daemon = state
+        .holder
+        .lock()
+        .ok()
+        .and_then(|guard| guard.daemon.clone());
+    if let Some(daemon) = maybe_daemon {
+        let mut d = daemon.lock().await;
         d.lock_with_options(reason, Some(true));
     }
 }
@@ -751,10 +768,14 @@ fn start_embedded_daemon(
     let initial_locked = core.is_locked();
     update_tray_lock_icon(app, initial_locked);
 
-    let mut token_bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut token_bytes);
-    let bearer_token = hex::encode(token_bytes);
-    write_restricted(&daemon_token_path(), &bearer_token)?;
+    let mut admin_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut admin_bytes);
+    let bearer_token = hex::encode(admin_bytes);
+
+    let mut client_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut client_bytes);
+    let client_token = hex::encode(client_bytes);
+    write_restricted(&daemon_token_path(), &client_token)?;
 
     let ssh_sock_str = if cfg!(unix) && ssh_enabled {
         ssh_sock_path.to_string_lossy().into_owned()
@@ -768,7 +789,11 @@ fn start_embedded_daemon(
     let state_arc = Arc::clone(&daemon_arc);
     let summon_app = app.clone();
     let unlocked_app = app.clone();
-    let app_state = AppState::new(daemon_arc, Arc::new(bearer_token.clone()))
+    let app_state = AppState::new_with_roles(
+        daemon_arc,
+        Arc::new(bearer_token.clone()),
+        Arc::new(client_token),
+    )
         .with_unlock_callback(move || {
             mark_pending_browser_unlock(&summon_app);
             let app_for_main = summon_app.clone();
@@ -2809,9 +2834,19 @@ async fn install_app_update(
                                 message: None,
                             },
                         );
-                        lock_embedded_daemon_sync(&app, "app_update");
-                        let _ = Command::new("/bin/sh").arg(&script_path).spawn();
-                        app.exit(0);
+                        lock_embedded_daemon_async(&app, "app_update").await;
+                        Command::new("/bin/sh")
+                            .arg(&script_path)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                            .map_err(|e| format!("failed to launch updater script: {e}"))?;
+                        let exit_app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            exit_app.exit(0);
+                        });
                         return Ok(current_locale()
                             .pick(
                                 "正在替换并重启 WirePass",
@@ -2844,7 +2879,7 @@ async fn install_app_update(
 
     #[cfg(target_os = "windows")]
     {
-        lock_embedded_daemon_sync(&app, "app_update");
+        lock_embedded_daemon_async(&app, "app_update").await;
         Command::new("cmd")
             .args(["/C", "start", "", &dest_path.to_string_lossy()])
             .spawn()

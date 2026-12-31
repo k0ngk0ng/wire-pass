@@ -281,6 +281,14 @@ test('macOS desktop bundle uses native NSOpenPanel, Info.plist usage description
     appTsx.includes('el.blur();'),
     'App.tsx must rebind focus via blur-then-focus when WKWebView keeps stale activeElement after hide/show'
   );
+  assert.ok(
+    !appTsx.includes("allowRun: nav === 'ai'"),
+    'New entries in AI category must not pre-enable high-risk allowRun injection by default'
+  );
+  assert.ok(
+    mainRs.includes('new_with_roles('),
+    'Desktop backend must isolate in-memory admin_token from on-disk cli_token'
+  );
 });
 
 test('shouldFocusUnlockPassword focuses master password box only on visible locked vault view', () => {

@@ -27,6 +27,8 @@ struct Args {
     #[arg(long)]
     token_file: Option<PathBuf>,
     #[arg(long)]
+    admin_token_file: Option<PathBuf>,
+    #[arg(long)]
     ssh_agent_socket: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     sync_system_ssh_agent: bool,
@@ -92,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut token_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut token_bytes);
-    let bearer_token = hex::encode(token_bytes);
+    let client_token = hex::encode(token_bytes);
 
     let token_path = args.token_file.unwrap_or_else(|| {
         dirs::runtime_dir()
@@ -104,9 +106,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = token_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_restricted_file(&token_path, &bearer_token)?;
+    write_restricted_file(&token_path, &client_token)?;
 
-    let app_state = AppState::new(Arc::clone(&daemon_arc), Arc::new(bearer_token));
+    let app_state = if let Some(admin_path) = args.admin_token_file {
+        let mut admin_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut admin_bytes);
+        let admin_token = hex::encode(admin_bytes);
+        if let Some(parent) = admin_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_restricted_file(&admin_path, &admin_token)?;
+        AppState::new_with_roles(
+            Arc::clone(&daemon_arc),
+            Arc::new(admin_token),
+            Arc::new(client_token),
+        )
+    } else {
+        AppState::new(Arc::clone(&daemon_arc), Arc::new(client_token))
+    };
     let router = build_router(app_state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(

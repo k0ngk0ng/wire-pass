@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 use wire_pass_bio::biokey::{
@@ -72,10 +73,17 @@ pub struct BioKeyHidIdentifyResponse {
     pub events: Vec<BioKeySmartEvent>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRole {
+    Admin,
+    Client,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub daemon: Arc<Mutex<DaemonCore>>,
-    pub bearer_token: Arc<String>,
+    pub admin_token: Arc<String>,
+    pub client_token: Arc<String>,
     pub biokey_active_cancel: Arc<StdMutex<Option<Arc<AtomicBool>>>>,
     pub biokey_serial_lock: Arc<Mutex<()>>,
     pub biokey_hid_status: Arc<StdMutex<BioKeyHidLiveStatus>>,
@@ -86,9 +94,18 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(daemon: Arc<Mutex<DaemonCore>>, bearer_token: Arc<String>) -> Self {
+        Self::new_with_roles(daemon, Arc::clone(&bearer_token), bearer_token)
+    }
+
+    pub fn new_with_roles(
+        daemon: Arc<Mutex<DaemonCore>>,
+        admin_token: Arc<String>,
+        client_token: Arc<String>,
+    ) -> Self {
         Self {
             daemon,
-            bearer_token,
+            admin_token,
+            client_token,
             biokey_active_cancel: Arc::new(StdMutex::new(None)),
             biokey_serial_lock: Arc::new(Mutex::new(())),
             biokey_hid_status: Arc::new(StdMutex::new(BioKeyHidLiveStatus {
@@ -335,6 +352,8 @@ pub struct CliProxyRequest {
 #[derive(Debug, Deserialize)]
 pub struct CliTotpRequest {
     pub entry: String,
+    pub caller: Option<String>,
+    pub lease_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,13 +395,32 @@ pub struct ApiErrorBody {
     pub error: String,
 }
 
-fn check_auth(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, Json<ApiErrorBody>)> {
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+pub fn check_client_auth(
+    headers: &HeaderMap,
+    st: &AppState,
+) -> Result<AuthRole, (StatusCode, Json<ApiErrorBody>)> {
     let provided = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
-    if provided == Some(expected) {
-        Ok(())
+    let Some(token) = provided else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorBody {
+                error: "unauthorized".to_string(),
+            }),
+        ));
+    };
+    if token_matches(token, st.admin_token.as_str()) {
+        Ok(AuthRole::Admin)
+    } else if token_matches(token, st.client_token.as_str()) {
+        Ok(AuthRole::Client)
     } else {
         Err((
             StatusCode::UNAUTHORIZED,
@@ -390,6 +428,21 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, Js
                 error: "unauthorized".to_string(),
             }),
         ))
+    }
+}
+
+pub fn check_admin_auth(
+    headers: &HeaderMap,
+    st: &AppState,
+) -> Result<(), (StatusCode, Json<ApiErrorBody>)> {
+    match check_client_auth(headers, st)? {
+        AuthRole::Admin => Ok(()),
+        AuthRole::Client => Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorBody {
+                error: "admin role required".to_string(),
+            }),
+        )),
     }
 }
 
@@ -548,7 +601,7 @@ async fn handle_status(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     Ok(Json(daemon.status()))
 }
@@ -558,7 +611,7 @@ async fn handle_update_config(
     headers: HeaderMap,
     Json(req): Json<UpdateConfigRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     daemon.update_config(
         req.warm_ttl_secs,
@@ -576,7 +629,7 @@ async fn handle_unlock(
     headers: HeaderMap,
     Json(req): Json<UnlockRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     st.cancel_active_biokey();
     let enable_quick = req.enable_quick_unlock.unwrap_or(true);
     {
@@ -700,7 +753,7 @@ async fn handle_unlock_request(
     headers: HeaderMap,
     Json(req): Json<UnlockWaitRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let status = request_desktop_unlock_and_wait(&st, req.timeout_secs.unwrap_or(120)).await?;
     Ok(Json(status))
 }
@@ -710,7 +763,7 @@ async fn handle_quick_unlock(
     headers: HeaderMap,
     Json(req): Json<QuickUnlockRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let read_only = req.read_only.unwrap_or(false);
     if let Some(h) = req.hardware_secret_hex {
         let hw_bytes =
@@ -758,7 +811,7 @@ async fn handle_lock(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let req = if body.is_empty() {
         LockRequest::default()
     } else {
@@ -774,7 +827,7 @@ async fn handle_ssh_clear(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     daemon.clear_ssh_agent_keys();
     Ok(Json(daemon.status()))
@@ -784,7 +837,7 @@ async fn handle_list_groups(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<GroupNodeDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let tree = daemon
         .list_groups()
@@ -797,7 +850,7 @@ async fn handle_create_group(
     headers: HeaderMap,
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<Json<GroupNodeDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let g = daemon
         .create_group(&req.name, req.parent_uuid)
@@ -810,7 +863,7 @@ async fn handle_list_entries(
     headers: HeaderMap,
     Query(q): Query<ListEntriesQuery>,
 ) -> Result<Json<Vec<EntrySummaryDto>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let list = daemon
         .search_entries(q.include_recycle_bin.unwrap_or(false), q.q.as_deref())
@@ -823,7 +876,7 @@ async fn handle_get_entry(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .get_entry_detail(id)
@@ -836,7 +889,7 @@ async fn handle_create_entry(
     headers: HeaderMap,
     Json(req): Json<EntryMutationInput>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let created = daemon
         .create_entry(req)
@@ -850,7 +903,7 @@ async fn handle_update_entry(
     Path(id): Path<Uuid>,
     Json(req): Json<EntryMutationInput>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let updated = daemon
         .update_entry(id, req)
@@ -869,7 +922,7 @@ async fn handle_clone_entry(
     Path(id): Path<Uuid>,
     body: Option<Json<CloneEntryRequest>>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let title = body.and_then(|Json(req)| req.title);
     let mut daemon = st.daemon.lock().await;
     let cloned = daemon
@@ -884,7 +937,7 @@ async fn handle_delete_entry(
     Path(id): Path<Uuid>,
     Query(q): Query<DeleteEntryQuery>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     daemon
         .delete_entry(id, q.permanent.unwrap_or(false))
@@ -897,7 +950,7 @@ async fn handle_entry_totp(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TotpApiResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let (code, remaining_secs) = daemon
         .entry_totp(&id.to_string())
@@ -912,7 +965,7 @@ async fn handle_merge_external(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<MergeReport>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let report = daemon
         .merge_external_changes()
@@ -924,7 +977,7 @@ async fn handle_sync_status(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SyncStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.sync_status()))
 }
@@ -934,7 +987,7 @@ async fn handle_sync_config(
     headers: HeaderMap,
     Json(target): Json<SyncTarget>,
 ) -> Result<Json<SyncStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let status = daemon
         .set_sync_target(target)
@@ -947,7 +1000,7 @@ async fn handle_sync_test(
     headers: HeaderMap,
     Json(target): Json<SyncTarget>,
 ) -> Result<Json<ConnectionProbe>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let probe = test_sync_connection(&target)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
@@ -958,7 +1011,7 @@ async fn handle_sync_run(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<RemoteSyncResult>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let (db_path, target, composite, last_etag, backup) = {
         let mut daemon = st.daemon.lock().await;
         daemon
@@ -1011,7 +1064,7 @@ async fn handle_browser(
     headers: HeaderMap,
     Json(req): Json<BrowserRequest>,
 ) -> Result<Json<BrowserResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let resp = {
         let mut daemon = st.daemon.lock().await;
         daemon.handle_browser_request(req)
@@ -1027,14 +1080,11 @@ async fn handle_cli_list(
     headers: HeaderMap,
     Query(q): Query<CliListQuery>,
 ) -> Result<Json<Vec<EntrySummaryDto>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let role = check_client_auth(&headers, &st)?;
+    let enforce_ai_only = role == AuthRole::Client || q.ai_only.unwrap_or(false);
     let mut daemon = st.daemon.lock().await;
     let items = daemon
-        .list_cli_entries(
-            q.group.as_deref(),
-            q.search.as_deref(),
-            q.ai_only.unwrap_or(false),
-        )
+        .list_cli_entries(q.group.as_deref(), q.search.as_deref(), enforce_ai_only)
         .map_err(|e| err_resp(StatusCode::LOCKED, e.to_string()))?;
     Ok(Json(items))
 }
@@ -1044,7 +1094,7 @@ async fn handle_cli_run(
     headers: HeaderMap,
     Json(req): Json<CliRunRequest>,
 ) -> Result<Json<BrokerExecResult>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let preview = req.command.join(" ");
     let injected = {
         let mut daemon = st.daemon.lock().await;
@@ -1067,7 +1117,7 @@ async fn handle_cli_proxy(
     headers: HeaderMap,
     Json(req): Json<CliProxyRequest>,
 ) -> Result<Json<ProxyCallResult>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let cred = {
         let mut daemon = st.daemon.lock().await;
         daemon
@@ -1079,7 +1129,7 @@ async fn handle_cli_proxy(
             )
             .map_err(|e| err_resp(StatusCode::FORBIDDEN, e.to_string()))?
     };
-    let result = execute_proxy_http_request(
+    match execute_proxy_http_request(
         &req.method,
         &req.url,
         &cred.allowed_hosts,
@@ -1089,8 +1139,19 @@ async fn handle_cli_proxy(
         req.body,
     )
     .await
-    .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(result))
+    {
+        Ok(result) => {
+            let outcome = format!("http_{}", result.status);
+            let mut daemon = st.daemon.lock().await;
+            daemon.record_proxy_outcome(&req.caller, &req.url, &outcome);
+            Ok(Json(result))
+        }
+        Err(err) => {
+            let mut daemon = st.daemon.lock().await;
+            daemon.record_proxy_outcome(&req.caller, &req.url, "upstream_error");
+            Err(err_resp(StatusCode::BAD_GATEWAY, err.to_string()))
+        }
+    }
 }
 
 async fn handle_cli_totp(
@@ -1098,11 +1159,16 @@ async fn handle_cli_totp(
     headers: HeaderMap,
     Json(req): Json<CliTotpRequest>,
 ) -> Result<Json<TotpApiResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
+    let caller = req.caller.as_deref().unwrap_or("cli");
     let mut daemon = st.daemon.lock().await;
     let (code, remaining_secs) = daemon
-        .entry_totp(&req.entry)
-        .map_err(|e| err_resp(StatusCode::NOT_FOUND, e.to_string()))?;
+        .resolve_cli_totp(caller, &req.entry, req.lease_id.as_deref())
+        .map_err(|e| match e {
+            DaemonError::PolicyDenied(_) => err_resp(StatusCode::FORBIDDEN, e.to_string()),
+            DaemonError::VaultLocked => err_resp(StatusCode::LOCKED, e.to_string()),
+            _ => err_resp(StatusCode::NOT_FOUND, e.to_string()),
+        })?;
     Ok(Json(TotpApiResponse {
         code,
         remaining_secs,
@@ -1113,7 +1179,7 @@ async fn handle_list_leases(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<AgentLease>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.list_leases()))
 }
@@ -1123,7 +1189,7 @@ async fn handle_grant_lease(
     headers: HeaderMap,
     Json(req): Json<GrantLeaseRequest>,
 ) -> Result<Json<AgentLease>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let lease = daemon
         .grant_lease(&req.caller, req.allowed_entries, req.ttl_secs, req.max_uses)
@@ -1136,7 +1202,7 @@ async fn handle_revoke_lease(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     daemon
         .revoke_lease(&id)
@@ -1148,7 +1214,7 @@ async fn handle_bio_devices(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<DetectedBiometricDevice>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.biometric_devices()))
 }
@@ -1158,7 +1224,7 @@ async fn handle_bio_quick_enroll(
     headers: HeaderMap,
     Json(req): Json<EnrollQuickUnlockRequest>,
 ) -> Result<Json<QuickUnlockSlotInfo>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let hw_bytes = hex::decode(&req.hardware_secret_hex)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut daemon = st.daemon.lock().await;
@@ -1172,7 +1238,7 @@ async fn handle_bio_quick_clear(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     daemon.forget_quick_unlock();
     Ok(StatusCode::NO_CONTENT)
@@ -1208,7 +1274,7 @@ async fn handle_bio_biokey_probe(
     headers: HeaderMap,
     Json(req): Json<BioKeyProbeRequest>,
 ) -> Result<Json<BioKeyDeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     st.cancel_active_biokey();
@@ -1225,7 +1291,7 @@ async fn handle_bio_biokey_led(
     headers: HeaderMap,
     Json(req): Json<BioKeyLedRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let mode = req.mode;
@@ -1246,7 +1312,7 @@ async fn handle_bio_biokey_enroll_finger(
     headers: HeaderMap,
     Json(req): Json<BioKeyEnrollFingerRequest>,
 ) -> Result<Json<BioKeyEnrollResult>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let slot_id = req.slot_id;
@@ -1264,7 +1330,7 @@ async fn handle_bio_biokey_delete_finger(
     headers: HeaderMap,
     Json(req): Json<BioKeyDeleteFingerRequest>,
 ) -> Result<Json<BioKeyDeviceInfo>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let transport =
         build_biokey_transport(&req.port_path, req.baud_rate, req.password_hex.as_deref())?;
     let slot_id = req.slot_id;
@@ -1356,7 +1422,7 @@ async fn handle_bio_biokey_hid_status(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<BioKeyHidStatusResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let endpoints = discover_biokey_hid_endpoints();
     Ok(Json(BioKeyHidStatusResponse {
         live: st.get_biokey_hid_status(),
@@ -1369,7 +1435,7 @@ async fn handle_bio_biokey_hid_identify(
     headers: HeaderMap,
     Json(req): Json<BioKeyHidIdentifyRequest>,
 ) -> Result<Json<BioKeyHidIdentifyResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     st.cancel_active_biokey();
     let _serial_guard = st.biokey_serial_lock.lock().await;
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1496,7 +1562,7 @@ async fn handle_bio_biokey_bind(
     headers: HeaderMap,
     Json(req): Json<BioKeyBindRequest>,
 ) -> Result<Json<BioKeyBindResult>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     {
         let daemon = st.daemon.lock().await;
         if daemon.is_locked() {
@@ -1615,7 +1681,7 @@ async fn handle_bio_biokey_cancel(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     st.cancel_active_biokey();
     st.set_biokey_hid_status(BioKeyHidLiveStatus {
         active: false,
@@ -1634,7 +1700,7 @@ async fn handle_bio_biokey_unlock(
     headers: HeaderMap,
     Json(req): Json<BioKeyUnlockRequest>,
 ) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let binding = {
         let daemon = st.daemon.lock().await;
         daemon.get_biokey_binding(&req.slot_id)
@@ -2042,7 +2108,7 @@ async fn handle_genpass(
     headers: HeaderMap,
     Json(req): Json<GenPassApiRequest>,
 ) -> Result<Json<GenPassApiResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let value = if req.mode.as_deref() == Some("passphrase") {
         generate_passphrase(
             req.words.unwrap_or(6),
@@ -2065,7 +2131,7 @@ async fn handle_clipboard(
     headers: HeaderMap,
     Json(req): Json<ClipboardApiRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     copy_concealed_with_auto_clear(&req.text, req.clear_after_secs.unwrap_or(20))
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
@@ -2075,7 +2141,7 @@ async fn handle_clear_clipboard(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     clear_clipboard_if_ours();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2093,7 +2159,7 @@ async fn handle_audit(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<AuditEvent>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.audit_events()))
 }
@@ -2102,7 +2168,7 @@ async fn handle_backup_status(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<BackupStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.backup_status()))
 }
@@ -2111,7 +2177,7 @@ async fn handle_cloud_folders(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<CloudFolderInfo>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.discover_cloud_folders()))
 }
@@ -2121,7 +2187,7 @@ async fn handle_backup_config(
     headers: HeaderMap,
     Json(req): Json<BackupConfigRequest>,
 ) -> Result<Json<BackupStatusDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     Ok(Json(
         daemon.set_backup_config(req.targets, req.interval_mins),
@@ -2132,7 +2198,7 @@ async fn handle_backup_run(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<BackupRunReport>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     Ok(Json(daemon.run_multi_cloud_backups("user")))
 }
@@ -2141,7 +2207,7 @@ async fn handle_ssh_loaded(
     State(st): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<LoadedSshEntryDto>>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let daemon = st.daemon.lock().await;
     Ok(Json(daemon.list_loaded_ssh_entries()))
 }
@@ -2152,7 +2218,7 @@ async fn handle_get_attachment(
     Path(id): Path<Uuid>,
     Query(q): Query<AttachmentNameQuery>,
 ) -> Result<Json<AttachmentDataResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let att = daemon
         .get_entry_attachment(id, &q.name)
@@ -2172,7 +2238,7 @@ async fn handle_put_attachment(
     Path(id): Path<Uuid>,
     Json(req): Json<PutAttachmentRequest>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let bytes = B64
         .decode(req.data_b64.trim())
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?;
@@ -2189,7 +2255,7 @@ async fn handle_delete_attachment(
     Path(id): Path<Uuid>,
     Query(q): Query<AttachmentNameQuery>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .delete_entry_attachment(id, &q.name)
@@ -2203,7 +2269,7 @@ async fn handle_get_history_attachment(
     Path((id, index)): Path<(Uuid, usize)>,
     Query(q): Query<AttachmentNameQuery>,
 ) -> Result<Json<AttachmentDataResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let att = daemon
         .get_entry_history_attachment(id, index, &q.name)
@@ -2222,7 +2288,7 @@ async fn handle_restore_history(
     headers: HeaderMap,
     Path((id, index)): Path<(Uuid, usize)>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .restore_entry_history(id, index)
@@ -2235,7 +2301,7 @@ async fn handle_delete_history(
     headers: HeaderMap,
     Path((id, index)): Path<(Uuid, usize)>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .delete_entry_history(id, index)
@@ -2249,7 +2315,7 @@ async fn handle_set_ssh_policy(
     Path(id): Path<Uuid>,
     Json(req): Json<EntrySshPolicyInput>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    check_admin_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .set_entry_ssh_policy(id, req)
@@ -2262,7 +2328,7 @@ async fn handle_load_entry_ssh(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .load_entry_ssh_key(id)
@@ -2275,7 +2341,7 @@ async fn handle_unload_entry_ssh(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<EntryDetailDto>, (StatusCode, Json<ApiErrorBody>)> {
-    check_auth(&headers, &st.bearer_token)?;
+    let _ = check_client_auth(&headers, &st)?;
     let mut daemon = st.daemon.lock().await;
     let detail = daemon
         .unload_entry_ssh_key(id)

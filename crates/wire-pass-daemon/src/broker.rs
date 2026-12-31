@@ -126,6 +126,37 @@ pub fn validate_proxy_target(
     Ok(parsed)
 }
 
+pub fn sanitize_url_for_audit(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+pub fn is_sensitive_proxy_response_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "set-cookie" | "location" | "www-authenticate" | "proxy-authenticate" | "authorization"
+    )
+}
+
+pub fn filter_proxy_response_headers(
+    headers: &[(String, String)],
+    secrets: &[String],
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| !is_sensitive_proxy_response_header(name))
+        .map(|(name, val)| (name.clone(), redact_secrets(val, secrets)))
+        .collect()
+}
+
 pub async fn execute_proxy_http_request(
     method: &str,
     target_url: &str,
@@ -174,11 +205,12 @@ pub async fn execute_proxy_http_request(
         .map_err(|err| DaemonError::ProxyFailed(err.to_string()))?;
     let status = resp.status().as_u16();
     let secrets = vec![secret_value.to_string()];
-    let mut resp_headers = Vec::new();
-    for (name, val) in resp.headers() {
-        let raw_v = val.to_str().unwrap_or("");
-        resp_headers.push((name.to_string(), redact_secrets(raw_v, &secrets)));
-    }
+    let raw_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(name, val)| (name.to_string(), val.to_str().unwrap_or("").to_string()))
+        .collect();
+    let resp_headers = filter_proxy_response_headers(&raw_headers, &secrets);
     let raw_body = resp
         .text()
         .await

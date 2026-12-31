@@ -1021,3 +1021,178 @@ async fn unlock_request_endpoint_summons_desktop_and_waits_until_unlocked() {
     assert!(!already.locked);
     assert_eq!(summon_hits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn p0_role_auth_isolates_admin_and_client_tokens() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use wire_pass_daemon::server::{check_admin_auth, check_client_auth, AppState, AuthRole};
+
+    let (_dir, daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    let state = AppState::new_with_roles(
+        Arc::new(tokio::sync::Mutex::new(daemon)),
+        Arc::new("admin-secret-token".to_string()),
+        Arc::new("cli-restricted-token".to_string()),
+    );
+
+    let mut admin_headers = HeaderMap::new();
+    admin_headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer admin-secret-token"),
+    );
+    let mut cli_headers = HeaderMap::new();
+    cli_headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer cli-restricted-token"),
+    );
+    let empty_headers = HeaderMap::new();
+
+    assert!(check_admin_auth(&admin_headers, &state).is_ok());
+    assert_eq!(
+        check_admin_auth(&cli_headers, &state).unwrap_err().0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        check_admin_auth(&empty_headers, &state).unwrap_err().0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(
+        check_client_auth(&admin_headers, &state).unwrap(),
+        AuthRole::Admin
+    );
+    assert_eq!(
+        check_client_auth(&cli_headers, &state).unwrap(),
+        AuthRole::Client
+    );
+    assert_eq!(
+        check_client_auth(&empty_headers, &state).unwrap_err().0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn p0_cli_directory_totp_biometric_and_proxy_sanitization_are_enforced() {
+    use std::collections::BTreeMap;
+    use wire_pass_core::kdbx_model::AiEntryPolicy;
+    use wire_pass_daemon::broker::{filter_proxy_response_headers, sanitize_url_for_audit};
+    use wire_pass_daemon::hitl::StaticBiometricGate;
+
+    let (_dir, mut daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    daemon.set_biometric_gate(Arc::new(StaticBiometricGate::deny()));
+    daemon
+        .unlock(Some("Master-Kdbx-2026!"), None, false)
+        .unwrap();
+
+    let root = daemon.list_groups().unwrap().uuid;
+    let private_entry = daemon
+        .create_entry(EntryMutationInput {
+            group_uuid: Some(root),
+            group_name: None,
+            title: "Private Bank".to_string(),
+            username: Some("jason".to_string()),
+            password: Some("bank-password".to_string()),
+            url: Some("https://bank.example".to_string()),
+            urls: None,
+            notes: Some("secret-note-keyword".to_string()),
+            tags: Some(vec![]),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            ssh_private_key: None,
+            custom_fields: Some(BTreeMap::new()),
+            ai_policy: Some(AiEntryPolicy::default()),
+        })
+        .unwrap();
+
+    let _bio_ai_entry = daemon
+        .create_entry(EntryMutationInput {
+            group_uuid: Some(root),
+            group_name: None,
+            title: "Prod GitHub".to_string(),
+            username: Some("bot".to_string()),
+            password: Some("ghp_secret_value".to_string()),
+            url: Some("https://api.github.com".to_string()),
+            urls: None,
+            notes: Some("private-ops-note".to_string()),
+            tags: Some(vec!["ci".to_string()]),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            ssh_private_key: None,
+            custom_fields: Some(BTreeMap::new()),
+            ai_policy: Some(AiEntryPolicy {
+                allow_run: false,
+                allow_proxy: true,
+                allowed_hosts: vec!["api.github.com".to_string()],
+                inject_header: Some("Authorization: Bearer {{secret}}".to_string()),
+                require_biometric: true,
+            }),
+        })
+        .unwrap();
+
+    let cli_items = daemon.list_cli_entries(None, None, true).unwrap();
+    assert!(cli_items.iter().all(|i| i.title != "Private Bank"));
+    assert!(cli_items.iter().any(|i| i.title == "Prod GitHub"));
+    assert!(cli_items.iter().all(|i| i.match_snippet.is_none()));
+
+    let note_search = daemon
+        .list_cli_entries(None, Some("private-ops-note"), true)
+        .unwrap();
+    assert!(note_search.is_empty());
+
+    assert!(daemon
+        .resolve_cli_totp("agent", &private_entry.uuid.to_string(), None)
+        .is_err());
+
+    let lease = daemon
+        .grant_lease("agent", vec!["Prod GitHub".to_string()], 300, 3)
+        .unwrap();
+    assert!(daemon
+        .resolve_cli_proxy_credential(
+            "agent",
+            "Prod GitHub",
+            "https://api.github.com/repos/a/b/actions/runs?token=leak",
+            Some(&lease.lease_id),
+        )
+        .is_err());
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 3);
+
+    daemon.set_biometric_gate(Arc::new(StaticBiometricGate::allow()));
+    let resolved = daemon
+        .resolve_cli_proxy_credential(
+            "agent",
+            "Prod GitHub",
+            "https://api.github.com/repos/a/b/actions/runs?token=leak",
+            Some(&lease.lease_id),
+        )
+        .unwrap();
+    assert_eq!(resolved.reference, "Prod GitHub");
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 2);
+
+    let (code, _) = daemon
+        .resolve_cli_totp("agent", "Prod GitHub", Some(&lease.lease_id))
+        .unwrap();
+    assert_eq!(code.len(), 6);
+    assert_eq!(daemon.list_leases()[0].remaining_uses, 1);
+
+    let filtered = filter_proxy_response_headers(
+        &[
+            ("content-type".to_string(), "application/json".to_string()),
+            ("Set-Cookie".to_string(), "sid=abc".to_string()),
+            (
+                "Location".to_string(),
+                "https://pipelines.actions.githubusercontent.com/signed".to_string(),
+            ),
+            ("x-ratelimit-remaining".to_string(), "4999".to_string()),
+        ],
+        &["ghp_secret_value".to_string()],
+    );
+    assert_eq!(filtered.len(), 2);
+    assert!(
+        filtered
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")
+                && !k.eq_ignore_ascii_case("location"))
+    );
+
+    assert_eq!(
+        sanitize_url_for_audit("https://user:pass@api.github.com/repos/a/b?token=secret#frag"),
+        "https://api.github.com/repos/a/b"
+    );
+}

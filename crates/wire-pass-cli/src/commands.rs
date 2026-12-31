@@ -129,6 +129,10 @@ pub enum Commands {
         body: Option<String>,
     },
     Totp {
+        #[arg(long, default_value = "cli")]
+        caller: String,
+        #[arg(long)]
+        lease: Option<String>,
         entry: String,
     },
     Merge,
@@ -978,13 +982,17 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Commands::Totp { entry } => {
+        Commands::Totp {
+            caller,
+            lease,
+            entry,
+        } => {
             let token = read_token(cli.token_file.as_ref())?;
             let res = daemon_post(
                 &daemon_url,
                 &token,
                 "/v1/cli/totp",
-                json!({ "entry": entry }),
+                json!({ "caller": caller, "lease_id": lease, "entry": entry }),
             )
             .await?;
             println!(
