@@ -201,67 +201,98 @@ struct LanPendingApprovalItem: Codable, Identifiable {
     var id: String { request_id }
 }
 
-private struct LanPairConfig: Codable {
+private struct LanPairConfig: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
     let url: String
     let deviceId: String
     let seedB64: String
 }
 
+private struct LanPendingEntry: Identifiable {
+    let desktop: LanPairConfig
+    let item: LanPendingApprovalItem
+    var id: String { "\(desktop.id):\(item.request_id)" }
+}
+
+private func normalizeLanBaseUrl(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty {
+        return nil
+    }
+    let withScheme = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+    guard var comps = URLComponents(string: withScheme), let host = comps.host, !host.isEmpty else {
+        return nil
+    }
+    if comps.port == nil {
+        comps.port = 47892
+    }
+    comps.path = ""
+    comps.query = nil
+    comps.fragment = nil
+    guard let built = comps.url?.absoluteString else {
+        return nil
+    }
+    return built.hasSuffix("/") ? String(built.dropLast()) : built
+}
+
+private func defaultDesktopLabel(for baseUrl: String) -> String {
+    guard let comps = URLComponents(string: baseUrl), let host = comps.host else {
+        return baseUrl
+    }
+    if let port = comps.port, port != 47892 {
+        return "\(host):\(port)"
+    }
+    return host
+}
+
 struct LanApproverSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var pairPayloadText = ""
-    @State private var savedConfig: LanPairConfig?
-    @State private var pending: [LanPendingApprovalItem] = []
+    @State private var hostInput = ""
+    @State private var pairCodeInput = ""
+    @State private var desktopNameInput = ""
+    @State private var pairedDesktops: [LanPairConfig] = []
+    @State private var pendingEntries: [LanPendingEntry] = []
+    @State private var reachableDesktopIds: Set<String> = []
     @State private var statusText = ""
     @State private var busy = false
+    @State private var showAddForm = false
 
-    private let storageKey = "wirepass.lan.approver.v1"
+    private let legacyStorageKey = "wirepass.lan.approver.v1"
+    private let listStorageKey = "wirepass.lan.approver.v2"
 
     var body: some View {
         NavigationStack {
             List {
-                if let cfg = savedConfig {
-                    Section(L("已配对桌面端", "Paired Desktop")) {
-                        Text(cfg.url)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        Button(L("刷新待审批", "Refresh Pending")) {
-                            Task { await pollPending(cfg) }
-                        }
-                        .disabled(busy)
-                        Button(L("取消配对", "Unpair"), role: .destructive) {
-                            UserDefaults.standard.removeObject(forKey: storageKey)
-                            savedConfig = nil
-                            pending = []
-                            statusText = ""
-                        }
-                    }
-
+                if !pairedDesktops.isEmpty {
                     Section(L("待审批请求", "Pending Approvals")) {
-                        if pending.isEmpty {
+                        if pendingEntries.isEmpty {
                             Text(L("当前无待审批申请", "No pending requests"))
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(pending) { item in
+                            ForEach(pendingEntries) { entry in
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text("\(item.caller) · \(item.entry_titles.joined(separator: ", "))")
+                                    Text("\(entry.desktop.name) · \(entry.item.caller)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(entry.item.entry_titles.joined(separator: ", "))
                                         .font(.subheadline.weight(.semibold))
-                                    Text("\(item.method ?? "") \(item.target)".trimmingCharacters(in: .whitespaces))
+                                    Text("\(entry.item.method ?? "") \(entry.item.target)".trimmingCharacters(in: .whitespaces))
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
                                     HStack(spacing: 8) {
                                         Button(L("批准一次", "Approve Once")) {
-                                            Task { await decideWithBiometrics(cfg, item: item, decision: "approve_once") }
+                                            Task { await decideWithBiometrics(entry.desktop, item: entry.item, decision: "approve_once") }
                                         }
                                         .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
                                         Button(L("租约 3 次", "Lease x3")) {
-                                            Task { await decideWithBiometrics(cfg, item: item, decision: "approve_lease") }
+                                            Task { await decideWithBiometrics(entry.desktop, item: entry.item, decision: "approve_lease") }
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
                                         Button(L("拒绝", "Deny"), role: .destructive) {
-                                            Task { await decideWithBiometrics(cfg, item: item, decision: "deny") }
+                                            Task { await decideWithBiometrics(entry.desktop, item: entry.item, decision: "deny") }
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
@@ -271,17 +302,63 @@ struct LanApproverSheet: View {
                                 .padding(.vertical, 4)
                             }
                         }
-                    }
-                } else {
-                    Section(L("配对局域网桌面端", "Pair LAN Desktop")) {
-                        TextField(L("粘贴桌面端配对串", "Paste desktop pairing payload"), text: $pairPayloadText, axis: .vertical)
-                            .lineLimit(3...6)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                        Button(L("立即配对", "Pair Now")) {
-                            Task { await pairFromPayload() }
+                        Button(L("刷新全部桌面端", "Refresh All Desktops")) {
+                            Task { await pollAllDesktops() }
                         }
-                        .disabled(busy || pairPayloadText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(busy)
+                    }
+
+                    Section(L("已配对桌面端 (\(pairedDesktops.count))", "Paired Desktops (\(pairedDesktops.count))")) {
+                        ForEach(pairedDesktops) { cfg in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(reachableDesktopIds.contains(cfg.id) ? Color.green : Color.secondary)
+                                            .frame(width: 8, height: 8)
+                                        Text(cfg.name)
+                                            .font(.subheadline.weight(.medium))
+                                    }
+                                    Text(cfg.url)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(L("解绑", "Unpair"), role: .destructive) {
+                                    removeDesktop(cfg)
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                            }
+                        }
+                        Button(showAddForm ? L("收起添加表单", "Hide Add Form") : L("添加另一台桌面端", "Add Another Desktop")) {
+                            showAddForm.toggle()
+                        }
+                    }
+                }
+
+                if pairedDesktops.isEmpty || showAddForm {
+                    Section(L("配对桌面端", "Pair Desktop")) {
+                        TextField(
+                            L("桌面地址（IP 或 IP:端口，或粘贴配对串）", "Address (IP, IP:port, or paste payload)"),
+                            text: $hostInput,
+                            axis: .vertical
+                        )
+                        .lineLimit(1...4)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        if !hostInput.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+                            TextField(L("6 位配对码", "6-digit pair code"), text: $pairCodeInput)
+                                .keyboardType(.numberPad)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                            TextField(L("设备备注（可选，如 办公室 Mac）", "Desktop label (optional)"), text: $desktopNameInput)
+                                .autocorrectionDisabled(true)
+                        }
+                        Button(L("立即配对", "Pair Now")) {
+                            Task { await pairDesktop() }
+                        }
+                        .disabled(busy || !canSubmitPair)
                     }
                 }
 
@@ -293,7 +370,7 @@ struct LanApproverSheet: View {
                     }
                 }
             }
-            .navigationTitle(L("局域网审批", "LAN Approver"))
+            .navigationTitle(L("授权审批", "Approvals"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -301,94 +378,217 @@ struct LanApproverSheet: View {
                 }
             }
             .onAppear {
-                if let data = UserDefaults.standard.data(forKey: storageKey),
-                   let cfg = try? JSONDecoder().decode(LanPairConfig.self, from: data) {
-                    savedConfig = cfg
-                    Task { await pollPending(cfg) }
+                loadDesktops()
+                if !pairedDesktops.isEmpty {
+                    Task { await pollAllDesktops() }
                 }
             }
         }
     }
 
-    private func pairFromPayload() async {
-        busy = true
-        defer { busy = false }
-        guard let data = pairPayloadText.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let pairId = json["pair_id"] as? String,
-              let pairCode = json["pair_code"] as? String,
-              let urls = json["urls"] as? [String],
-              let firstUrl = urls.first else {
-            statusText = L("配对串格式无效", "Invalid pairing payload")
+    private var canSubmitPair: Bool {
+        let host = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.isEmpty {
+            return false
+        }
+        if host.hasPrefix("{") {
+            return true
+        }
+        return !pairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func loadDesktops() {
+        if let data = UserDefaults.standard.data(forKey: listStorageKey),
+           let list = try? JSONDecoder().decode([LanPairConfig].self, from: data) {
+            pairedDesktops = list
             return
         }
+        if let legacyData = UserDefaults.standard.data(forKey: legacyStorageKey),
+           let obj = try? JSONSerialization.jsonObject(with: legacyData) as? [String: Any],
+           let url = obj["url"] as? String,
+           let deviceId = obj["deviceId"] as? String,
+           let seedB64 = obj["seedB64"] as? String {
+            let migrated = LanPairConfig(
+                id: deviceId,
+                name: defaultDesktopLabel(for: url),
+                url: url,
+                deviceId: deviceId,
+                seedB64: seedB64
+            )
+            pairedDesktops = [migrated]
+            persistDesktops()
+        }
+    }
+
+    private func persistDesktops() {
+        if let encoded = try? JSONEncoder().encode(pairedDesktops) {
+            UserDefaults.standard.set(encoded, forKey: listStorageKey)
+        }
+        UserDefaults.standard.removeObject(forKey: legacyStorageKey)
+    }
+
+    private func removeDesktop(_ cfg: LanPairConfig) {
+        pairedDesktops.removeAll { $0.id == cfg.id }
+        pendingEntries.removeAll { $0.desktop.id == cfg.id }
+        reachableDesktopIds.remove(cfg.id)
+        persistDesktops()
+    }
+
+    private func lanSession() -> URLSession {
+        let conf = URLSessionConfiguration.ephemeral
+        conf.timeoutIntervalForRequest = 4
+        conf.timeoutIntervalForResource = 6
+        return URLSession(configuration: conf)
+    }
+
+    private func pairDesktop() async {
+        busy = true
+        defer { busy = false }
+        let rawHost = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidateUrls: [String] = []
+        var pairId: String? = nil
+        var pairCode = pairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if rawHost.hasPrefix("{") {
+            guard let data = rawHost.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let parsedCode = json["pair_code"] as? String,
+                  let urls = json["urls"] as? [String] else {
+                statusText = L("配对串格式无效", "Invalid pairing payload")
+                return
+            }
+            pairId = json["pair_id"] as? String
+            pairCode = parsedCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidateUrls = urls.compactMap { normalizeLanBaseUrl($0) }
+        } else {
+            guard let normalized = normalizeLanBaseUrl(rawHost) else {
+                statusText = L("请输入有效地址（如 192.168.1.10 或 IP:端口）", "Enter a valid IP or IP:port")
+                return
+            }
+            candidateUrls = [normalized]
+        }
+
+        if candidateUrls.isEmpty || pairCode.isEmpty {
+            statusText = L("请填写桌面地址和 6 位配对码", "Enter desktop address and 6-digit pair code")
+            return
+        }
+
         let priv = Curve25519.Signing.PrivateKey()
         let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
         let seedB64 = priv.rawRepresentation.base64EncodedString()
         let deviceName = UIDevice.current.name
-        guard let reqUrl = URL(string: "\(firstUrl)/lan/v1/pair/complete") else {
-            statusText = L("内网地址无效", "Invalid LAN URL")
-            return
-        }
-        var req = URLRequest(url: reqUrl)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = [
-            "pair_id": pairId,
-            "pair_code": pairCode,
-            "device_name": deviceName,
-            "device_pub_key_b64": pubB64
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        do {
-            let (respData, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
-                  let deviceId = obj["device_id"] as? String else {
-                statusText = L("配对被桌面端拒绝，请检查局域网和配对码", "Pairing rejected by desktop")
-                return
+        let session = lanSession()
+        var lastError = L("无法连接桌面端，请确认地址、端口并已点击「配对手机」", "Unable to reach desktop")
+
+        for baseUrl in candidateUrls {
+            guard let reqUrl = URL(string: "\(baseUrl)/lan/v1/pair/complete") else { continue }
+            var req = URLRequest(url: reqUrl)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var body: [String: Any] = [
+                "pair_code": pairCode,
+                "device_name": deviceName,
+                "device_pub_key_b64": pubB64
+            ]
+            if let pairId, !pairId.isEmpty {
+                body["pair_id"] = pairId
             }
-            let cfg = LanPairConfig(url: firstUrl, deviceId: deviceId, seedB64: seedB64)
-            if let encoded = try? JSONEncoder().encode(cfg) {
-                UserDefaults.standard.set(encoded, forKey: storageKey)
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            do {
+                let (respData, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { continue }
+                if http.statusCode == 200,
+                   let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   let deviceId = obj["device_id"] as? String {
+                    let trimmedLabel = desktopNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = trimmedLabel.isEmpty ? defaultDesktopLabel(for: baseUrl) : trimmedLabel
+                    let cfg = LanPairConfig(
+                        id: deviceId,
+                        name: label,
+                        url: baseUrl,
+                        deviceId: deviceId,
+                        seedB64: seedB64
+                    )
+                    pairedDesktops.removeAll { $0.url == baseUrl }
+                    pairedDesktops.append(cfg)
+                    persistDesktops()
+                    hostInput = ""
+                    pairCodeInput = ""
+                    desktopNameInput = ""
+                    showAddForm = false
+                    statusText = L("配对成功：\(label)", "Paired: \(label)")
+                    await pollAllDesktops()
+                    return
+                }
+                if let errObj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   let errMsg = errObj["error"] as? String {
+                    lastError = errMsg
+                } else {
+                    lastError = "HTTP \(http.statusCode)"
+                }
+            } catch {
+                lastError = error.localizedDescription
             }
-            savedConfig = cfg
-            pairPayloadText = ""
-            statusText = L("配对成功", "Paired successfully")
-            await pollPending(cfg)
-        } catch {
-            statusText = error.localizedDescription
         }
+        statusText = lastError
     }
 
-    private func pollPending(_ cfg: LanPairConfig) async {
+    private func pollAllDesktops() async {
         busy = true
         defer { busy = false }
-        guard let seed = Data(base64Encoded: cfg.seedB64),
-              let priv = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed),
-              let reqUrl = URL(string: "\(cfg.url)/lan/v1/pending") else {
+        let desktops = pairedDesktops
+        if desktops.isEmpty {
+            pendingEntries = []
+            reachableDesktopIds = []
             return
         }
-        let ts = Int64(Date().timeIntervalSince1970)
-        let msg = "GET\n/lan/v1/pending\n\(ts)"
-        guard let sig = try? priv.signature(for: Data(msg.utf8)) else {
-            return
-        }
-        var req = URLRequest(url: reqUrl)
-        req.httpMethod = "GET"
-        req.setValue(cfg.deviceId, forHTTPHeaderField: "X-WP-Device")
-        req.setValue(String(ts), forHTTPHeaderField: "X-WP-Timestamp")
-        req.setValue(sig.base64EncodedString(), forHTTPHeaderField: "X-WP-Signature")
-        do {
-            let (respData, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                statusText = L("获取待审批失败，请确认桌面端在同一局域网", "Failed to fetch pending approvals")
-                return
+        let session = lanSession()
+        var collected: [LanPendingEntry] = []
+        var reachable: Set<String> = []
+        var offlineCount = 0
+
+        for cfg in desktops {
+            guard let seed = Data(base64Encoded: cfg.seedB64),
+                  let priv = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed),
+                  let reqUrl = URL(string: "\(cfg.url)/lan/v1/pending") else {
+                offlineCount += 1
+                continue
             }
-            pending = (try? JSONDecoder().decode([LanPendingApprovalItem].self, from: respData)) ?? []
-            statusText = pending.isEmpty ? L("暂无待审批", "Up to date") : ""
-        } catch {
-            statusText = error.localizedDescription
+            let ts = Int64(Date().timeIntervalSince1970)
+            let msg = "GET\n/lan/v1/pending\n\(ts)"
+            guard let sig = try? priv.signature(for: Data(msg.utf8)) else {
+                offlineCount += 1
+                continue
+            }
+            var req = URLRequest(url: reqUrl)
+            req.httpMethod = "GET"
+            req.setValue(cfg.deviceId, forHTTPHeaderField: "X-WP-Device")
+            req.setValue(String(ts), forHTTPHeaderField: "X-WP-Timestamp")
+            req.setValue(sig.base64EncodedString(), forHTTPHeaderField: "X-WP-Signature")
+            do {
+                let (respData, resp) = try await session.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                    reachable.insert(cfg.id)
+                    let items = (try? JSONDecoder().decode([LanPendingApprovalItem].self, from: respData)) ?? []
+                    for item in items {
+                        collected.append(LanPendingEntry(desktop: cfg, item: item))
+                    }
+                } else {
+                    offlineCount += 1
+                }
+            } catch {
+                offlineCount += 1
+            }
+        }
+
+        pendingEntries = collected
+        reachableDesktopIds = reachable
+        if reachable.isEmpty {
+            statusText = L("当前未连上任何已配对桌面端", "No paired desktops reachable")
+        } else if offlineCount > 0 {
+            statusText = L("已连接 \(reachable.count)/\(desktops.count) 台桌面端", "Connected \(reachable.count)/\(desktops.count) desktops")
+        } else {
+            statusText = collected.isEmpty ? L("已同步 \(reachable.count) 台桌面端", "Synced \(reachable.count) desktop(s)") : ""
         }
     }
 
@@ -457,10 +657,10 @@ struct LanApproverSheet: View {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            let (_, resp) = try await lanSession().data(for: req)
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 statusText = decision == "deny" ? L("已拒绝", "Denied") : L("已批准", "Approved")
-                await pollPending(cfg)
+                await pollAllDesktops()
             } else {
                 statusText = L("提交决定失败", "Failed to submit decision")
             }

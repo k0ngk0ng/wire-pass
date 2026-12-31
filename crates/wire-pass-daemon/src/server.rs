@@ -89,6 +89,12 @@ pub enum AuthRole {
     Client,
 }
 
+pub struct LanServerHandle {
+    pub port: u16,
+    pub shutdown: tokio::sync::oneshot::Sender<()>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub daemon: Arc<Mutex<DaemonCore>>,
@@ -104,7 +110,7 @@ pub struct AppState {
     pub approvals: ApprovalQueue,
     pub use_async_approval_queue: bool,
     pub lan_approver: Arc<StdMutex<LanApproverManager>>,
-    pub lan_server_shutdown: Arc<StdMutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    pub lan_server: Arc<Mutex<Option<LanServerHandle>>>,
 }
 
 impl AppState {
@@ -139,7 +145,7 @@ impl AppState {
             approvals: ApprovalQueue::new(),
             use_async_approval_queue: false,
             lan_approver: Arc::new(StdMutex::new(LanApproverManager::new())),
-            lan_server_shutdown: Arc::new(StdMutex::new(None)),
+            lan_server: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1617,6 +1623,93 @@ async fn handle_lan_approver_status(
     Ok(Json(mgr.status()))
 }
 
+pub async fn enable_lan_approver_service(
+    st: &AppState,
+    port: u16,
+) -> Result<LanApproverStatus, (StatusCode, Json<ApiErrorBody>)> {
+    let mut guard = st.lan_server.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        if !existing.task.is_finished() && (port == 0 || existing.port == port) {
+            let mut mgr = st
+                .lan_approver
+                .lock()
+                .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+            return Ok(mgr.status());
+        }
+    }
+    if let Some(old) = guard.take() {
+        let _ = old.shutdown.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), old.task).await;
+    }
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+        Ok(l) => l,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrInUse && port == DEFAULT_LAN_APPROVER_PORT =>
+        {
+            tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+                .await
+                .map_err(|err| {
+                    err_resp(
+                        StatusCode::BAD_REQUEST,
+                        format!("bind mobile approver port failed: {err}"),
+                    )
+                })?
+        }
+        Err(e) => {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("bind mobile approver port failed: {e}"),
+            ));
+        }
+    };
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let lan_urls = detect_private_lan_urls(actual_port);
+    let lan_state = LanApproverState {
+        manager: Arc::clone(&st.lan_approver),
+        approvals: st.approvals.clone(),
+    };
+    let router = build_lan_approver_router(lan_state);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    *guard = Some(LanServerHandle {
+        port: actual_port,
+        shutdown: tx,
+        task,
+    });
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    mgr.set_enabled(true, Some(format!("0.0.0.0:{actual_port}")), lan_urls);
+    Ok(mgr.status())
+}
+
+pub async fn disable_lan_approver_service(
+    st: &AppState,
+) -> Result<LanApproverStatus, (StatusCode, Json<ApiErrorBody>)> {
+    let mut guard = st.lan_server.lock().await;
+    if let Some(old) = guard.take() {
+        let _ = old.shutdown.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), old.task).await;
+    }
+    let mut mgr = st
+        .lan_approver
+        .lock()
+        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
+    mgr.set_enabled(false, None, Vec::new());
+    Ok(mgr.status())
+}
+
 async fn handle_lan_approver_enable(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1629,49 +1722,7 @@ async fn handle_lan_approver_enable(
         serde_json::from_slice(&body).unwrap_or_default()
     };
     let port = req.port.unwrap_or(DEFAULT_LAN_APPROVER_PORT);
-    {
-        if let Ok(mut guard) = st.lan_server_shutdown.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| {
-            err_resp(
-                StatusCode::BAD_REQUEST,
-                format!("bind LAN port failed: {e}"),
-            )
-        })?;
-    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    let lan_urls = detect_private_lan_urls(actual_port);
-    let lan_state = LanApproverState {
-        manager: Arc::clone(&st.lan_approver),
-        approvals: st.approvals.clone(),
-    };
-    let router = build_lan_approver_router(lan_state);
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    if let Ok(mut guard) = st.lan_server_shutdown.lock() {
-        *guard = Some(tx);
-    }
-    tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    let mut mgr = st
-        .lan_approver
-        .lock()
-        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
-    mgr.set_enabled(true, Some(format!("0.0.0.0:{actual_port}")), lan_urls);
-    Ok(Json(mgr.status()))
+    Ok(Json(enable_lan_approver_service(&st, port).await?))
 }
 
 async fn handle_lan_approver_disable(
@@ -1679,17 +1730,7 @@ async fn handle_lan_approver_disable(
     headers: HeaderMap,
 ) -> Result<Json<LanApproverStatus>, (StatusCode, Json<ApiErrorBody>)> {
     check_admin_auth(&headers, &st)?;
-    if let Ok(mut guard) = st.lan_server_shutdown.lock() {
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(());
-        }
-    }
-    let mut mgr = st
-        .lan_approver
-        .lock()
-        .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lan lock poisoned"))?;
-    mgr.set_enabled(false, None, Vec::new());
-    Ok(Json(mgr.status()))
+    Ok(Json(disable_lan_approver_service(&st).await?))
 }
 
 async fn handle_lan_approver_pair_start(

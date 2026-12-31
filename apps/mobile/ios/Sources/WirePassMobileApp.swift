@@ -1006,7 +1006,7 @@ struct DatabasesView: View {
                 } label: {
                     Image(systemName: "checkmark.shield")
                 }
-                .accessibilityLabel(L("局域网审批", "LAN Approver"))
+                .accessibilityLabel(L("授权审批", "Approvals"))
                 Button {
                     showingGenerator = true
                 } label: {

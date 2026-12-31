@@ -11,6 +11,16 @@ import {
   shouldInitializeGeneratorSession
 } from './passwordGenerator';
 
+export interface PasswordGeneratorViewProps {
+  active: boolean;
+  variant?: 'modal' | 'page';
+  initialMode?: 'password' | 'passphrase';
+  defaultOptions?: Partial<PasswordGeneratorOptions>;
+  onClose?: () => void;
+  onCopy: (value: string) => Promise<void> | void;
+  onApply?: (value: string) => void;
+}
+
 export interface PasswordGeneratorModalProps {
   open: boolean;
   initialMode?: 'password' | 'passphrase';
@@ -30,30 +40,29 @@ const SEPARATORS = [
   { value: '', zh: '无', en: 'None' }
 ];
 
-export function PasswordGeneratorModal({
-  open,
+export function PasswordGeneratorView({
+  active,
+  variant = 'page',
   initialMode,
   defaultOptions,
   onClose,
   onCopy,
   onApply
-}: PasswordGeneratorModalProps) {
+}: PasswordGeneratorViewProps) {
   const { t } = useI18n();
   const [options, setOptions] = useState<PasswordGeneratorOptions>(() =>
     loadSavedGeneratorOptions(defaultOptions)
   );
   const [value, setValue] = useState('');
-  const wasOpenRef = useRef(false);
+  const wasActiveRef = useRef(false);
   const defaultOptionsRef = useRef(defaultOptions);
   defaultOptionsRef.current = defaultOptions;
   const initialModeRef = useRef(initialMode);
   initialModeRef.current = initialMode;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
 
   useEffect(() => {
-    const shouldInit = shouldInitializeGeneratorSession(wasOpenRef.current, open);
-    wasOpenRef.current = open;
+    const shouldInit = shouldInitializeGeneratorSession(wasActiveRef.current, active);
+    wasActiveRef.current = active;
     if (!shouldInit) {
       return;
     }
@@ -62,26 +71,11 @@ export function PasswordGeneratorModal({
     const next = mode ? normalizeGeneratorOptions({ ...loaded, mode }) : loaded;
     setOptions(next);
     setValue(generateByOptions(next));
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open]);
+  }, [active]);
 
   const strength = useMemo(() => evaluatePasswordStrength(value), [value]);
 
-  if (!open) {
+  if (!active) {
     return null;
   }
 
@@ -105,20 +99,17 @@ export function PasswordGeneratorModal({
   }
 
   return (
-    <div
-      className="modal-backdrop centered top-layer"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t('密码生成器', 'Password Generator')}
-      data-password-generator-modal="true"
-      onClick={onClose}
-    >
-      <div className="modal-card pwgen-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div className="modal-title">
-            <WandIcon size={16} />
+    <>
+      <div className={variant === 'modal' ? 'modal-header' : 'section-head pwgen-page-head'}>
+        <div className={variant === 'modal' ? 'modal-title' : 'title-with-icon'}>
+          <WandIcon size={16} />
+          {variant === 'modal' ? (
             <h3>{t('密码生成器', 'Password Generator')}</h3>
-          </div>
+          ) : (
+            <h2>{t('密码生成器', 'Password Generator')}</h2>
+          )}
+        </div>
+        {variant === 'modal' && onClose && (
           <button
             type="button"
             className="btn ghost icon-only"
@@ -127,9 +118,10 @@ export function PasswordGeneratorModal({
           >
             <XIcon size={14} />
           </button>
-        </div>
+        )}
+      </div>
 
-        <div className="modal-body">
+      <div className={variant === 'modal' ? 'modal-body' : 'pwgen-page-body'}>
           <div className="seg-pair" role="tablist" aria-label={t('生成模式', 'Generator Mode')}>
             <button
               type="button"
@@ -384,7 +376,7 @@ export function PasswordGeneratorModal({
           )}
         </div>
 
-        <div className="modal-footer">
+        <div className={variant === 'modal' ? 'modal-footer' : 'pwgen-page-footer'}>
           <button
             type="button"
             className="btn ghost"
@@ -416,7 +408,7 @@ export function PasswordGeneratorModal({
                 onClick={() => {
                   if (value) {
                     onApply(value);
-                    onClose();
+                    onClose?.();
                   }
                 }}
               >
@@ -426,6 +418,60 @@ export function PasswordGeneratorModal({
             )}
           </div>
         </div>
+    </>
+  );
+}
+
+export function PasswordGeneratorModal({
+  open,
+  initialMode,
+  defaultOptions,
+  onClose,
+  onCopy,
+  onApply
+}: PasswordGeneratorModalProps) {
+  const { t } = useI18n();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open]);
+
+  if (!open) {
+    return null;
+  }
+
+  return (
+    <div
+      className="modal-backdrop centered top-layer"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('密码生成器', 'Password Generator')}
+      data-password-generator-modal="true"
+      onClick={onClose}
+    >
+      <div className="modal-card pwgen-modal" onClick={(e) => e.stopPropagation()}>
+        <PasswordGeneratorView
+          active={open}
+          variant="modal"
+          initialMode={initialMode}
+          defaultOptions={defaultOptions}
+          onClose={onClose}
+          onCopy={onCopy}
+          onApply={onApply}
+        />
       </div>
     </div>
   );

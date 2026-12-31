@@ -1275,10 +1275,12 @@ try {
           await evalJs(`document.querySelector('[data-open-password-generator="unlock"]')?.click()`);
           await waitMs(150);
           const lockedGenCheck = await evalJs(`({
-            opened: Boolean(document.querySelector('[data-password-generator-modal]')),
+            pageOpened: Boolean(document.querySelector('[data-password-generator-page]')),
+            modalOpened: Boolean(document.querySelector('[data-password-generator-modal]')),
             valueLen: (document.getElementById('pwgen-preview-input')?.value || '').length
           })`);
-          assert.equal(lockedGenCheck.opened, true, 'Universal password generator must open while locked');
+          assert.equal(lockedGenCheck.pageOpened, true, 'Universal password generator must switch right pane while locked');
+          assert.equal(lockedGenCheck.modalOpened, false, 'Sidebar/unlock password generator must open inline without modal backdrop');
           assert.ok(lockedGenCheck.valueLen >= 16, 'Universal password generator must generate passwords while locked');
 
           ws.close();

@@ -25,6 +25,7 @@ interface AuthorizationCenterProps {
   leases: AgentLease[];
   history: ApprovalHistoryItem[];
   lanStatus: LanApproverStatus | null;
+  onLanStatusChange: (next: LanApproverStatus) => void;
   onRefresh: () => Promise<void>;
   onCopy: (text: string, label?: string) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -40,6 +41,7 @@ export function AuthorizationCenter({
   leases,
   history,
   lanStatus,
+  onLanStatusChange,
   onRefresh,
   onCopy,
   onNotify
@@ -50,6 +52,7 @@ export function AuthorizationCenter({
   const [leaseTtlMap, setLeaseTtlMap] = useState<Record<string, number>>({});
   const [leaseUsesMap, setLeaseUsesMap] = useState<Record<string, number>>({});
   const [lanBusy, setLanBusy] = useState(false);
+  const [portInput, setPortInput] = useState('47892');
   const [pairing, setPairing] = useState<ActiveLanPairing | null>(lanStatus?.active_pairing ?? null);
 
   useEffect(() => {
@@ -60,6 +63,10 @@ export function AuthorizationCenter({
 
   useEffect(() => {
     setPairing(lanStatus?.active_pairing ?? null);
+    const activePort = lanStatus?.listen_addr?.split(':').pop();
+    if (activePort && /^\d+$/.test(activePort)) {
+      setPortInput(activePort);
+    }
   }, [lanStatus]);
 
   async function handleDecide(item: PendingApproval, decision: ApprovalDecisionKind) {
@@ -110,15 +117,26 @@ export function AuthorizationCenter({
   }
 
   async function handleToggleLan() {
+    if (lanBusy) {
+      return;
+    }
     setLanBusy(true);
     try {
       if (lanStatus?.enabled) {
-        await client.disableLanApprover();
+        const next = await client.disableLanApprover();
+        onLanStatusChange(next);
         setPairing(null);
-        onNotify(t('已关闭局域网手机审批', 'LAN mobile approver disabled'));
+        onNotify(t('已关闭手机审批', 'Mobile approver disabled'));
       } else {
-        await client.enableLanApprover();
-        onNotify(t('已开启局域网手机审批（仅限私有内网）', 'LAN mobile approver enabled'));
+        const parsedPort = Number.parseInt(portInput.trim(), 10);
+        const targetPort =
+          Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+            ? parsedPort
+            : undefined;
+        const next = await client.enableLanApprover(targetPort);
+        onLanStatusChange(next);
+        setPairing(next.active_pairing ?? null);
+        onNotify(t('已开启手机审批', 'Mobile approver enabled'));
       }
       await onRefresh();
     } catch (e) {
@@ -129,10 +147,16 @@ export function AuthorizationCenter({
   }
 
   async function handleStartPair() {
+    if (lanBusy) {
+      return;
+    }
     setLanBusy(true);
     try {
       const next = await client.startLanPairing();
       setPairing(next);
+      if (lanStatus) {
+        onLanStatusChange({ ...lanStatus, active_pairing: next });
+      }
       await onRefresh();
     } catch (e) {
       onNotify(e instanceof Error ? e.message : String(e));
@@ -389,22 +413,40 @@ export function AuthorizationCenter({
         <div className="section-head">
           <div className="title-with-icon">
             <PhoneIcon size={16} />
-            <h2>{t('局域网手机审批', 'LAN Mobile Approver')}</h2>
+            <h2>{t('手机审批', 'Mobile Approver')}</h2>
             <span className={`badge ${lanStatus?.enabled ? 'ok' : ''}`}>
-              {lanStatus?.enabled ? t('内网已开启', 'LAN Active') : t('已关闭', 'Off')}
+              {lanStatus?.enabled ? t('已开启', 'Active') : t('已关闭', 'Off')}
             </span>
           </div>
           <div className="pill-row">
+            {!lanStatus?.enabled && (
+              <input
+                type="number"
+                className="input mono"
+                style={{ width: 88 }}
+                min={1}
+                max={65535}
+                aria-label={t('审批端口', 'Approver port')}
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
+                value={portInput}
+                onChange={(e) => setPortInput(e.target.value)}
+              />
+            )}
             {lanStatus?.enabled && (
-              <button
-                type="button"
-                className="btn ghost compact-btn"
-                disabled={lanBusy}
-                onClick={() => void handleStartPair()}
-              >
-                <ShieldIcon size={13} />
-                <span>{t('配对手机', 'Pair Phone')}</span>
-              </button>
+              <>
+                <span className="badge mono">:{portInput}</span>
+                <button
+                  type="button"
+                  className="btn ghost compact-btn"
+                  disabled={lanBusy}
+                  onClick={() => void handleStartPair()}
+                >
+                  <ShieldIcon size={13} />
+                  <span>{t('配对手机', 'Pair Phone')}</span>
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -412,7 +454,7 @@ export function AuthorizationCenter({
               disabled={lanBusy}
               onClick={() => void handleToggleLan()}
             >
-              <span>{lanStatus?.enabled ? t('关闭', 'Disable') : t('开启内网审批', 'Enable LAN')}</span>
+              <span>{lanStatus?.enabled ? t('关闭', 'Disable') : t('开启', 'Enable')}</span>
             </button>
           </div>
         </div>
@@ -437,6 +479,21 @@ export function AuthorizationCenter({
                 {t('有效期至', 'Expires')} {formatDateTime(pairing.expires_at, locale)}
               </span>
               <div className="pill-row">
+                {pairing.lan_urls[0] && (
+                  <button
+                    type="button"
+                    className="btn ghost compact-btn"
+                    onClick={() => {
+                      const firstUrl = pairing.lan_urls[0];
+                      if (firstUrl) {
+                        void onCopy(firstUrl, t('已复制地址', 'Copied address'));
+                      }
+                    }}
+                  >
+                    <CopyIcon size={12} />
+                    <span>{t('复制地址', 'Copy Address')}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn ghost compact-btn"
@@ -454,7 +511,7 @@ export function AuthorizationCenter({
 
         <div className="card-list">
           {!lanStatus || lanStatus.paired_devices.length === 0 ? (
-            <div className="empty-box">{t('尚未配对局域网审批手机', 'No paired LAN approver phones')}</div>
+            <div className="empty-box">{t('尚未配对审批手机', 'No paired approver phones')}</div>
           ) : (
             lanStatus.paired_devices.map((dev) => (
               <div key={dev.device_id} className="device-card">

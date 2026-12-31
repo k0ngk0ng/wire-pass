@@ -2,6 +2,7 @@ package com.k0ngk0ng.wirepass
 
 import android.content.Context
 import android.os.Build
+import android.text.InputType
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -16,6 +17,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -24,36 +26,154 @@ object LanApproverDialog {
     private const val KEY_URL = "lan_url"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_SEED_B64 = "seed_b64"
+    private const val KEY_DESKTOPS_V2 = "paired_desktops_v2"
+    private const val DEFAULT_LAN_PORT = 47892
     private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private data class PairedDesktop(
+        val id: String,
+        val name: String,
+        val url: String,
+        val deviceId: String,
+        val seedB64: String
+    )
+
+    private data class PendingEntry(
+        val desktop: PairedDesktop,
+        val item: JSONObject
+    )
 
     fun show(activity: AppCompatActivity, tr: (String, String) -> String) {
         if (!BuildConfig.SYNC_ENABLED) {
             return
         }
-        val prefs = activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val savedUrl = prefs.getString(KEY_URL, null)
-        val savedDevId = prefs.getString(KEY_DEVICE_ID, null)
-        val savedSeed = prefs.getString(KEY_SEED_B64, null)
-
-        if (savedUrl.isNullOrBlank() || savedDevId.isNullOrBlank() || savedSeed.isNullOrBlank()) {
+        val desktops = loadDesktops(activity)
+        if (desktops.isEmpty()) {
             showPairDialog(activity, tr)
         } else {
-            showPendingDialog(activity, savedUrl, savedDevId, savedSeed, tr)
+            showPendingDialog(activity, desktops, tr)
         }
     }
 
-    private fun showPairDialog(activity: AppCompatActivity, tr: (String, String) -> String) {
-        val input = EditText(activity).apply {
-            hint = tr("粘贴桌面端配对串", "Paste desktop pairing payload")
-            minLines = 3
+    private fun normalizeLanBaseUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return null
         }
+        val withScheme = if (trimmed.contains("://")) trimmed else "http://$trimmed"
+        return try {
+            val uri = URI(withScheme)
+            val host = uri.host ?: return null
+            val scheme = uri.scheme ?: "http"
+            val port = if (uri.port > 0) uri.port else DEFAULT_LAN_PORT
+            "$scheme://$host:$port"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun defaultDesktopLabel(baseUrl: String): String {
+        return try {
+            val uri = URI(baseUrl)
+            val host = uri.host ?: return baseUrl
+            if (uri.port > 0 && uri.port != DEFAULT_LAN_PORT) "$host:${uri.port}" else host
+        } catch (_: Exception) {
+            baseUrl
+        }
+    }
+
+    private fun loadDesktops(context: Context): MutableList<PairedDesktop> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_DESKTOPS_V2, null)
+        if (!raw.isNullOrBlank()) {
+            return try {
+                val arr = JSONArray(raw)
+                val out = mutableListOf<PairedDesktop>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    out.add(
+                        PairedDesktop(
+                            id = o.getString("id"),
+                            name = o.optString("name", o.getString("url")),
+                            url = o.getString("url"),
+                            deviceId = o.getString("deviceId"),
+                            seedB64 = o.getString("seedB64")
+                        )
+                    )
+                }
+                out
+            } catch (_: Exception) {
+                mutableListOf()
+            }
+        }
+        val savedUrl = prefs.getString(KEY_URL, null)
+        val savedDevId = prefs.getString(KEY_DEVICE_ID, null)
+        val savedSeed = prefs.getString(KEY_SEED_B64, null)
+        if (!savedUrl.isNullOrBlank() && !savedDevId.isNullOrBlank() && !savedSeed.isNullOrBlank()) {
+            val migrated = mutableListOf(
+                PairedDesktop(
+                    id = savedDevId,
+                    name = defaultDesktopLabel(savedUrl),
+                    url = savedUrl,
+                    deviceId = savedDevId,
+                    seedB64 = savedSeed
+                )
+            )
+            saveDesktops(context, migrated)
+            return migrated
+        }
+        return mutableListOf()
+    }
+
+    private fun saveDesktops(context: Context, list: List<PairedDesktop>) {
+        val arr = JSONArray()
+        for (d in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", d.id)
+                    put("name", d.name)
+                    put("url", d.url)
+                    put("deviceId", d.deviceId)
+                    put("seedB64", d.seedB64)
+                }
+            )
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DESKTOPS_V2, arr.toString())
+            .remove(KEY_URL)
+            .remove(KEY_DEVICE_ID)
+            .remove(KEY_SEED_B64)
+            .apply()
+    }
+
+    private fun showPairDialog(activity: AppCompatActivity, tr: (String, String) -> String) {
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 12)
+        }
+        val hostInput = EditText(activity).apply {
+            hint = tr("桌面地址（IP 或 IP:端口，或粘贴配对串）", "Address (IP, IP:port, or paste payload)")
+            minLines = 1
+        }
+        val codeInput = EditText(activity).apply {
+            hint = tr("6 位配对码", "6-digit pair code")
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val labelInput = EditText(activity).apply {
+            hint = tr("设备备注（可选，如 办公室 Mac）", "Desktop label (optional)")
+        }
+        box.addView(hostInput)
+        box.addView(codeInput)
+        box.addView(labelInput)
         AlertDialog.Builder(activity)
-            .setTitle(tr("配对局域网桌面端", "Pair LAN Desktop"))
-            .setView(input)
+            .setTitle(tr("配对桌面端", "Pair Desktop"))
+            .setView(box)
             .setPositiveButton(tr("配对", "Pair")) { _, _ ->
-                val raw = input.text.toString().trim()
-                if (raw.isNotEmpty()) {
-                    pairWithDesktop(activity, raw, tr)
+                val rawHost = hostInput.text.toString().trim()
+                val rawCode = codeInput.text.toString().trim()
+                val rawLabel = labelInput.text.toString().trim()
+                if (rawHost.isNotEmpty()) {
+                    pairWithDesktop(activity, rawHost, rawCode, rawLabel, tr)
                 }
             }
             .setNegativeButton(tr("取消", "Cancel"), null)
@@ -62,39 +182,73 @@ object LanApproverDialog {
 
     private fun pairWithDesktop(
         activity: AppCompatActivity,
-        payloadRaw: String,
+        rawHost: String,
+        rawCode: String,
+        rawLabel: String,
         tr: (String, String) -> String
     ) {
         ioExecutor.execute {
             try {
-                val obj = JSONObject(payloadRaw)
-                val pairId = obj.getString("pair_id")
-                val pairCode = obj.getString("pair_code")
-                val urls = obj.getJSONArray("urls")
-                if (urls.length() == 0) {
-                    throw IllegalArgumentException("missing LAN url")
+                val candidateUrls = mutableListOf<String>()
+                var pairId: String? = null
+                var pairCode = rawCode
+                if (rawHost.startsWith("{")) {
+                    val obj = JSONObject(rawHost)
+                    pairId = obj.optString("pair_id", "").ifBlank { null }
+                    pairCode = obj.getString("pair_code").trim()
+                    val urls = obj.getJSONArray("urls")
+                    for (i in 0 until urls.length()) {
+                        normalizeLanBaseUrl(urls.getString(i))?.let { candidateUrls.add(it) }
+                    }
+                } else {
+                    val normalized = normalizeLanBaseUrl(rawHost)
+                        ?: throw IllegalArgumentException(tr("地址格式无效", "Invalid address"))
+                    candidateUrls.add(normalized)
                 }
-                val baseUrl = urls.getString(0).trimEnd('/')
+                if (candidateUrls.isEmpty() || pairCode.isEmpty()) {
+                    throw IllegalArgumentException(tr("请填写桌面地址和 6 位配对码", "Enter desktop address and 6-digit pair code"))
+                }
+
                 val gen = WirePassFfi.unwrap(WirePassFfi.ed25519Generate()).getOrThrow() as JSONObject
                 val seedB64 = gen.getString("seed_b64")
                 val pubB64 = gen.getString("pub_b64")
-                val body = JSONObject().apply {
-                    put("pair_id", pairId)
-                    put("pair_code", pairCode)
-                    put("device_name", Build.MODEL ?: "Android")
-                    put("device_pub_key_b64", pubB64)
+
+                var lastErr: Exception? = null
+                for (baseUrl in candidateUrls) {
+                    try {
+                        val body = JSONObject().apply {
+                            if (!pairId.isNullOrBlank()) {
+                                put("pair_id", pairId)
+                            }
+                            put("pair_code", pairCode)
+                            put("device_name", Build.MODEL ?: "Android")
+                            put("device_pub_key_b64", pubB64)
+                        }
+                        val respText = httpRequest("POST", "$baseUrl/lan/v1/pair/complete", emptyMap(), body.toString())
+                        val resp = JSONObject(respText)
+                        val deviceId = resp.getString("device_id")
+                        val label = rawLabel.ifBlank { defaultDesktopLabel(baseUrl) }
+                        val list = loadDesktops(activity)
+                        list.removeAll { it.url == baseUrl }
+                        list.add(
+                            PairedDesktop(
+                                id = deviceId,
+                                name = label,
+                                url = baseUrl,
+                                deviceId = deviceId,
+                                seedB64 = seedB64
+                            )
+                        )
+                        saveDesktops(activity, list)
+                        activity.runOnUiThread {
+                            showPendingDialog(activity, list, tr)
+                        }
+                        return@execute
+                    } catch (err: Exception) {
+                        lastErr = err
+                    }
                 }
-                val respText = httpRequest("POST", "$baseUrl/lan/v1/pair/complete", emptyMap(), body.toString())
-                val resp = JSONObject(respText)
-                val deviceId = resp.getString("device_id")
-                activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
-                    .putString(KEY_URL, baseUrl)
-                    .putString(KEY_DEVICE_ID, deviceId)
-                    .putString(KEY_SEED_B64, seedB64)
-                    .apply()
-                activity.runOnUiThread {
-                    showPendingDialog(activity, baseUrl, deviceId, seedB64, tr)
-                }
+                throw lastErr ?: IllegalStateException(tr("无法连接桌面端", "Unable to reach desktop"))
             } catch (err: Exception) {
                 activity.runOnUiThread {
                     AlertDialog.Builder(activity)
@@ -109,105 +263,132 @@ object LanApproverDialog {
 
     private fun showPendingDialog(
         activity: AppCompatActivity,
-        baseUrl: String,
-        deviceId: String,
-        seedB64: String,
+        desktops: List<PairedDesktop>,
         tr: (String, String) -> String
     ) {
         ioExecutor.execute {
-            try {
-                val ts = System.currentTimeMillis() / 1000L
-                val pollMsg = "GET\n/lan/v1/pending\n$ts"
-                val sigObj = WirePassFfi.unwrap(WirePassFfi.ed25519Sign(seedB64, pollMsg)).getOrThrow() as JSONObject
-                val sigB64 = sigObj.getString("signature_b64")
-                val respText = httpRequest(
-                    "GET",
-                    "$baseUrl/lan/v1/pending",
-                    mapOf(
-                        "X-WP-Device" to deviceId,
-                        "X-WP-Timestamp" to ts.toString(),
-                        "X-WP-Signature" to sigB64
-                    ),
-                    null
-                )
-                val arr = JSONArray(respText)
-                activity.runOnUiThread {
-                    renderPendingList(activity, baseUrl, deviceId, seedB64, arr, tr)
+            val pending = mutableListOf<PendingEntry>()
+            var reachable = 0
+            for (d in desktops) {
+                try {
+                    val ts = System.currentTimeMillis() / 1000L
+                    val pollMsg = "GET\n/lan/v1/pending\n$ts"
+                    val sigObj = WirePassFfi.unwrap(WirePassFfi.ed25519Sign(d.seedB64, pollMsg)).getOrThrow() as JSONObject
+                    val sigB64 = sigObj.getString("signature_b64")
+                    val respText = httpRequest(
+                        "GET",
+                        "${d.url}/lan/v1/pending",
+                        mapOf(
+                            "X-WP-Device" to d.deviceId,
+                            "X-WP-Timestamp" to ts.toString(),
+                            "X-WP-Signature" to sigB64
+                        ),
+                        null
+                    )
+                    reachable += 1
+                    val arr = JSONArray(respText)
+                    for (i in 0 until arr.length()) {
+                        pending.add(PendingEntry(d, arr.getJSONObject(i)))
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (err: Exception) {
-                activity.runOnUiThread {
-                    AlertDialog.Builder(activity)
-                        .setTitle(tr("局域网审批", "LAN Approver"))
-                        .setMessage(err.message ?: tr("无法连接桌面端", "Unable to reach desktop"))
-                        .setPositiveButton(tr("重试", "Retry")) { _, _ ->
-                            showPendingDialog(activity, baseUrl, deviceId, seedB64, tr)
-                        }
-                        .setNeutralButton(tr("取消配对", "Unpair")) { _, _ ->
-                            activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().clear().apply()
-                        }
-                        .setNegativeButton(tr("关闭", "Close"), null)
-                        .show()
-                }
+            }
+            activity.runOnUiThread {
+                renderPendingList(activity, desktops, reachable, pending, tr)
             }
         }
     }
 
-    private fun renderPendingList(
+    private fun showManageDesktopsDialog(
         activity: AppCompatActivity,
-        baseUrl: String,
-        deviceId: String,
-        seedB64: String,
-        items: JSONArray,
         tr: (String, String) -> String
     ) {
-        if (items.length() == 0) {
-            AlertDialog.Builder(activity)
-                .setTitle(tr("局域网审批", "LAN Approver"))
-                .setMessage(tr("当前无待审批申请\n$baseUrl", "No pending requests\n$baseUrl"))
-                .setPositiveButton(tr("刷新", "Refresh")) { _, _ ->
-                    showPendingDialog(activity, baseUrl, deviceId, seedB64, tr)
+        val list = loadDesktops(activity)
+        val labels = list.map { "${it.name} (${it.url})" }.toTypedArray()
+        AlertDialog.Builder(activity)
+            .setTitle(tr("已配对桌面端（点击解绑）", "Paired Desktops (Tap to Unpair)"))
+            .setItems(labels) { _, which ->
+                val removed = list.removeAt(which)
+                saveDesktops(activity, list)
+                if (list.isEmpty()) {
+                    showPairDialog(activity, tr)
+                } else {
+                    AlertDialog.Builder(activity)
+                        .setTitle(tr("已解绑", "Unpaired"))
+                        .setMessage(removed.name)
+                        .setPositiveButton(tr("确定", "OK")) { _, _ ->
+                            showPendingDialog(activity, list, tr)
+                        }
+                        .show()
                 }
-                .setNeutralButton(tr("取消配对", "Unpair")) { _, _ ->
-                    activity.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().clear().apply()
+            }
+            .setPositiveButton(tr("添加桌面端", "Add Desktop")) { _, _ ->
+                showPairDialog(activity, tr)
+            }
+            .setNegativeButton(tr("关闭", "Close"), null)
+            .show()
+    }
+
+    private fun renderPendingList(
+        activity: AppCompatActivity,
+        desktops: List<PairedDesktop>,
+        reachable: Int,
+        pending: List<PendingEntry>,
+        tr: (String, String) -> String
+    ) {
+        if (pending.isEmpty()) {
+            val summary = buildString {
+                append(tr("已连接 $reachable/${desktops.size} 台桌面端", "Connected $reachable/${desktops.size} desktop(s)"))
+                append("\n")
+                append(tr("当前无待审批申请", "No pending requests"))
+                for (d in desktops) {
+                    append("\n• ${d.name} (${d.url})")
+                }
+            }
+            AlertDialog.Builder(activity)
+                .setTitle(tr("授权审批", "Approvals"))
+                .setMessage(summary)
+                .setPositiveButton(tr("刷新", "Refresh")) { _, _ ->
+                    showPendingDialog(activity, loadDesktops(activity), tr)
+                }
+                .setNeutralButton(tr("添加 / 管理桌面端", "Add / Manage")) { _, _ ->
+                    showManageDesktopsDialog(activity, tr)
                 }
                 .setNegativeButton(tr("关闭", "Close"), null)
                 .show()
             return
         }
-        val first = items.getJSONObject(0)
-        val reqId = first.getString("request_id")
-        val caller = first.optString("caller", "cli")
-        val action = first.optString("action", "cli_proxy")
-        val target = first.optString("target", "")
-        val method = first.optString("method", "")
+        val first = pending[0]
+        val caller = first.item.optString("caller", "cli")
+        val action = first.item.optString("action", "cli_proxy")
+        val target = first.item.optString("target", "")
+        val method = first.item.optString("method", "")
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 12)
         }
         container.addView(TextView(activity).apply {
-            text = "$caller · $action\n$method $target".trim()
+            text = "${first.desktop.name}\n$caller · $action\n$method $target".trim()
         })
         val scroll = ScrollView(activity).apply { addView(container) }
         AlertDialog.Builder(activity)
-            .setTitle(tr("确认 AI 授权请求", "Confirm AI Request"))
+            .setTitle(tr("确认 AI 授权请求 (${pending.size})", "Confirm AI Request (${pending.size})"))
             .setView(scroll)
             .setPositiveButton(tr("批准一次", "Approve Once")) { _, _ ->
-                confirmAndSubmit(activity, baseUrl, deviceId, seedB64, first, "approve_once", tr)
+                confirmAndSubmit(activity, first.desktop, first.item, "approve_once", tr)
             }
             .setNeutralButton(tr("租约 3 次", "Lease x3")) { _, _ ->
-                confirmAndSubmit(activity, baseUrl, deviceId, seedB64, first, "approve_lease", tr)
+                confirmAndSubmit(activity, first.desktop, first.item, "approve_lease", tr)
             }
             .setNegativeButton(tr("拒绝", "Deny")) { _, _ ->
-                submitDecision(activity, baseUrl, deviceId, seedB64, first, "deny", tr)
+                submitDecision(activity, first.desktop, first.item, "deny", tr)
             }
             .show()
     }
 
     private fun confirmAndSubmit(
         activity: AppCompatActivity,
-        baseUrl: String,
-        deviceId: String,
-        seedB64: String,
+        desktop: PairedDesktop,
         item: JSONObject,
         decision: String,
         tr: (String, String) -> String
@@ -218,7 +399,7 @@ object LanApproverDialog {
                 BiometricManager.Authenticators.DEVICE_CREDENTIAL
         ) == BiometricManager.BIOMETRIC_SUCCESS
         if (!canAuth) {
-            submitDecision(activity, baseUrl, deviceId, seedB64, item, decision, tr)
+            submitDecision(activity, desktop, item, decision, tr)
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)
@@ -227,7 +408,7 @@ object LanApproverDialog {
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    submitDecision(activity, baseUrl, deviceId, seedB64, item, decision, tr)
+                    submitDecision(activity, desktop, item, decision, tr)
                 }
             }
         )
@@ -243,9 +424,7 @@ object LanApproverDialog {
 
     private fun submitDecision(
         activity: AppCompatActivity,
-        baseUrl: String,
-        deviceId: String,
-        seedB64: String,
+        desktop: PairedDesktop,
         item: JSONObject,
         decision: String,
         tr: (String, String) -> String
@@ -272,7 +451,7 @@ object LanApproverDialog {
                     methodsStr,
                     pathsStr
                 ).joinToString("\n")
-                val sigObj = WirePassFfi.unwrap(WirePassFfi.ed25519Sign(seedB64, canon)).getOrThrow() as JSONObject
+                val sigObj = WirePassFfi.unwrap(WirePassFfi.ed25519Sign(desktop.seedB64, canon)).getOrThrow() as JSONObject
                 val payload = JSONObject().apply {
                     put("request_id", reqId)
                     put("version", version)
@@ -290,13 +469,13 @@ object LanApproverDialog {
                     }
                 }
                 val body = JSONObject().apply {
-                    put("device_id", deviceId)
+                    put("device_id", desktop.deviceId)
                     put("signature_b64", sigObj.getString("signature_b64"))
                     put("payload", payload)
                 }
-                httpRequest("POST", "$baseUrl/lan/v1/approvals/$reqId/decide", emptyMap(), body.toString())
+                httpRequest("POST", "${desktop.url}/lan/v1/approvals/$reqId/decide", emptyMap(), body.toString())
                 activity.runOnUiThread {
-                    showPendingDialog(activity, baseUrl, deviceId, seedB64, tr)
+                    showPendingDialog(activity, loadDesktops(activity), tr)
                 }
             } catch (err: Exception) {
                 activity.runOnUiThread {
@@ -318,8 +497,8 @@ object LanApproverDialog {
     ): String {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.requestMethod = method
-        conn.connectTimeout = 5000
-        conn.readTimeout = 8000
+        conn.connectTimeout = 2500
+        conn.readTimeout = 4000
         for ((k, v) in headers) {
             conn.setRequestProperty(k, v)
         }

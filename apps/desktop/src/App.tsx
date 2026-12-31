@@ -91,7 +91,7 @@ import {
   searchMatchedFolders,
   shouldFocusUnlockPassword
 } from './searchHelpers';
-import { PasswordGeneratorModal } from './PasswordGeneratorModal';
+import { PasswordGeneratorModal, PasswordGeneratorView } from './PasswordGeneratorModal';
 import { UpdateDownloadProgress } from './updateHelpers';
 import { SetupWizard } from './wizard';
 
@@ -99,6 +99,7 @@ type NavView =
   | 'all'
   | 'ai'
   | 'trash'
+  | 'generator'
   | 'biometrics'
   | 'audit'
   | 'settings'
@@ -714,21 +715,24 @@ function AppContent({
       } else {
         setBioKeyHidEndpoints([]);
       }
-      const [sStat, bStat] = await Promise.all([
+      const [sStat, bStat, lanStat] = await Promise.all([
         client.syncStatus().catch(() => null),
-        client.backupStatus().catch(() => null)
+        client.backupStatus().catch(() => null),
+        client.lanApproverStatus().catch(() => null)
       ]);
       setSyncStatus(sStat);
       setBackupStatus(bStat);
+      if (lanStat) {
+        setLanApproverStatus(lanStat);
+      }
 
       if (!st.locked) {
-        const [groups, list, leaseList, pendingList, histList, lanStat, audit] = await Promise.all([
+        const [groups, list, leaseList, pendingList, histList, audit] = await Promise.all([
           client.listGroups(),
           client.listEntries(true),
           client.cliLeases().catch(() => []),
           client.pendingApprovals().catch(() => []),
           client.approvalHistory().catch(() => []),
-          client.lanApproverStatus().catch(() => null),
           client.auditEvents().catch(() => [])
         ]);
         setGroupRoot(groups);
@@ -736,7 +740,6 @@ function AppContent({
         setLeases(leaseList);
         setPendingApprovals(pendingList);
         setApprovalHistory(histList);
-        setLanApproverStatus(lanStat);
         setAuditEvents(audit);
         if (!wasUnlockedRef.current) {
           wasUnlockedRef.current = true;
@@ -1662,7 +1665,8 @@ function AppContent({
       setNav('settings');
     };
     const onOpenGenerator = () => {
-      openPasswordGenerator();
+      setShowWizard(false);
+      setNav('generator');
     };
     const onNewEntry = () => {
       if (status && !status.locked) {
@@ -3266,9 +3270,9 @@ function AppContent({
           <div className="nav-group">
             <button
               type="button"
-              className="nav-item"
+              className={`nav-item ${nav === 'generator' ? 'active' : ''}`}
               data-open-password-generator="sidebar"
-              onClick={() => openPasswordGenerator()}
+              onClick={() => setNav('generator')}
             >
               <WandIcon size={15} />
               <span className="nav-label">{t('密码生成器', 'Generator')}</span>
@@ -3564,9 +3568,24 @@ function AppContent({
               setCanDismissWizard(true);
               setShowWizard(true);
             }}
-            onOpenPasswordGenerator={() => openPasswordGenerator()}
+            onOpenPasswordGenerator={() => setNav('generator')}
             onCopyText={(text, label) => handleCopy(text, label, false)}
           />
+        )}
+
+        {nav === 'generator' && (
+          <section className="page-single" aria-label={t('密码生成器', 'Password Generator')}>
+            <div className="panel pwgen-page-panel" data-password-generator-page="true">
+              <PasswordGeneratorView
+                active
+                variant="page"
+                defaultOptions={generatorDefaultOptions}
+                onCopy={async (val) => {
+                  await handleCopy(val, t('已复制生成的密码', 'Generated password copied'), Boolean(token));
+                }}
+              />
+            </div>
+          </section>
         )}
 
         {nav === 'biometrics' && (
@@ -3657,6 +3676,7 @@ function AppContent({
                 leases={leases}
                 history={approvalHistory}
                 lanStatus={lanApproverStatus}
+                onLanStatusChange={setLanApproverStatus}
                 onRefresh={refresh}
                 onCopy={handleCopy}
                 onNotify={notify}
@@ -4078,7 +4098,7 @@ function AppContent({
                   type="button"
                   className="link-btn"
                   data-open-password-generator="unlock"
-                  onClick={() => openPasswordGenerator()}
+                  onClick={() => setNav('generator')}
                 >
                   {t('密码生成器', 'Password Generator')}
                 </button>

@@ -735,7 +735,7 @@ class MainActivity : AppCompatActivity() {
         menu.menu.add(0, 2, 1, tr("新建数据库", "New Database"))
         if (BuildConfig.SYNC_ENABLED) {
             menu.menu.add(0, 3, 2, tr("连接远程", "Connect Remote"))
-            menu.menu.add(0, 4, 3, tr("局域网审批", "LAN Approver"))
+            menu.menu.add(0, 4, 3, tr("授权审批", "Approvals"))
         }
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {

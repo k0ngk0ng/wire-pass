@@ -11,8 +11,8 @@ android {
         applicationId = "com.k0ngk0ng.wirepass"
         minSdk = 29
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.2.27"
+        versionCode = 29
+        versionName = "0.2.28"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

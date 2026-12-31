@@ -2219,6 +2219,32 @@ select.input {
   max-height: 88vh;
 }
 
+.pwgen-page-panel {
+  max-width: 640px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pwgen-page-head {
+  margin-bottom: 0;
+}
+
+.pwgen-page-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pwgen-page-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 .pwgen-preview {
   display: flex;
   flex-direction: column;

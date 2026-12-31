@@ -1441,12 +1441,12 @@ fn p2_lan_mobile_approver_pairs_verifies_ed25519_signatures_and_rejects_public_i
     let phone_pub_b64 = B64.encode(phone_key.verifying_key().to_bytes());
 
     assert!(mgr
-        .complete_pairing(&pairing.pair_id, "000000", "iPhone-j", &phone_pub_b64)
+        .complete_pairing(Some(&pairing.pair_id), "000000", "iPhone-j", &phone_pub_b64)
         .is_err());
 
     let paired = mgr
         .complete_pairing(
-            &pairing.pair_id,
+            Some(&pairing.pair_id),
             &pairing.pair_code,
             "iPhone-j",
             &phone_pub_b64,
@@ -1454,6 +1454,13 @@ fn p2_lan_mobile_approver_pairs_verifies_ed25519_signatures_and_rejects_public_i
         .unwrap();
     assert_eq!(paired.name, "iPhone-j");
     assert_eq!(mgr.list_devices().len(), 1);
+
+    let pairing2 = mgr.start_pairing(vec!["http://192.168.1.10:47892".to_string()]);
+    let paired_by_code = mgr
+        .complete_pairing(None, &pairing2.pair_code, "Pixel 8", &phone_pub_b64)
+        .unwrap();
+    assert_eq!(paired_by_code.name, "Pixel 8");
+    assert!(mgr.remove_device(&paired_by_code.device_id));
 
     let now_ts = chrono::Utc::now().timestamp();
     let poll_msg = canonical_poll_payload("GET", "/lan/v1/pending", now_ts);
@@ -1589,4 +1596,42 @@ fn p2_local_sdk_gateway_resolves_bound_lease_and_blocks_wrong_method_or_revoked_
             "/v1/responses",
         )
         .is_err());
+}
+
+#[tokio::test]
+async fn lan_approver_enable_is_idempotent_and_disable_releases_port_before_reenable() {
+    use wire_pass_daemon::server::{
+        disable_lan_approver_service, enable_lan_approver_service, AppState,
+    };
+
+    let (_dir, daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    let state = AppState::new(
+        Arc::new(tokio::sync::Mutex::new(daemon)),
+        Arc::new("lan-idem-token".to_string()),
+    );
+
+    let first = enable_lan_approver_service(&state, 0).await.unwrap();
+    assert!(first.enabled);
+    let port: u16 = first
+        .listen_addr
+        .as_deref()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let second = enable_lan_approver_service(&state, port).await.unwrap();
+    assert!(second.enabled);
+    assert_eq!(second.listen_addr, first.listen_addr);
+
+    let disabled = disable_lan_approver_service(&state).await.unwrap();
+    assert!(!disabled.enabled);
+
+    let reenabled = enable_lan_approver_service(&state, port).await.unwrap();
+    assert!(reenabled.enabled);
+    assert_eq!(reenabled.listen_addr, first.listen_addr);
+
+    let _ = disable_lan_approver_service(&state).await.unwrap();
 }

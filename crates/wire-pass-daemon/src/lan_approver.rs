@@ -1,5 +1,5 @@
 use crate::approval::{ApprovalDecisionKind, ApprovalQueue, PendingApproval};
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -12,7 +12,7 @@ use qrcode::QrCode;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -61,7 +61,8 @@ pub struct LanSignedDecisionPayload {
 
 #[derive(Debug, Deserialize)]
 struct LanPairCompleteRequest {
-    pair_id: String,
+    #[serde(default)]
+    pair_id: Option<String>,
     pair_code: String,
     device_name: String,
     device_pub_key_b64: String,
@@ -271,7 +272,7 @@ impl LanApproverManager {
 
     pub fn complete_pairing(
         &mut self,
-        pair_id: &str,
+        pair_id: Option<&str>,
         pair_code: &str,
         device_name: &str,
         device_pub_key_b64: &str,
@@ -280,8 +281,10 @@ impl LanApproverManager {
         let Some(active) = self.active_pairing.as_ref() else {
             return Err("no active pairing session".to_string());
         };
-        if active.pair_id != pair_id {
-            return Err("invalid pairing id".to_string());
+        if let Some(pid) = pair_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if active.pair_id != pid {
+                return Err("invalid pairing id".to_string());
+            }
         }
         let code_a = pair_code.trim().as_bytes();
         let code_b = active.pair_code.as_bytes();
@@ -397,17 +400,6 @@ fn lan_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<LanA
     (status, Json(LanApiError { error: msg.into() }))
 }
 
-fn require_private_peer(addr: SocketAddr) -> Result<(), (StatusCode, Json<LanApiError>)> {
-    if is_private_lan_ip(addr.ip()) {
-        Ok(())
-    } else {
-        Err(lan_err(
-            StatusCode::FORBIDDEN,
-            "LAN approver only accepts private local network peers",
-        ))
-    }
-}
-
 pub fn build_lan_approver_router(state: LanApproverState) -> Router {
     Router::new()
         .route("/lan/v1/ping", get(handle_lan_ping))
@@ -417,28 +409,23 @@ pub fn build_lan_approver_router(state: LanApproverState) -> Router {
         .with_state(state)
 }
 
-async fn handle_lan_ping(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<LanApiError>)> {
-    require_private_peer(peer)?;
+async fn handle_lan_ping() -> Result<Json<serde_json::Value>, (StatusCode, Json<LanApiError>)> {
     Ok(Json(
-        serde_json::json!({ "ok": true, "mode": "lan_approver" }),
+        serde_json::json!({ "ok": true, "mode": "mobile_approver" }),
     ))
 }
 
 async fn handle_lan_pair_complete(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(st): State<LanApproverState>,
     Json(req): Json<LanPairCompleteRequest>,
 ) -> Result<Json<LanPairCompleteResponse>, (StatusCode, Json<LanApiError>)> {
-    require_private_peer(peer)?;
     let mut mgr = st
         .manager
         .lock()
         .map_err(|_| lan_err(StatusCode::INTERNAL_SERVER_ERROR, "manager lock poisoned"))?;
     let dev = mgr
         .complete_pairing(
-            &req.pair_id,
+            req.pair_id.as_deref(),
             &req.pair_code,
             &req.device_name,
             &req.device_pub_key_b64,
@@ -452,11 +439,9 @@ async fn handle_lan_pair_complete(
 }
 
 async fn handle_lan_pending(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(st): State<LanApproverState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<PendingApproval>>, (StatusCode, Json<LanApiError>)> {
-    require_private_peer(peer)?;
     let device_id = headers
         .get("x-wp-device")
         .and_then(|v| v.to_str().ok())
@@ -482,12 +467,10 @@ async fn handle_lan_pending(
 }
 
 async fn handle_lan_decide(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(st): State<LanApproverState>,
     Path(id): Path<String>,
     Json(req): Json<LanSignedDecisionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<LanApiError>)> {
-    require_private_peer(peer)?;
     if req.payload.request_id != id {
         return Err(lan_err(StatusCode::BAD_REQUEST, "request_id mismatch"));
     }

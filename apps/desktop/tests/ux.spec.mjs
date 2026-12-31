@@ -394,3 +394,58 @@ test('shouldFocusUnlockPassword focuses master password box only on visible lock
     false
   );
 });
+
+test('sidebar generator switches right pane while password fields keep modal', () => {
+  const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
+  const pwGenSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'PasswordGeneratorModal.tsx'),
+    'utf8'
+  );
+  assert.ok(pwGenSrc.includes('export function PasswordGeneratorView'));
+  assert.ok(appSrc.includes("| 'generator'"));
+  assert.ok(appSrc.includes("nav === 'generator'"));
+  assert.ok(appSrc.includes("onClick={() => setNav('generator')}"));
+  assert.ok(appSrc.includes('openPasswordGenerator({'));
+});
+
+test('desktop LAN approver updates state immediately and mobile supports direct IP + code pairing', () => {
+  const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
+  const authSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'AuthorizationCenter.tsx'), 'utf8');
+  assert.ok(authSrc.includes('onLanStatusChange'));
+  assert.ok(appSrc.includes('onLanStatusChange={setLanApproverStatus}'));
+
+  const repoRoot = path.resolve(DESKTOP_DIR, '..', '..');
+  const iosPlist = fs.readFileSync(
+    path.join(repoRoot, 'apps', 'mobile', 'ios', 'Info.plist'),
+    'utf8'
+  );
+  assert.ok(iosPlist.includes('NSLocalNetworkUsageDescription'));
+  assert.ok(iosPlist.includes('NSAllowsLocalNetworking'));
+
+  const iosSwift = fs.readFileSync(
+    path.join(repoRoot, 'apps', 'mobile', 'ios', 'Sources', 'SyncSettingsView.swift'),
+    'utf8'
+  );
+  assert.ok(iosSwift.includes('hostInput'));
+  assert.ok(iosSwift.includes('pairCodeInput'));
+
+  const androidKt = fs.readFileSync(
+    path.join(
+      repoRoot,
+      'apps',
+      'mobile',
+      'android',
+      'app',
+      'src',
+      'main',
+      'java',
+      'com',
+      'k0ngk0ng',
+      'wirepass',
+      'LanApproverDialog.kt'
+    ),
+    'utf8'
+  );
+  assert.ok(androidKt.includes('normalizeLanBaseUrl'));
+  assert.ok(androidKt.includes('47892'));
+});
