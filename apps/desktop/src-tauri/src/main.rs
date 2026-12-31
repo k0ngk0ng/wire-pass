@@ -286,13 +286,32 @@ fn focus_main_window(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     {
         let _ = app.show();
-        macos_dialog::activate_app(app);
     }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
+        #[cfg(target_os = "macos")]
+        {
+            macos_dialog::activate_and_focus_window(app, &win);
+        }
         let _ = win.set_focus();
         let _ = win.eval("window.dispatchEvent(new CustomEvent('wirepass-window-shown'));");
+        #[cfg(target_os = "macos")]
+        {
+            let app_followup = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Some(win_again) = app_followup.get_webview_window("main") {
+                    if win_again.is_visible().unwrap_or(false) {
+                        macos_dialog::activate_and_focus_window(&app_followup, &win_again);
+                        let _ = win_again.set_focus();
+                        let _ = win_again.eval(
+                            "window.dispatchEvent(new CustomEvent('wirepass-window-shown'));",
+                        );
+                    }
+                }
+            });
+        }
     }
 }
 

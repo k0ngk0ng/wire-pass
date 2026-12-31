@@ -4,12 +4,14 @@ use base64::Engine;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use wire_pass_bio::platform::discover_all_biometric_devices;
 use wire_pass_core::kdbx::save_kdbx4_atomic;
 use wire_pass_core::kdbx_model::{AiEntryPolicy, CompositeKey, KdbxDatabase, KdbxKdfParams};
 use wire_pass_core::keyfile::{parse_keyfile_bytes, write_keyfile_v2};
 use wire_pass_core::passgen::{generate_passphrase, generate_password, PasswordOptions};
+use zeroize::Zeroizing;
 
 pub const BUILTIN_SKILL_MD: &str = include_str!("../../../skills/wirepass/SKILL.md");
 
@@ -49,6 +51,12 @@ pub enum Commands {
         hardware_secret_hex: Option<String>,
         #[arg(long)]
         password_env: Option<String>,
+        #[arg(short = 'p', long, default_value_t = false)]
+        password_prompt: bool,
+        #[arg(long, default_value_t = false)]
+        desktop: bool,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
         #[arg(long)]
         keyfile: Option<PathBuf>,
     },
@@ -340,7 +348,28 @@ async fn daemon_get(daemon: &str, token: &str, path: &str) -> Result<Value, Stri
 }
 
 async fn daemon_post(daemon: &str, token: &str, path: &str, body: Value) -> Result<Value, String> {
-    let client = http_client()?;
+    daemon_post_with_timeout(
+        daemon,
+        token,
+        path,
+        body,
+        std::time::Duration::from_secs(120),
+    )
+    .await
+}
+
+async fn daemon_post_with_timeout(
+    daemon: &str,
+    token: &str,
+    path: &str,
+    body: Value,
+    timeout: std::time::Duration,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| e.to_string())?;
     let url = format!("{}{}", daemon.trim_end_matches('/'), path);
     let resp = client
         .post(url)
@@ -405,6 +434,158 @@ pub fn is_biokey_quick_slot(slot_id: &str, provider: Option<&str>) -> bool {
         || slot_id.starts_with("biokey-hid:")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnlockOptions {
+    pub slot_id: Option<String>,
+    pub password_env: Option<String>,
+    pub password_prompt: bool,
+    pub desktop: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlockStrategy {
+    AlreadyUnlocked,
+    PasswordEnv(String),
+    InteractivePrompt,
+    DesktopRequest,
+    QuickSlot {
+        slot_id: String,
+        provider: Option<String>,
+    },
+}
+
+pub fn determine_unlock_strategy(
+    status: &Value,
+    opts: &UnlockOptions,
+    stdin_is_tty: bool,
+) -> Result<UnlockStrategy, String> {
+    if let Some(var) = &opts.password_env {
+        return Ok(UnlockStrategy::PasswordEnv(var.clone()));
+    }
+    if opts.password_prompt {
+        if !stdin_is_tty {
+            return Err("--password-prompt requires an interactive terminal".to_string());
+        }
+        return Ok(UnlockStrategy::InteractivePrompt);
+    }
+    let locked = status
+        .get("locked")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if opts.desktop {
+        if !locked {
+            return Ok(UnlockStrategy::AlreadyUnlocked);
+        }
+        return Ok(UnlockStrategy::DesktopRequest);
+    }
+    if let Some(id) = &opts.slot_id {
+        return Ok(UnlockStrategy::QuickSlot {
+            slot_id: id.clone(),
+            provider: None,
+        });
+    }
+    if !locked {
+        return Ok(UnlockStrategy::AlreadyUnlocked);
+    }
+    if let Some(first) = status
+        .get("quick_unlock_slots")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        let id = first
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing quick unlock slot_id".to_string())?
+            .to_string();
+        let provider = first
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Ok(UnlockStrategy::QuickSlot {
+            slot_id: id,
+            provider,
+        });
+    }
+    if stdin_is_tty {
+        Ok(UnlockStrategy::InteractivePrompt)
+    } else {
+        Ok(UnlockStrategy::DesktopRequest)
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn read_master_password_prompt() -> Result<Zeroizing<String>, String> {
+    use std::mem::MaybeUninit;
+
+    struct TermiosGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+    }
+
+    impl Drop for TermiosGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    let mut stderr = io::stderr();
+    stderr
+        .write_all(b"Master password: ")
+        .and_then(|()| stderr.flush())
+        .map_err(|e| e.to_string())?;
+
+    let fd = libc::STDIN_FILENO;
+    let mut orig = MaybeUninit::<libc::termios>::uninit();
+    let _guard = if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } == 0 {
+        let orig = unsafe { orig.assume_init() };
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } == 0 {
+            Some(TermiosGuard { fd, orig })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut line = Zeroizing::new(String::new());
+    let mut stdin = io::stdin().lock();
+    stdin.read_line(&mut line).map_err(|e| e.to_string())?;
+    drop(_guard);
+    let _ = stderr.write_all(b"\n");
+    let _ = stderr.flush();
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("master password is empty".to_string());
+    }
+    Ok(line)
+}
+
+#[cfg(not(unix))]
+fn read_master_password_prompt() -> Result<Zeroizing<String>, String> {
+    let mut stderr = io::stderr();
+    stderr
+        .write_all(b"Master password: ")
+        .and_then(|()| stderr.flush())
+        .map_err(|e| e.to_string())?;
+    let mut line = Zeroizing::new(String::new());
+    let mut stdin = io::stdin().lock();
+    stdin.read_line(&mut line).map_err(|e| e.to_string())?;
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("master password is empty".to_string());
+    }
+    Ok(line)
+}
+
 pub fn parse_cli() -> Cli {
     Cli::parse()
 }
@@ -466,72 +647,120 @@ pub async fn run_cli(cli: Cli) -> Result<(), String> {
             slot_id,
             hardware_secret_hex,
             password_env,
+            password_prompt,
+            desktop,
+            timeout,
             keyfile,
         } => {
             let token = read_token(cli.token_file.as_ref())?;
             let res = if let Some(pw_env) = password_env {
-                let pw =
-                    std::env::var(&pw_env).map_err(|_| format!("env var '{pw_env}' is not set"))?;
+                let pw = Zeroizing::new(
+                    std::env::var(&pw_env).map_err(|_| format!("env var '{pw_env}' is not set"))?,
+                );
                 daemon_post(
                     &daemon_url,
                     &token,
                     "/v1/unlock",
                     json!({
-                        "master_password": pw,
+                        "master_password": pw.as_str(),
                         "keyfile_path": keyfile,
                         "enable_quick_unlock": true
                     }),
                 )
                 .await?
             } else {
-                let (target_slot, target_provider) = match slot_id {
-                    Some(id) => (id, None),
-                    None => {
-                        let st = daemon_get(&daemon_url, &token, "/v1/status").await?;
-                        let first = st
-                            .get("quick_unlock_slots")
-                            .and_then(Value::as_array)
-                            .and_then(|arr| arr.first())
-                            .ok_or_else(|| {
-                                "no quick unlock slot enrolled; unlock once in WirePass desktop app first"
-                                    .to_string()
-                            })?;
-                        let id = first
-                            .get("slot_id")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| "missing quick unlock slot_id".to_string())?
-                            .to_string();
-                        let provider = first
-                            .get("provider")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        (id, provider)
+                let st = daemon_get(&daemon_url, &token, "/v1/status").await?;
+                let strategy = determine_unlock_strategy(
+                    &st,
+                    &UnlockOptions {
+                        slot_id,
+                        password_env: None,
+                        password_prompt,
+                        desktop,
+                    },
+                    io::stdin().is_terminal(),
+                )?;
+                match strategy {
+                    UnlockStrategy::AlreadyUnlocked => st,
+                    UnlockStrategy::PasswordEnv(pw_env) => {
+                        let pw = Zeroizing::new(
+                            std::env::var(&pw_env)
+                                .map_err(|_| format!("env var '{pw_env}' is not set"))?,
+                        );
+                        daemon_post(
+                            &daemon_url,
+                            &token,
+                            "/v1/unlock",
+                            json!({
+                                "master_password": pw.as_str(),
+                                "keyfile_path": keyfile,
+                                "enable_quick_unlock": true
+                            }),
+                        )
+                        .await?
                     }
-                };
-                if hardware_secret_hex.is_none()
-                    && is_biokey_quick_slot(&target_slot, target_provider.as_deref())
-                {
-                    daemon_post(
-                        &daemon_url,
-                        &token,
-                        "/v1/bio/biokey/unlock",
-                        json!({
-                            "slot_id": target_slot,
-                            "read_only": false
-                        }),
-                    )
-                    .await?
-                } else {
-                    daemon_post(
-                        &daemon_url,
-                        &token,
-                        "/v1/unlock/quick",
-                        json!({
-                            "slot_id": target_slot,
-                            "hardware_secret_hex": hardware_secret_hex
-                        }),
-                    )
-                    .await?
+                    UnlockStrategy::InteractivePrompt => {
+                        let pw = read_master_password_prompt()?;
+                        daemon_post(
+                            &daemon_url,
+                            &token,
+                            "/v1/unlock",
+                            json!({
+                                "master_password": pw.as_str(),
+                                "keyfile_path": keyfile,
+                                "enable_quick_unlock": true
+                            }),
+                        )
+                        .await?
+                    }
+                    UnlockStrategy::DesktopRequest => {
+                        eprintln!("Waiting for unlock in WirePass desktop app...");
+                        daemon_post_with_timeout(
+                            &daemon_url,
+                            &token,
+                            "/v1/unlock/request",
+                            json!({ "timeout_secs": timeout }),
+                            std::time::Duration::from_secs(timeout.clamp(1, 300).saturating_add(10)),
+                        )
+                        .await
+                        .map_err(|e| {
+                            if e.contains("desktop app is not attached") {
+                                "no quick unlock slot enrolled and stdin is not a TTY; unlock in WirePass desktop app or pass --password-env <VAR>".to_string()
+                            } else {
+                                e
+                            }
+                        })?
+                    }
+                    UnlockStrategy::QuickSlot {
+                        slot_id: target_slot,
+                        provider: target_provider,
+                    } => {
+                        if hardware_secret_hex.is_none()
+                            && is_biokey_quick_slot(&target_slot, target_provider.as_deref())
+                        {
+                            daemon_post(
+                                &daemon_url,
+                                &token,
+                                "/v1/bio/biokey/unlock",
+                                json!({
+                                    "slot_id": target_slot,
+                                    "read_only": false
+                                }),
+                            )
+                            .await?
+                        } else {
+                            daemon_post(
+                                &daemon_url,
+                                &token,
+                                "/v1/unlock/quick",
+                                json!({
+                                    "slot_id": target_slot,
+                                    "hardware_secret_hex": hardware_secret_hex
+                                }),
+                            )
+                            .await?
+                        }
+                    }
                 }
             };
             println!(

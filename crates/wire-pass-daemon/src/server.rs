@@ -81,6 +81,7 @@ pub struct AppState {
     pub biokey_hid_status: Arc<StdMutex<BioKeyHidLiveStatus>>,
     pub on_unlock_requested: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_unlocked: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub unlock_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -101,6 +102,7 @@ impl AppState {
             })),
             on_unlock_requested: None,
             on_unlocked: None,
+            unlock_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -140,6 +142,7 @@ impl AppState {
     }
 
     pub fn notify_unlocked(&self) {
+        self.unlock_notify.notify_waiters();
         if let Some(cb) = &self.on_unlocked {
             cb();
         }
@@ -167,6 +170,11 @@ pub struct QuickUnlockRequest {
     pub slot_id: String,
     pub hardware_secret_hex: Option<String>,
     pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UnlockWaitRequest {
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,6 +449,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/config", post(handle_update_config))
         .route("/v1/unlock", post(handle_unlock))
         .route("/v1/unlock/quick", post(handle_quick_unlock))
+        .route("/v1/unlock/request", post(handle_unlock_request))
         .route("/v1/lock", post(handle_lock))
         .route("/v1/ssh/clear", post(handle_ssh_clear))
         .route("/v1/ssh/loaded", get(handle_ssh_loaded))
@@ -614,6 +623,86 @@ async fn handle_unlock(
     }
     let mut daemon = st.daemon.lock().await;
     Ok(Json(daemon.status()))
+}
+
+pub async fn request_desktop_unlock_and_wait(
+    st: &AppState,
+    timeout_secs: u64,
+) -> Result<DaemonStatus, (StatusCode, Json<ApiErrorBody>)> {
+    {
+        let mut daemon = st.daemon.lock().await;
+        if !daemon.is_locked() {
+            return Ok(daemon.status());
+        }
+    }
+    if st.on_unlock_requested.is_none() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "desktop app is not attached; unlock in WirePass desktop app or pass --password-env <VAR>",
+        ));
+    }
+    let clamped_timeout = timeout_secs.clamp(1, 300);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(clamped_timeout);
+    let initial_wait = st.unlock_notify.notified();
+    tokio::pin!(initial_wait);
+    initial_wait.as_mut().enable();
+    st.notify_unlock_requested();
+
+    let mut first_wait = true;
+    loop {
+        {
+            let mut daemon = st.daemon.lock().await;
+            if !daemon.is_locked() {
+                return Ok(daemon.status());
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(err_resp(
+                StatusCode::REQUEST_TIMEOUT,
+                "timed out waiting for unlock in WirePass desktop app",
+            ));
+        }
+        let remaining = deadline - now;
+        if first_wait {
+            first_wait = false;
+            if tokio::time::timeout(remaining, initial_wait.as_mut())
+                .await
+                .is_err()
+            {
+                let mut daemon = st.daemon.lock().await;
+                if !daemon.is_locked() {
+                    return Ok(daemon.status());
+                }
+                return Err(err_resp(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timed out waiting for unlock in WirePass desktop app",
+                ));
+            }
+        } else {
+            let next_wait = st.unlock_notify.notified();
+            if tokio::time::timeout(remaining, next_wait).await.is_err() {
+                let mut daemon = st.daemon.lock().await;
+                if !daemon.is_locked() {
+                    return Ok(daemon.status());
+                }
+                return Err(err_resp(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timed out waiting for unlock in WirePass desktop app",
+                ));
+            }
+        }
+    }
+}
+
+async fn handle_unlock_request(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UnlockWaitRequest>,
+) -> Result<Json<DaemonStatus>, (StatusCode, Json<ApiErrorBody>)> {
+    check_auth(&headers, &st.bearer_token)?;
+    let status = request_desktop_unlock_and_wait(&st, req.timeout_secs.unwrap_or(120)).await?;
+    Ok(Json(status))
 }
 
 async fn handle_quick_unlock(

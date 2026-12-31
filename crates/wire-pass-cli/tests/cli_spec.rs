@@ -4,7 +4,8 @@ use clap::Parser;
 use serde_json::json;
 use std::io::Cursor;
 use wire_pass_cli::commands::{
-    is_biokey_quick_slot, BioCommand, BiokeyCommand, Cli, Commands, BUILTIN_SKILL_MD,
+    determine_unlock_strategy, is_biokey_quick_slot, BioCommand, BiokeyCommand, Cli, Commands,
+    UnlockOptions, UnlockStrategy, BUILTIN_SKILL_MD,
 };
 use wire_pass_cli::nmh::{
     build_nmh_manifest, build_nmh_manifest_multi, decode_native_message, default_nmh_manifest_path,
@@ -149,6 +150,113 @@ fn cli_exposes_biokey_subcommands_and_removes_deprecated_r503() {
                     ..
                 }
             }
+        }
+    ));
+}
+
+#[test]
+fn unlock_strategy_handles_already_unlocked_quick_slot_tty_prompt_and_desktop_fallback() {
+    let locked_empty = json!({
+        "locked": true,
+        "quick_unlock_slots": []
+    });
+    let locked_with_slot = json!({
+        "locked": true,
+        "quick_unlock_slots": [
+            { "slot_id": "biokey-hid:ABC123", "provider": "biokey", "label": "BioKey" }
+        ]
+    });
+    let unlocked = json!({
+        "locked": false,
+        "quick_unlock_slots": []
+    });
+
+    assert_eq!(
+        determine_unlock_strategy(&unlocked, &UnlockOptions::default(), true).unwrap(),
+        UnlockStrategy::AlreadyUnlocked
+    );
+    assert_eq!(
+        determine_unlock_strategy(&unlocked, &UnlockOptions::default(), false).unwrap(),
+        UnlockStrategy::AlreadyUnlocked
+    );
+    assert_eq!(
+        determine_unlock_strategy(&locked_with_slot, &UnlockOptions::default(), true).unwrap(),
+        UnlockStrategy::QuickSlot {
+            slot_id: "biokey-hid:ABC123".to_string(),
+            provider: Some("biokey".to_string()),
+        }
+    );
+    assert_eq!(
+        determine_unlock_strategy(&locked_empty, &UnlockOptions::default(), true).unwrap(),
+        UnlockStrategy::InteractivePrompt
+    );
+    assert_eq!(
+        determine_unlock_strategy(&locked_empty, &UnlockOptions::default(), false).unwrap(),
+        UnlockStrategy::DesktopRequest
+    );
+    assert_eq!(
+        determine_unlock_strategy(
+            &locked_with_slot,
+            &UnlockOptions {
+                password_prompt: true,
+                ..UnlockOptions::default()
+            },
+            true
+        )
+        .unwrap(),
+        UnlockStrategy::InteractivePrompt
+    );
+    assert!(determine_unlock_strategy(
+        &locked_empty,
+        &UnlockOptions {
+            password_prompt: true,
+            ..UnlockOptions::default()
+        },
+        false
+    )
+    .is_err());
+    assert_eq!(
+        determine_unlock_strategy(
+            &locked_with_slot,
+            &UnlockOptions {
+                desktop: true,
+                ..UnlockOptions::default()
+            },
+            true
+        )
+        .unwrap(),
+        UnlockStrategy::DesktopRequest
+    );
+    assert_eq!(
+        determine_unlock_strategy(
+            &locked_empty,
+            &UnlockOptions {
+                password_env: Some("WP_PW".to_string()),
+                ..UnlockOptions::default()
+            },
+            false
+        )
+        .unwrap(),
+        UnlockStrategy::PasswordEnv("WP_PW".to_string())
+    );
+
+    let prompt_cli = Cli::try_parse_from(["wirepass", "unlock", "-p"]).unwrap();
+    assert!(matches!(
+        prompt_cli.command,
+        Commands::Unlock {
+            password_prompt: true,
+            desktop: false,
+            ..
+        }
+    ));
+    let desktop_cli =
+        Cli::try_parse_from(["wirepass", "unlock", "--desktop", "--timeout", "45"]).unwrap();
+    assert!(matches!(
+        desktop_cli.command,
+        Commands::Unlock {
+            desktop: true,
+            timeout: 45,
+            ..
         }
     ));
 }

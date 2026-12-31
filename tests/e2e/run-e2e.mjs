@@ -582,6 +582,19 @@ try {
       );
       assert.equal(u2.locked, false);
 
+      const u2Idempotent = await runCli([
+        '--daemon',
+        secondUrl,
+        '--token-file',
+        secondTokFile,
+        'unlock'
+      ]);
+      assert.equal(
+        u2Idempotent.locked,
+        false,
+        'wirepass unlock without args must succeed when vault is already unlocked'
+      );
+
       const list2 = await runCli([
         '--daemon',
         secondUrl,
@@ -1185,6 +1198,30 @@ try {
             shownLockedFocus,
             'unlock-pass',
             'Showing window on locked screen must focus master password input'
+          );
+          await evalJs(`(() => {
+            window.__blurCount = 0;
+            window.__focusCount = 0;
+            const el = document.getElementById('unlock-pass');
+            el?.addEventListener('blur', () => { window.__blurCount += 1; });
+            el?.addEventListener('focus', () => { window.__focusCount += 1; });
+            window.dispatchEvent(new Event('blur'));
+            window.dispatchEvent(new CustomEvent('wirepass-window-shown'));
+          })()`);
+          await waitMs(160);
+          const hideReopenFocus = await evalJs(`({
+            activeId: document.activeElement?.id || '',
+            blurCount: window.__blurCount,
+            focusCount: window.__focusCount
+          })`);
+          assert.equal(
+            hideReopenFocus.activeId,
+            'unlock-pass',
+            'Hide then reopen on locked screen must re-focus master password input'
+          );
+          assert.ok(
+            hideReopenFocus.blurCount >= 1 && hideReopenFocus.focusCount >= 1,
+            'Hide then reopen must perform a fresh blur-and-focus cycle for WebKit caret rebinding'
           );
           await evalJs(`document.querySelector('[data-open-password-generator="unlock"]')?.click()`);
           await waitMs(150);
@@ -2474,7 +2511,7 @@ const report = {
 fs.writeFileSync(path.join(RESULTS_DIR, 'e2e-report.json'), JSON.stringify(report, null, 2));
 
 const mdLines = [
-  '# WirePass v0.2.24 E2E Verification Report',
+  '# WirePass v0.2.25 E2E Verification Report',
   '',
   `- Timestamp: ${report.timestamp}`,
   `- Platform: ${report.platform}/${report.arch}`,

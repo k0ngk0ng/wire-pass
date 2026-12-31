@@ -269,6 +269,18 @@ test('macOS desktop bundle uses native NSOpenPanel, Info.plist usage description
     mainRs.includes('wirepass-window-focused'),
     'Tauri backend must emit wirepass-window-focused on WindowEvent::Focused'
   );
+  const macDialogRs = fs.readFileSync(path.join(tauriDir, 'src', 'macos_dialog.rs'), 'utf8');
+  assert.ok(
+    macDialogRs.includes('activateIgnoringOtherApps') &&
+      macDialogRs.includes('makeKeyAndOrderFront') &&
+      macDialogRs.includes('makeFirstResponder'),
+    'macOS focus helper must activate ignoring other apps, make window key, and assign WKWebView first responder'
+  );
+  const appTsx = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
+  assert.ok(
+    appTsx.includes('el.blur();'),
+    'App.tsx must rebind focus via blur-then-focus when WKWebView keeps stale activeElement after hide/show'
+  );
 });
 
 test('shouldFocusUnlockPassword focuses master password box only on visible locked vault view', () => {

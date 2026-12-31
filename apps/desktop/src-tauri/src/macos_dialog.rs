@@ -1,5 +1,7 @@
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSModalResponseOK, NSOpenPanel, NSSavePanel};
+use objc2_app_kit::{
+    NSApplication, NSModalResponseOK, NSOpenPanel, NSResponder, NSSavePanel, NSWindow,
+};
 use objc2_foundation::{NSString, NSURL};
 use std::path::PathBuf;
 
@@ -93,15 +95,42 @@ fn run_save_panel_on_main(mtm: MainThreadMarker, opts: SavePanelOptions) -> Opti
     }
 }
 
-pub fn activate_app(app: &tauri::AppHandle) {
+#[allow(deprecated)]
+fn activate_ns_app(mtm: MainThreadMarker) {
+    let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.activateIgnoringOtherApps(true);
+    ns_app.activate();
+}
+
+#[allow(unsafe_code)]
+fn focus_webview_window_on_main(win: &tauri::WebviewWindow) {
+    let _ = win.with_webview(|platform_wv| {
+        let ns_win_ptr = platform_wv.ns_window() as *const NSWindow;
+        let wv_ptr = platform_wv.inner() as *const NSResponder;
+        if !ns_win_ptr.is_null() {
+            let ns_win = unsafe { &*ns_win_ptr };
+            ns_win.orderFrontRegardless();
+            ns_win.makeKeyAndOrderFront(None);
+            if !wv_ptr.is_null() {
+                let wv = unsafe { &*wv_ptr };
+                let _ = ns_win.makeFirstResponder(Some(wv));
+            }
+        }
+    });
+}
+
+pub fn activate_and_focus_window(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
     if let Some(mtm) = MainThreadMarker::new() {
-        NSApplication::sharedApplication(mtm).activate();
+        activate_ns_app(mtm);
+        focus_webview_window_on_main(win);
         return;
     }
-    let _ = app.run_on_main_thread(|| {
+    let win_clone = win.clone();
+    let _ = app.run_on_main_thread(move || {
         if let Some(mtm) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(mtm).activate();
+            activate_ns_app(mtm);
         }
+        focus_webview_window_on_main(&win_clone);
     });
 }
 

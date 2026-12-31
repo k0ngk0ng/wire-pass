@@ -1534,50 +1534,66 @@ function AppContent({
     passwordGeneratorOpen: pwGenState.open
   };
   const unlockFocusTimersRef = useRef<number[]>([]);
+  const userTypedUnlockRef = useRef(false);
 
-  const scheduleUnlockPasswordFocus = useCallback((force = false) => {
+  const cancelUnlockFocusTimers = useCallback(() => {
     for (const id of unlockFocusTimersRef.current) {
       window.clearTimeout(id);
     }
     unlockFocusTimersRef.current = [];
-    const attempt = () => {
-      const activeId = document.activeElement instanceof HTMLElement ? document.activeElement.id : null;
-      if (
-        !shouldFocusUnlockPassword({
-          ...unlockFocusStateRef.current,
-          activeElementId: activeId,
-          force
-        })
-      ) {
-        return;
-      }
-      const el = document.getElementById('unlock-pass') as HTMLInputElement | null;
-      if (!el) {
-        return;
-      }
-      el.focus({ preventScroll: true });
-      const end = el.value.length;
-      try {
-        el.setSelectionRange(end, end);
-      } catch {
-        return;
-      }
-    };
-    window.requestAnimationFrame(attempt);
-    unlockFocusTimersRef.current.push(
-      window.setTimeout(attempt, 60),
-      window.setTimeout(attempt, 160)
-    );
   }, []);
+
+  const scheduleUnlockPasswordFocus = useCallback(
+    (force = false, rebind = false) => {
+      cancelUnlockFocusTimers();
+      let didRebind = false;
+      const attempt = () => {
+        const activeId =
+          document.activeElement instanceof HTMLElement ? document.activeElement.id : null;
+        if (
+          !shouldFocusUnlockPassword({
+            ...unlockFocusStateRef.current,
+            activeElementId: activeId,
+            force
+          })
+        ) {
+          return;
+        }
+        const el = document.getElementById('unlock-pass') as HTMLInputElement | null;
+        if (!el) {
+          return;
+        }
+        if (userTypedUnlockRef.current && document.activeElement === el && document.hasFocus()) {
+          return;
+        }
+        window.focus();
+        if (rebind && !didRebind && document.activeElement === el) {
+          el.blur();
+          didRebind = true;
+        }
+        el.focus({ preventScroll: true });
+        const end = el.value.length;
+        try {
+          el.setSelectionRange(end, end);
+        } catch {
+          return;
+        }
+      };
+      window.requestAnimationFrame(attempt);
+      unlockFocusTimersRef.current.push(
+        window.setTimeout(attempt, 60),
+        window.setTimeout(attempt, 180),
+        window.setTimeout(attempt, 360)
+      );
+    },
+    [cancelUnlockFocusTimers]
+  );
 
   useEffect(() => {
     return () => {
-      for (const id of unlockFocusTimersRef.current) {
-        window.clearTimeout(id);
-      }
-      unlockFocusTimersRef.current = [];
+      cancelUnlockFocusTimers();
     };
-  }, []);
+  }, [cancelUnlockFocusTimers]);
 
   useEffect(() => {
     if (!booting && !showWizard && isVaultView && (!status || status.locked) && !pwGenState.open) {
@@ -1603,17 +1619,17 @@ function AppContent({
           isLocked: true,
           passwordGeneratorOpen: false
         };
-        scheduleUnlockPasswordFocus(true);
+        scheduleUnlockPasswordFocus(true, true);
       }
     };
     const onWindowShown = () => {
       setWindowActive(true);
       setBioKeyWakeSeq((n) => n + 1);
-      scheduleUnlockPasswordFocus(true);
+      scheduleUnlockPasswordFocus(true, true);
     };
     const onWindowFocused = () => {
       setWindowActive(true);
-      scheduleUnlockPasswordFocus(false);
+      scheduleUnlockPasswordFocus(false, true);
     };
     const onOpenSettings = () => {
       setShowWizard(false);
@@ -1826,20 +1842,28 @@ function AppContent({
     const onFocus = () => {
       setWindowActive(true);
       setBioKeyWakeSeq((n) => n + 1);
-      scheduleUnlockPasswordFocus(false);
+      scheduleUnlockPasswordFocus(false, true);
     };
     const onBlur = () => {
       setWindowActive(false);
+      userTypedUnlockRef.current = false;
       stopBioKeyListening();
+      if (document.activeElement instanceof HTMLElement && document.activeElement.id === 'unlock-pass') {
+        document.activeElement.blur();
+      }
     };
     const onVisibility = () => {
       if (document.hidden) {
         setWindowActive(false);
+        userTypedUnlockRef.current = false;
         stopBioKeyListening();
+        if (document.activeElement instanceof HTMLElement && document.activeElement.id === 'unlock-pass') {
+          document.activeElement.blur();
+        }
       } else {
         setWindowActive(true);
         setBioKeyWakeSeq((n) => n + 1);
-        scheduleUnlockPasswordFocus(false);
+        scheduleUnlockPasswordFocus(false, true);
       }
     };
     window.addEventListener('focus', onFocus);
@@ -3950,8 +3974,14 @@ function AppContent({
                       autoCapitalize="off"
                       placeholder={t('输入主密码', 'Enter master password')}
                       value={masterPass}
-                      onChange={(e) => setMasterPass(e.target.value)}
+                      onChange={(e) => {
+                        userTypedUnlockRef.current = true;
+                        cancelUnlockFocusTimers();
+                        setMasterPass(e.target.value);
+                      }}
                       onKeyDown={(e) => {
+                        userTypedUnlockRef.current = true;
+                        cancelUnlockFocusTimers();
                         if (e.key === 'Enter') {
                           void handleUnlock();
                         }

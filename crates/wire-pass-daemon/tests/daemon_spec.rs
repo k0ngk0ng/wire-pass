@@ -968,3 +968,56 @@ fn daemon_core_new_allows_startup_when_db_parent_denies_stat_permission() {
         .expect("unlock must succeed immediately after folder permission is restored");
     assert!(!daemon.is_locked());
 }
+
+#[tokio::test]
+async fn unlock_request_endpoint_summons_desktop_and_waits_until_unlocked() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wire_pass_daemon::server::{request_desktop_unlock_and_wait, AppState};
+
+    let (_dir, daemon) = setup_kdbx_daemon(Arc::new(StaticHitlApprover::always_approve()));
+    let daemon_arc = Arc::new(tokio::sync::Mutex::new(daemon));
+    let token = Arc::new("unlock-req-token".to_string());
+
+    let headless_state = AppState::new(Arc::clone(&daemon_arc), Arc::clone(&token));
+    let headless_err = request_desktop_unlock_and_wait(&headless_state, 2)
+        .await
+        .unwrap_err();
+    assert_eq!(headless_err.0, StatusCode::BAD_REQUEST);
+
+    let summon_hits = Arc::new(AtomicUsize::new(0));
+    let summon_hits_cb = Arc::clone(&summon_hits);
+    let summoned = Arc::new(tokio::sync::Notify::new());
+    let summoned_cb = Arc::clone(&summoned);
+    let state = AppState::new(Arc::clone(&daemon_arc), Arc::clone(&token)).with_unlock_callback(
+        move || {
+            summon_hits_cb.fetch_add(1, Ordering::SeqCst);
+            summoned_cb.notify_waiters();
+        },
+    );
+
+    let wait_summon = summoned.notified();
+    let state_wait = state.clone();
+    let wait_handle =
+        tokio::spawn(async move { request_desktop_unlock_and_wait(&state_wait, 5).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), wait_summon)
+        .await
+        .unwrap();
+    assert_eq!(summon_hits.load(Ordering::SeqCst), 1);
+
+    {
+        let mut guard = daemon_arc.lock().await;
+        guard
+            .unlock(Some("Master-Kdbx-2026!"), None, false)
+            .unwrap();
+    }
+    state.notify_unlocked();
+
+    let waited = wait_handle.await.unwrap().unwrap();
+    assert!(!waited.locked);
+
+    let already = request_desktop_unlock_and_wait(&state, 2).await.unwrap();
+    assert!(!already.locked);
+    assert_eq!(summon_hits.load(Ordering::SeqCst), 1);
+}
