@@ -408,12 +408,15 @@ test('sidebar generator switches right pane while password fields keep modal', (
   assert.ok(appSrc.includes('openPasswordGenerator({'));
 });
 
-test('sidebar separates approvals and biometrics into dedicated pages', () => {
+test('sidebar separates approvals and biometrics into dedicated single-column pages', () => {
   const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
+  const authSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'AuthorizationCenter.tsx'), 'utf8');
   assert.ok(appSrc.includes("| 'approvals'"));
   assert.ok(appSrc.includes("nav === 'approvals'"));
   assert.ok(appSrc.includes("setNav('approvals')"));
   assert.ok(appSrc.includes("nav === 'biometrics'"));
+  assert.ok(!appSrc.includes('page-grid'), 'non-vault pages must use single-column vertical stack');
+  assert.ok(!authSrc.includes('page-grid'), 'approvals page must use single-column vertical stack');
 });
 
 test('desktop LAN approver updates state immediately and mobile supports direct IP + code pairing', () => {

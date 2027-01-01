@@ -3619,7 +3619,7 @@ function AppContent({
             className="page-single"
             aria-label={t('生物识别与指纹设备', 'Biometric and fingerprint devices')}
           >
-            <div className="bio-page-stack">
+            <div className="page-stack">
               <div className="panel">
                 <div className="section-head">
                   <div className="title-with-icon">

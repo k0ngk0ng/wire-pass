@@ -169,10 +169,10 @@ export function AuthorizationCenter({
 
   return (
     <section
-      className="page-grid"
+      className="page-single"
       aria-label={t('AI 授权与手机审批', 'AI approvals and mobile approver')}
     >
-      <div className="page-col">
+      <div className="page-stack">
         <div className="panel" data-auth-center>
         <div className="section-head">
           <div className="title-with-icon">
@@ -412,9 +412,7 @@ export function AuthorizationCenter({
           </div>
         )}
         </div>
-      </div>
 
-      <div className="page-col">
         <div className="panel" data-lan-approver-panel>
         <div className="section-head">
           <div className="title-with-icon">
