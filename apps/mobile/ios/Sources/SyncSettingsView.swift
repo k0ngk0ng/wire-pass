@@ -3,6 +3,7 @@ import CryptoKit
 import LocalAuthentication
 import SwiftUI
 import UIKit
+import UserNotifications
 
 struct SyncSettingsView: View {
     let title: String
@@ -247,8 +248,174 @@ private func defaultDesktopLabel(for baseUrl: String) -> String {
     return host
 }
 
+private let lanLegacyStorageKey = "wirepass.lan.approver.v1"
+private let lanListStorageKey = "wirepass.lan.approver.v2"
+
+private func loadStoredLanDesktops() -> [LanPairConfig] {
+    if let data = UserDefaults.standard.data(forKey: lanListStorageKey),
+       let list = try? JSONDecoder().decode([LanPairConfig].self, from: data) {
+        return list
+    }
+    if let legacyData = UserDefaults.standard.data(forKey: lanLegacyStorageKey),
+       let obj = try? JSONSerialization.jsonObject(with: legacyData) as? [String: Any],
+       let url = obj["url"] as? String,
+       let deviceId = obj["deviceId"] as? String,
+       let seedB64 = obj["seedB64"] as? String {
+        let migrated = [
+            LanPairConfig(
+                id: deviceId,
+                name: defaultDesktopLabel(for: url),
+                url: url,
+                deviceId: deviceId,
+                seedB64: seedB64
+            )
+        ]
+        if let encoded = try? JSONEncoder().encode(migrated) {
+            UserDefaults.standard.set(encoded, forKey: lanListStorageKey)
+        }
+        UserDefaults.standard.removeObject(forKey: lanLegacyStorageKey)
+        return migrated
+    }
+    return []
+}
+
+final class ApprovalNotificationMonitor: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    static let shared = ApprovalNotificationMonitor()
+
+    @Published var pendingCount: Int = 0
+    @Published var notificationAuthorized: Bool = false
+    @Published var openApprovalsRequested: Bool = false
+
+    private var seenIds: Set<String> = []
+    private var pollTask: Task<Void, Never>?
+    private var configured = false
+
+    func configure() {
+        if !configured {
+            configured = true
+            UNUserNotificationCenter.current().delegate = self
+        }
+        refreshAuthStatus()
+        startPolling()
+    }
+
+    func refreshAuthStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async {
+                self.notificationAuthorized = ok
+            }
+        }
+    }
+
+    func requestPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            DispatchQueue.main.async {
+                self.notificationAuthorized = granted
+            }
+        }
+    }
+
+    func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task {
+            while !Task.isCancelled {
+                await pollOnce()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    private func pollOnce() async {
+        let desktops = loadStoredLanDesktops()
+        if desktops.isEmpty {
+            await MainActor.run {
+                self.pendingCount = 0
+            }
+            return
+        }
+        let conf = URLSessionConfiguration.ephemeral
+        conf.timeoutIntervalForRequest = 3
+        conf.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: conf)
+        var total = 0
+        var activeIds: Set<String> = []
+
+        for cfg in desktops {
+            guard let seed = Data(base64Encoded: cfg.seedB64),
+                  let priv = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed),
+                  let reqUrl = URL(string: "\(cfg.url)/lan/v1/pending") else {
+                continue
+            }
+            let ts = Int64(Date().timeIntervalSince1970)
+            let msg = "GET\n/lan/v1/pending\n\(ts)"
+            guard let sig = try? priv.signature(for: Data(msg.utf8)) else {
+                continue
+            }
+            var req = URLRequest(url: reqUrl)
+            req.httpMethod = "GET"
+            req.setValue(cfg.deviceId, forHTTPHeaderField: "X-WP-Device")
+            req.setValue(String(ts), forHTTPHeaderField: "X-WP-Timestamp")
+            req.setValue(sig.base64EncodedString(), forHTTPHeaderField: "X-WP-Signature")
+            do {
+                let (respData, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    continue
+                }
+                let items = (try? JSONDecoder().decode([LanPendingApprovalItem].self, from: respData)) ?? []
+                total += items.count
+                for item in items {
+                    let key = "\(cfg.id):\(item.request_id)"
+                    activeIds.insert(key)
+                    if !seenIds.contains(key) {
+                        seenIds.insert(key)
+                        scheduleLocalNotification(desktop: cfg.name, item: item, id: key)
+                    }
+                }
+            } catch {
+                continue
+            }
+        }
+        seenIds = seenIds.intersection(activeIds)
+        await MainActor.run {
+            self.pendingCount = total
+        }
+    }
+
+    private func scheduleLocalNotification(desktop: String, item: LanPendingApprovalItem, id: String) {
+        let content = UNMutableNotificationContent()
+        content.title = L("WirePass 授权申请", "WirePass Approval Request")
+        let titles = item.entry_titles.joined(separator: ", ")
+        content.body = "\(desktop) · \(item.caller) · \(titles.isEmpty ? item.action : titles)"
+        content.sound = .default
+        content.userInfo = ["open_approvals": true]
+        let req = UNNotificationRequest(identifier: "wp-approval-\(id)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .list])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        DispatchQueue.main.async {
+            self.openApprovalsRequested = true
+        }
+        completionHandler()
+    }
+}
+
 struct LanApproverSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var monitor = ApprovalNotificationMonitor.shared
     @State private var hostInput = ""
     @State private var pairCodeInput = ""
     @State private var desktopNameInput = ""
@@ -260,12 +427,22 @@ struct LanApproverSheet: View {
     @State private var showAddForm = false
     @State private var showingQrScanner = false
 
-    private let legacyStorageKey = "wirepass.lan.approver.v1"
-    private let listStorageKey = "wirepass.lan.approver.v2"
+    private let legacyStorageKey = lanLegacyStorageKey
+    private let listStorageKey = lanListStorageKey
 
     var body: some View {
         NavigationStack {
             List {
+                if !monitor.notificationAuthorized {
+                    Section {
+                        Button {
+                            monitor.requestPermission()
+                        } label: {
+                            Label(L("开启审批通知提醒", "Enable Approval Notifications"), systemImage: "bell.badge")
+                        }
+                    }
+                }
+
                 if !pairedDesktops.isEmpty {
                     Section(L("待审批请求", "Pending Approvals")) {
                         if pendingEntries.isEmpty {
@@ -392,6 +569,8 @@ struct LanApproverSheet: View {
                 }
             }
             .onAppear {
+                monitor.configure()
+                monitor.requestPermission()
                 loadDesktops()
                 if !pairedDesktops.isEmpty {
                     Task { await pollAllDesktops() }
@@ -539,6 +718,8 @@ struct LanApproverSheet: View {
                     pairedDesktops.removeAll { $0.url == baseUrl }
                     pairedDesktops.append(cfg)
                     persistDesktops()
+                    monitor.requestPermission()
+                    monitor.startPolling()
                     hostInput = ""
                     pairCodeInput = ""
                     desktopNameInput = ""

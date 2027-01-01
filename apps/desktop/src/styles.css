@@ -429,23 +429,24 @@ textarea {
   color: var(--text);
 }
 
-.vault-columns {
-  flex: 1;
-  display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
-  min-height: 0;
-  min-width: 0;
-  overflow: hidden;
-}
-
 .list-column {
-  border-right: 1px solid var(--border);
-  background: var(--sidebar);
+  flex: 1;
+  background: var(--bg);
   display: flex;
   flex-direction: column;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+}
+
+.entry-url-col {
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
 }
 
 .list-toolbar {
@@ -675,21 +676,22 @@ textarea {
   opacity: 0.55;
 }
 
-.detail-column {
+.entry-detail-modal {
+  width: min(740px, 92vw);
+  max-height: 88vh;
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  min-width: 0;
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 .detail-scroll,
 .broker-pane {
-  padding: 24px 28px;
+  padding: 22px 26px;
   display: flex;
   flex-direction: column;
   gap: 18px;
-  max-width: 760px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .detail-header {

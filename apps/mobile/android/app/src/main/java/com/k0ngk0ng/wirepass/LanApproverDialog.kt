@@ -1,6 +1,12 @@
 package com.k0ngk0ng.wirepass
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.text.InputType
 import android.widget.EditText
@@ -11,6 +17,9 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -19,16 +28,25 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.Collections
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 object LanApproverDialog {
+    const val EXTRA_OPEN_APPROVALS = "open_approvals"
     private const val PREF_NAME = "wirepass_lan_approver"
     private const val KEY_URL = "lan_url"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_SEED_B64 = "seed_b64"
     private const val KEY_DESKTOPS_V2 = "paired_desktops_v2"
     private const val DEFAULT_LAN_PORT = 47892
+    private const val CHANNEL_ID = "wirepass_approvals"
+    private const val REQ_POST_NOTIFICATIONS = 47892
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val seenRequestIds: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    @Volatile
+    private var pollScheduler: ScheduledExecutorService? = null
 
     private data class PairedDesktop(
         val id: String,
@@ -43,6 +61,162 @@ object LanApproverDialog {
         val item: JSONObject
     )
 
+    fun ensureNotificationPermission(activity: AppCompatActivity, tr: (String, String) -> String) {
+        if (!BuildConfig.SYNC_ENABLED) {
+            return
+        }
+        val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                tr("授权审批提醒", "Approval Alerts"),
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            nm.createNotificationChannel(ch)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                activity,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                ActivityCompat.requestPermissions(
+                    activity,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_POST_NOTIFICATIONS
+                )
+            }
+        }
+    }
+
+    fun startPolling(activity: AppCompatActivity, tr: (String, String) -> String) {
+        if (!BuildConfig.SYNC_ENABLED) {
+            return
+        }
+        val appCtx = activity.applicationContext
+        val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                tr("授权审批提醒", "Approval Alerts"),
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            nm.createNotificationChannel(ch)
+        }
+        if (pollScheduler != null) {
+            return
+        }
+        val scheduler = Executors.newSingleThreadScheduledExecutor()
+        pollScheduler = scheduler
+        scheduler.scheduleWithFixedDelay(
+            {
+                try {
+                    pollAndNotify(appCtx, tr)
+                } catch (_: Exception) {
+                }
+            },
+            1L,
+            3L,
+            TimeUnit.SECONDS
+        )
+    }
+
+    fun stopPolling() {
+        pollScheduler?.shutdownNow()
+        pollScheduler = null
+    }
+
+    private fun pollAndNotify(context: Context, tr: (String, String) -> String) {
+        val desktops = loadDesktops(context)
+        if (desktops.isEmpty()) {
+            return
+        }
+        val activeKeys = HashSet<String>()
+        for (d in desktops) {
+            try {
+                val ts = System.currentTimeMillis() / 1000L
+                val pollMsg = "GET\n/lan/v1/pending\n$ts"
+                val sigObj = WirePassFfi.unwrap(WirePassFfi.ed25519Sign(d.seedB64, pollMsg)).getOrThrow() as JSONObject
+                val sigB64 = sigObj.getString("signature_b64")
+                val respText = httpRequest(
+                    "GET",
+                    "${d.url}/lan/v1/pending",
+                    mapOf(
+                        "X-WP-Device" to d.deviceId,
+                        "X-WP-Timestamp" to ts.toString(),
+                        "X-WP-Signature" to sigB64
+                    ),
+                    null
+                )
+                val arr = JSONArray(respText)
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    val reqId = item.optString("request_id", "")
+                    if (reqId.isEmpty()) {
+                        continue
+                    }
+                    val key = "${d.id}:$reqId"
+                    activeKeys.add(key)
+                    if (seenRequestIds.add(key)) {
+                        postApprovalNotification(context, d.name, item, key.hashCode(), tr)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        synchronized(seenRequestIds) {
+            seenRequestIds.retainAll(activeKeys)
+        }
+    }
+
+    private fun postApprovalNotification(
+        context: Context,
+        desktopName: String,
+        item: JSONObject,
+        notifId: Int,
+        tr: (String, String) -> String
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                return
+            }
+        }
+        val caller = item.optString("caller", "cli")
+        val action = item.optString("action", "cli_proxy")
+        val titlesArr = item.optJSONArray("entry_titles")
+        val entryLabel = if (titlesArr != null && titlesArr.length() > 0) {
+            titlesArr.optString(0, action)
+        } else {
+            action
+        }
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_APPROVALS, true)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setContentTitle(tr("WirePass 授权申请", "WirePass Approval Request"))
+            .setContentText("$desktopName · $caller · $entryLabel")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(notifId, notif)
+        } catch (_: SecurityException) {
+        }
+    }
+
     fun show(
         activity: AppCompatActivity,
         tr: (String, String) -> String,
@@ -51,6 +225,7 @@ object LanApproverDialog {
         if (!BuildConfig.SYNC_ENABLED) {
             return
         }
+        ensureNotificationPermission(activity, tr)
         val desktops = loadDesktops(activity)
         if (desktops.isEmpty()) {
             showPairDialog(activity, tr, onScanQr)
@@ -270,6 +445,8 @@ object LanApproverDialog {
                         )
                         saveDesktops(activity, list)
                         activity.runOnUiThread {
+                            ensureNotificationPermission(activity, tr)
+                            startPolling(activity, tr)
                             showPendingDialog(activity, list, tr, onScanQr)
                         }
                         return@execute

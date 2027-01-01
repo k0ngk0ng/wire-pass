@@ -881,6 +881,7 @@ struct DatabasesView: View {
     @State private var showingAutofillGuide = false
     @State private var showingGenerator = false
     @State private var showingLanApprover = false
+    @StateObject private var approvalMonitor = ApprovalNotificationMonitor.shared
 
     var body: some View {
         Group {
@@ -1004,7 +1005,8 @@ struct DatabasesView: View {
                 Button {
                     showingLanApprover = true
                 } label: {
-                    Image(systemName: "checkmark.shield")
+                    Image(systemName: approvalMonitor.pendingCount > 0 ? "checkmark.shield.fill" : "checkmark.shield")
+                        .foregroundStyle(approvalMonitor.pendingCount > 0 ? .orange : .primary)
                 }
                 .accessibilityLabel(L("授权审批", "Approvals"))
                 Button {
@@ -1036,6 +1038,15 @@ struct DatabasesView: View {
         }
         .sheet(isPresented: $showingLanApprover) {
             LanApproverSheet()
+        }
+        .onAppear {
+            approvalMonitor.configure()
+        }
+        .onChange(of: approvalMonitor.openApprovalsRequested) { _, open in
+            if open {
+                showingLanApprover = true
+                approvalMonitor.openApprovalsRequested = false
+            }
         }
         .sheet(isPresented: $showingAddRemote) {
             SyncSettingsView(

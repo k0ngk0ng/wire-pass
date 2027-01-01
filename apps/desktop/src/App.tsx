@@ -503,6 +503,7 @@ function AppContent({
   const [quickPickSearch, setQuickPickSearch] = useState<EntrySummaryDto[] | null>(null);
 
   const [editorMode, setEditorMode] = useState<'view' | 'create' | 'edit'>('view');
+  const [entryModalOpen, setEntryModalOpen] = useState(false);
   const [form, setForm] = useState<EntryFormState>(EMPTY_FORM);
   const [showFormPassword, setShowFormPassword] = useState(false);
   const [savingEntry, setSavingEntry] = useState(false);
@@ -761,6 +762,7 @@ function AppContent({
         setLoadedSshOpen(false);
         setLoadedSshEntries([]);
         setEditorMode('view');
+        setEntryModalOpen(false);
         setAddingGroup(false);
         const audit = await client.auditEvents().catch(() => []);
         setAuditEvents(audit);
@@ -1181,6 +1183,7 @@ function AppContent({
     (uuid: string) => {
       setNav(`group:${uuid}`);
       setEditorMode('view');
+      setEntryModalOpen(false);
       const ancestors = findGroupAncestors(groupRoot, uuid);
       const targetNode = findGroupByUuid(groupRoot, uuid);
       const hasChildren = Boolean(
@@ -1207,6 +1210,7 @@ function AppContent({
       const ancestors = findGroupAncestors(groupRoot, uuid);
       setNav(`group:${uuid}`);
       setEditorMode('view');
+      setEntryModalOpen(false);
       setExpandedGroups((prev) =>
         computeNextExpandedGroupsOnSidebarClick({
           currentExpanded: prev,
@@ -1247,7 +1251,15 @@ function AppContent({
     });
     setShowFormPassword(false);
     setEditorMode('create');
-    if (nav === 'biometrics' || nav === 'audit' || nav === 'settings' || nav === 'trash') {
+    setEntryModalOpen(true);
+    if (
+      nav === 'approvals' ||
+      nav === 'biometrics' ||
+      nav === 'generator' ||
+      nav === 'audit' ||
+      nav === 'settings' ||
+      nav === 'trash'
+    ) {
       setNav(groupRoot ? `group:${groupRoot.uuid}` : 'all');
     }
   }, [isReadOnly, nav, flatGroups, groupRoot]);
@@ -1413,6 +1425,7 @@ function AppContent({
         setForm(formFromDetail(target));
         setShowFormPassword(false);
         setEditorMode('edit');
+        setEntryModalOpen(true);
       }
       return;
     }
@@ -1457,8 +1470,13 @@ function AppContent({
           setLockMenuOpen(false);
         } else if (quickPickOpen) {
           setQuickPickOpen(false);
-        } else if (editorMode !== 'view' && !savingEntryRef.current) {
+        } else if (editorMode === 'edit' && !savingEntryRef.current) {
           setEditorMode('view');
+        } else if (editorMode === 'create' && !savingEntryRef.current) {
+          setEditorMode('view');
+          setEntryModalOpen(false);
+        } else if (entryModalOpen && !savingEntryRef.current) {
+          setEntryModalOpen(false);
         }
         return;
       }
@@ -1541,6 +1559,7 @@ function AppContent({
     entryMenu,
     pwGenState.open,
     editorMode,
+    entryModalOpen,
     openCreateForm,
     handleLock,
     entryShortcutReady,
@@ -2292,6 +2311,7 @@ function AppContent({
       await refresh();
       setSelectedUuid(cloned.uuid);
       setDetail(cloned);
+      setEntryModalOpen(true);
       notify(t('已克隆条目', 'Entry cloned'));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('克隆条目失败', 'Failed to clone entry'));
@@ -2313,6 +2333,7 @@ function AppContent({
       setSelectedUuid(null);
       setDetail(null);
       setEditorMode('view');
+      setEntryModalOpen(false);
       await refresh();
       notify(permanent ? t('已永久删除条目', 'Entry permanently deleted') : t('已移入回收站', 'Moved to Trash'));
     } catch (err) {
@@ -4121,8 +4142,7 @@ function AppContent({
         )}
 
         {isVaultView && status && !status.locked && (
-          <div className="vault-columns">
-            <section className="list-column" aria-label={t('密码条目列表', 'Entry list')}>
+          <section className="list-column" aria-label={t('密码条目列表', 'Entry list')}>
               <div className="list-toolbar">
                 <div className="search-wrap">
                   <SearchIcon size={14} className="search-ico" />
@@ -4328,6 +4348,7 @@ function AppContent({
                             setEntryMenu(null);
                             setSelectedUuid(item.uuid);
                             setEditorMode('view');
+                            setEntryModalOpen(true);
                           }}
                           onContextMenu={(e) => {
                             e.preventDefault();
@@ -4359,6 +4380,9 @@ function AppContent({
                               <span className="entry-snippet">{item.match_snippet}</span>
                             )}
                           </span>
+                          {item.username && primaryUrl && (
+                            <span className="entry-url-col mono">{primaryUrl}</span>
+                          )}
                           {item.attachment_count > 0 && (
                             <span
                               className="dot-tag comp-neutral"
@@ -4385,8 +4409,23 @@ function AppContent({
                 )}
               </div>
             </section>
+        )}
 
-            <section className="detail-column" aria-label={t('条目详情与编辑', 'Entry details and editor')}>
+        {entryModalOpen && isVaultView && status && !status.locked && (
+          <div
+            className="modal-backdrop centered"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('条目详情与编辑', 'Entry details and editor')}
+            data-entry-detail-modal="true"
+            onClick={() => {
+              if (!savingEntryRef.current) {
+                setEditorMode('view');
+                setEntryModalOpen(false);
+              }
+            }}
+          >
+            <div className="modal-card entry-detail-modal" onClick={(e) => e.stopPropagation()}>
               {editorMode !== 'view' ? (
                 <div className="detail-scroll">
                   <div className="detail-header">
@@ -4396,7 +4435,12 @@ function AppContent({
                         type="button"
                         className="btn ghost"
                         disabled={savingEntry}
-                        onClick={() => setEditorMode('view')}
+                        onClick={() => {
+                          if (editorMode === 'create') {
+                            setEntryModalOpen(false);
+                          }
+                          setEditorMode('view');
+                        }}
                       >
                         {t('取消', 'Cancel')}
                       </button>
@@ -4409,6 +4453,18 @@ function AppContent({
                       >
                         <CheckIcon size={14} />
                         <span>{savingEntry ? t('保存中…', 'Saving…') : t('保存', 'Save')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost icon-only"
+                        disabled={savingEntry}
+                        aria-label={t('关闭', 'Close')}
+                        onClick={() => {
+                          setEditorMode('view');
+                          setEntryModalOpen(false);
+                        }}
+                      >
+                        <XIcon size={14} />
                       </button>
                     </div>
                   </div>
@@ -4838,6 +4894,14 @@ function AppContent({
                           </button>
                         </>
                       )}
+                      <button
+                        type="button"
+                        className="btn ghost icon-only"
+                        aria-label={t('关闭', 'Close')}
+                        onClick={() => setEntryModalOpen(false)}
+                      >
+                        <XIcon size={14} />
+                      </button>
                     </div>
                   </div>
 
@@ -5365,14 +5429,14 @@ function AppContent({
                   </div>
                 </div>
               )}
-            </section>
+            </div>
           </div>
         )}
       </main>
 
       {selectedHistory && detail && (
         <div
-          className="modal-backdrop centered"
+          className="modal-backdrop centered top-layer"
           role="dialog"
           aria-label={t('历史版本快照', 'History snapshot')}
           onClick={() => setSelectedHistory(null)}
@@ -6095,6 +6159,7 @@ function AppContent({
                       setForm(formFromDetail(d));
                       setShowFormPassword(false);
                       setEditorMode('edit');
+                      setEntryModalOpen(true);
                     })
                     .catch(() => null);
                 }}

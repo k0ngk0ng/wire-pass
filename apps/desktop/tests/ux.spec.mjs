@@ -408,6 +408,56 @@ test('sidebar generator switches right pane while password fields keep modal', (
   assert.ok(appSrc.includes('openPasswordGenerator({'));
 });
 
+test('vault view uses full-width list and modal entry detail without 3-column split', () => {
+  const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
+  assert.ok(!appSrc.includes('vault-columns'), 'vault view must not split into list + detail columns');
+  assert.ok(!appSrc.includes('detail-column'), 'entry details must render in modal instead of side column');
+  assert.ok(appSrc.includes('data-entry-detail-modal="true"'));
+});
+
+test('mobile apps request notification permission and notify on new approval requests', () => {
+  const repoRoot = path.resolve(DESKTOP_DIR, '..', '..');
+  const iosSwift = fs.readFileSync(
+    path.join(repoRoot, 'apps', 'mobile', 'ios', 'Sources', 'SyncSettingsView.swift'),
+    'utf8'
+  );
+  assert.ok(iosSwift.includes('UNUserNotificationCenter'));
+  assert.ok(iosSwift.includes('requestAuthorization'));
+  assert.ok(iosSwift.includes('ApprovalNotificationMonitor'));
+
+  const syncManifest = fs.readFileSync(
+    path.join(repoRoot, 'apps', 'mobile', 'android', 'app', 'src', 'sync', 'AndroidManifest.xml'),
+    'utf8'
+  );
+  const mainManifest = fs.readFileSync(
+    path.join(repoRoot, 'apps', 'mobile', 'android', 'app', 'src', 'main', 'AndroidManifest.xml'),
+    'utf8'
+  );
+  assert.ok(syncManifest.includes('POST_NOTIFICATIONS'));
+  assert.ok(!mainManifest.includes('POST_NOTIFICATIONS'));
+
+  const androidKt = fs.readFileSync(
+    path.join(
+      repoRoot,
+      'apps',
+      'mobile',
+      'android',
+      'app',
+      'src',
+      'main',
+      'java',
+      'com',
+      'k0ngk0ng',
+      'wirepass',
+      'LanApproverDialog.kt'
+    ),
+    'utf8'
+  );
+  assert.ok(androidKt.includes('NotificationChannel'));
+  assert.ok(androidKt.includes('ensureNotificationPermission'));
+  assert.ok(androidKt.includes('startPolling'));
+});
+
 test('sidebar separates approvals and biometrics into dedicated single-column pages', () => {
   const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
   const authSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'AuthorizationCenter.tsx'), 'utf8');

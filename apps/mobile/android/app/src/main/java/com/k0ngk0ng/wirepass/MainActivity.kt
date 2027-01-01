@@ -356,6 +356,27 @@ class MainActivity : AppCompatActivity() {
         })
 
         render()
+        if (BuildConfig.SYNC_ENABLED) {
+            LanApproverDialog.startPolling(this) { zh, en -> tr(zh, en) }
+            handleApprovalsIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (BuildConfig.SYNC_ENABLED) {
+            handleApprovalsIntent(intent)
+        }
+    }
+
+    private fun handleApprovalsIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(LanApproverDialog.EXTRA_OPEN_APPROVALS, false) == true) {
+            intent.removeExtra(LanApproverDialog.EXTRA_OPEN_APPROVALS)
+            LanApproverDialog.show(this, { zh, en -> tr(zh, en) }) {
+                launchQrPairingScan()
+            }
+        }
     }
 
     override fun onStop() {
@@ -373,6 +394,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (BuildConfig.SYNC_ENABLED) {
+            LanApproverDialog.startPolling(this) { zh, en -> tr(zh, en) }
+        }
         if (screenMode == ScreenMode.DATABASES) {
             render()
         }
@@ -381,6 +405,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (isFinishing) {
+            LanApproverDialog.stopPolling()
             lockVault(silent = true)
         }
         worker.shutdown()
@@ -508,6 +533,27 @@ class MainActivity : AppCompatActivity() {
             screenMode = ScreenMode.DATABASES
         }
         render()
+        if (BuildConfig.SYNC_ENABLED) {
+            LanApproverDialog.startPolling(this) { zh, en -> tr(zh, en) }
+            handleApprovalsIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (BuildConfig.SYNC_ENABLED) {
+            handleApprovalsIntent(intent)
+        }
+    }
+
+    private fun handleApprovalsIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(LanApproverDialog.EXTRA_OPEN_APPROVALS, false) == true) {
+            intent.removeExtra(LanApproverDialog.EXTRA_OPEN_APPROVALS)
+            LanApproverDialog.show(this, { zh, en -> tr(zh, en) }) {
+                launchQrPairingScan()
+            }
+        }
     }
 
     private fun openDatabaseTarget(db: SavedDb) {
