@@ -168,8 +168,12 @@ export function AuthorizationCenter({
   const callers = Array.from(new Set(leases.map((l) => l.caller)));
 
   return (
-    <>
-      <div className="panel" data-auth-center>
+    <section
+      className="page-grid"
+      aria-label={t('AI 授权与手机审批', 'AI approvals and mobile approver')}
+    >
+      <div className="page-col">
+        <div className="panel" data-auth-center>
         <div className="section-head">
           <div className="title-with-icon">
             <BotIcon size={16} />
@@ -407,9 +411,11 @@ export function AuthorizationCenter({
             )}
           </div>
         )}
+        </div>
       </div>
 
-      <div className="panel" data-lan-approver-panel>
+      <div className="page-col">
+        <div className="panel" data-lan-approver-panel>
         <div className="section-head">
           <div className="title-with-icon">
             <PhoneIcon size={16} />
@@ -537,7 +543,8 @@ export function AuthorizationCenter({
             ))
           )}
         </div>
+        </div>
       </div>
-    </>
+    </section>
   );
 }

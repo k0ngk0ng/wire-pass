@@ -11,8 +11,8 @@ android {
         applicationId = "com.k0ngk0ng.wirepass"
         minSdk = 29
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.2.28"
+        versionCode = 30
+        versionName = "0.2.29"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -76,4 +76,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.10.0")
     implementation("androidx.biometric:biometric:1.1.0")
+    "syncImplementation"("com.journeyapps:zxing-android-embedded:4.3.0")
 }

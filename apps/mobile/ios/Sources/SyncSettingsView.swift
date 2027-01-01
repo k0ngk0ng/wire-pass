@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import LocalAuthentication
 import SwiftUI
@@ -257,6 +258,7 @@ struct LanApproverSheet: View {
     @State private var statusText = ""
     @State private var busy = false
     @State private var showAddForm = false
+    @State private var showingQrScanner = false
 
     private let legacyStorageKey = "wirepass.lan.approver.v1"
     private let listStorageKey = "wirepass.lan.approver.v2"
@@ -331,7 +333,13 @@ struct LanApproverSheet: View {
                                 .font(.caption)
                             }
                         }
-                        Button(showAddForm ? L("收起添加表单", "Hide Add Form") : L("添加另一台桌面端", "Add Another Desktop")) {
+                        Button {
+                            showingQrScanner = true
+                        } label: {
+                            Label(L("扫码添加桌面端", "Scan QR to Add Desktop"), systemImage: "qrcode.viewfinder")
+                        }
+                        .disabled(busy)
+                        Button(showAddForm ? L("收起手动输入", "Hide Manual Entry") : L("手动输入地址配对", "Pair by Address")) {
                             showAddForm.toggle()
                         }
                     }
@@ -339,6 +347,12 @@ struct LanApproverSheet: View {
 
                 if pairedDesktops.isEmpty || showAddForm {
                     Section(L("配对桌面端", "Pair Desktop")) {
+                        Button {
+                            showingQrScanner = true
+                        } label: {
+                            Label(L("扫码配对", "Scan QR Code"), systemImage: "qrcode.viewfinder")
+                        }
+                        .disabled(busy)
                         TextField(
                             L("桌面地址（IP 或 IP:端口，或粘贴配对串）", "Address (IP, IP:port, or paste payload)"),
                             text: $hostInput,
@@ -382,6 +396,19 @@ struct LanApproverSheet: View {
                 if !pairedDesktops.isEmpty {
                     Task { await pollAllDesktops() }
                 }
+            }
+            .sheet(isPresented: $showingQrScanner) {
+                QrScannerSheet(
+                    onScanned: { code in
+                        showingQrScanner = false
+                        hostInput = code
+                        pairCodeInput = ""
+                        Task { await pairDesktop() }
+                    },
+                    onCancel: {
+                        showingQrScanner = false
+                    }
+                )
             }
         }
     }
@@ -667,5 +694,156 @@ struct LanApproverSheet: View {
         } catch {
             statusText = error.localizedDescription
         }
+    }
+}
+
+private struct QrScannerSheet: View {
+    let onScanned: (String) -> Void
+    let onCancel: () -> Void
+    @State private var errorMsg = ""
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                QrCameraPreviewView(
+                    onScanned: onScanned,
+                    onError: { msg in errorMsg = msg }
+                )
+                .ignoresSafeArea(edges: .bottom)
+
+                if !errorMsg.isEmpty {
+                    VStack(spacing: 12) {
+                        Text(errorMsg)
+                            .multilineTextAlignment(.center)
+                            .padding()
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .padding()
+                }
+            }
+            .navigationTitle(L("扫码配对", "Scan QR Code"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("取消", "Cancel")) { onCancel() }
+                }
+            }
+        }
+    }
+}
+
+private struct QrCameraPreviewView: UIViewControllerRepresentable {
+    let onScanned: (String) -> Void
+    let onError: (String) -> Void
+
+    func makeUIViewController(context: Context) -> QrScannerViewController {
+        let vc = QrScannerViewController()
+        vc.onScanned = onScanned
+        vc.onError = onError
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: QrScannerViewController, context: Context) {}
+}
+
+private final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var onScanned: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "wirepass.qr.scanner")
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var didEmit = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        checkPermissionAndStart()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopSession()
+    }
+
+    private func checkPermissionAndStart() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureAndStartSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.configureAndStartSession()
+                    } else {
+                        self?.onError?(L("请在系统设置中允许 WirePass 访问相机", "Allow camera access in Settings"))
+                    }
+                }
+            }
+        default:
+            onError?(L("请在系统设置中允许 WirePass 访问相机", "Allow camera access in Settings"))
+        }
+    }
+
+    private func configureAndStartSession() {
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.addSublayer(layer)
+        previewLayer = layer
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.session.beginConfiguration()
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  self.session.canAddInput(input) else {
+                self.session.commitConfiguration()
+                DispatchQueue.main.async {
+                    self.onError?(L("当前设备无法打开相机", "Camera unavailable on this device"))
+                }
+                return
+            }
+            self.session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            if self.session.canAddOutput(output) {
+                self.session.addOutput(output)
+                output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                output.metadataObjectTypes = [.qr]
+            }
+            self.session.commitConfiguration()
+            self.session.startRunning()
+        }
+    }
+
+    private func stopSession() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+        }
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard !didEmit else { return }
+        guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              obj.type == .qr,
+              let text = obj.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return
+        }
+        didEmit = true
+        stopSession()
+        onScanned?(text)
     }
 }

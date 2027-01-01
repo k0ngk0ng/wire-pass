@@ -24,6 +24,8 @@
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>扫描 WirePass 桌面端二维码以配对审批设备</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>使用面容 ID 或触控 ID 解锁 WirePass</string>
 	<key>NSLocalNetworkUsageDescription</key>

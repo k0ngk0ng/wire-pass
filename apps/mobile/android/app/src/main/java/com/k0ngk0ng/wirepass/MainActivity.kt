@@ -302,6 +302,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val launchQrScanner: (String) -> Unit =
+        QrScannerHelper.register(this) { scanned ->
+            LanApproverDialog.onQrScanned(this, scanned, { zh, en -> tr(zh, en) }) {
+                launchQrPairingScan()
+            }
+        }
+
+    private fun launchQrPairingScan() {
+        launchQrScanner(tr("请扫描桌面端配对二维码", "Scan desktop pairing QR code"))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(
@@ -742,7 +753,9 @@ class MainActivity : AppCompatActivity() {
                 1 -> pickDbLauncher.launch(arrayOf("*/*"))
                 2 -> createDbLauncher.launch("WirePass.kdbx")
                 3 -> showRemoteDialog(null)
-                4 -> LanApproverDialog.show(this) { zh, en -> tr(zh, en) }
+                4 -> LanApproverDialog.show(this, { zh, en -> tr(zh, en) }) {
+                    launchQrPairingScan()
+                }
             }
             true
         }

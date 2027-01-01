@@ -43,15 +43,34 @@ object LanApproverDialog {
         val item: JSONObject
     )
 
-    fun show(activity: AppCompatActivity, tr: (String, String) -> String) {
+    fun show(
+        activity: AppCompatActivity,
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)? = null
+    ) {
         if (!BuildConfig.SYNC_ENABLED) {
             return
         }
         val desktops = loadDesktops(activity)
         if (desktops.isEmpty()) {
-            showPairDialog(activity, tr)
+            showPairDialog(activity, tr, onScanQr)
         } else {
-            showPendingDialog(activity, desktops, tr)
+            showPendingDialog(activity, desktops, tr, onScanQr)
+        }
+    }
+
+    fun onQrScanned(
+        activity: AppCompatActivity,
+        payload: String,
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)? = null
+    ) {
+        if (!BuildConfig.SYNC_ENABLED) {
+            return
+        }
+        val trimmed = payload.trim()
+        if (trimmed.isNotEmpty()) {
+            pairWithDesktop(activity, trimmed, "", "", tr, onScanQr)
         }
     }
 
@@ -146,7 +165,11 @@ object LanApproverDialog {
             .apply()
     }
 
-    private fun showPairDialog(activity: AppCompatActivity, tr: (String, String) -> String) {
+    private fun showPairDialog(
+        activity: AppCompatActivity,
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
+    ) {
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 12)
@@ -165,7 +188,7 @@ object LanApproverDialog {
         box.addView(hostInput)
         box.addView(codeInput)
         box.addView(labelInput)
-        AlertDialog.Builder(activity)
+        val builder = AlertDialog.Builder(activity)
             .setTitle(tr("配对桌面端", "Pair Desktop"))
             .setView(box)
             .setPositiveButton(tr("配对", "Pair")) { _, _ ->
@@ -173,11 +196,16 @@ object LanApproverDialog {
                 val rawCode = codeInput.text.toString().trim()
                 val rawLabel = labelInput.text.toString().trim()
                 if (rawHost.isNotEmpty()) {
-                    pairWithDesktop(activity, rawHost, rawCode, rawLabel, tr)
+                    pairWithDesktop(activity, rawHost, rawCode, rawLabel, tr, onScanQr)
                 }
             }
             .setNegativeButton(tr("取消", "Cancel"), null)
-            .show()
+        if (onScanQr != null) {
+            builder.setNeutralButton(tr("扫码配对", "Scan QR")) { _, _ ->
+                onScanQr()
+            }
+        }
+        builder.show()
     }
 
     private fun pairWithDesktop(
@@ -185,7 +213,8 @@ object LanApproverDialog {
         rawHost: String,
         rawCode: String,
         rawLabel: String,
-        tr: (String, String) -> String
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
     ) {
         ioExecutor.execute {
             try {
@@ -241,7 +270,7 @@ object LanApproverDialog {
                         )
                         saveDesktops(activity, list)
                         activity.runOnUiThread {
-                            showPendingDialog(activity, list, tr)
+                            showPendingDialog(activity, list, tr, onScanQr)
                         }
                         return@execute
                     } catch (err: Exception) {
@@ -264,7 +293,8 @@ object LanApproverDialog {
     private fun showPendingDialog(
         activity: AppCompatActivity,
         desktops: List<PairedDesktop>,
-        tr: (String, String) -> String
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
     ) {
         ioExecutor.execute {
             val pending = mutableListOf<PendingEntry>()
@@ -294,39 +324,45 @@ object LanApproverDialog {
                 }
             }
             activity.runOnUiThread {
-                renderPendingList(activity, desktops, reachable, pending, tr)
+                renderPendingList(activity, desktops, reachable, pending, tr, onScanQr)
             }
         }
     }
 
     private fun showManageDesktopsDialog(
         activity: AppCompatActivity,
-        tr: (String, String) -> String
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
     ) {
         val list = loadDesktops(activity)
         val labels = list.map { "${it.name} (${it.url})" }.toTypedArray()
-        AlertDialog.Builder(activity)
+        val builder = AlertDialog.Builder(activity)
             .setTitle(tr("已配对桌面端（点击解绑）", "Paired Desktops (Tap to Unpair)"))
             .setItems(labels) { _, which ->
                 val removed = list.removeAt(which)
                 saveDesktops(activity, list)
                 if (list.isEmpty()) {
-                    showPairDialog(activity, tr)
+                    showPairDialog(activity, tr, onScanQr)
                 } else {
                     AlertDialog.Builder(activity)
                         .setTitle(tr("已解绑", "Unpaired"))
                         .setMessage(removed.name)
                         .setPositiveButton(tr("确定", "OK")) { _, _ ->
-                            showPendingDialog(activity, list, tr)
+                            showPendingDialog(activity, list, tr, onScanQr)
                         }
                         .show()
                 }
             }
-            .setPositiveButton(tr("添加桌面端", "Add Desktop")) { _, _ ->
-                showPairDialog(activity, tr)
+            .setPositiveButton(tr("手动添加", "Add Manually")) { _, _ ->
+                showPairDialog(activity, tr, onScanQr)
             }
             .setNegativeButton(tr("关闭", "Close"), null)
-            .show()
+        if (onScanQr != null) {
+            builder.setNeutralButton(tr("扫码添加", "Scan QR")) { _, _ ->
+                onScanQr()
+            }
+        }
+        builder.show()
     }
 
     private fun renderPendingList(
@@ -334,7 +370,8 @@ object LanApproverDialog {
         desktops: List<PairedDesktop>,
         reachable: Int,
         pending: List<PendingEntry>,
-        tr: (String, String) -> String
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
     ) {
         if (pending.isEmpty()) {
             val summary = buildString {
@@ -349,10 +386,10 @@ object LanApproverDialog {
                 .setTitle(tr("授权审批", "Approvals"))
                 .setMessage(summary)
                 .setPositiveButton(tr("刷新", "Refresh")) { _, _ ->
-                    showPendingDialog(activity, loadDesktops(activity), tr)
+                    showPendingDialog(activity, loadDesktops(activity), tr, onScanQr)
                 }
                 .setNeutralButton(tr("添加 / 管理桌面端", "Add / Manage")) { _, _ ->
-                    showManageDesktopsDialog(activity, tr)
+                    showManageDesktopsDialog(activity, tr, onScanQr)
                 }
                 .setNegativeButton(tr("关闭", "Close"), null)
                 .show()
@@ -375,13 +412,13 @@ object LanApproverDialog {
             .setTitle(tr("确认 AI 授权请求 (${pending.size})", "Confirm AI Request (${pending.size})"))
             .setView(scroll)
             .setPositiveButton(tr("批准一次", "Approve Once")) { _, _ ->
-                confirmAndSubmit(activity, first.desktop, first.item, "approve_once", tr)
+                confirmAndSubmit(activity, first.desktop, first.item, "approve_once", tr, onScanQr)
             }
             .setNeutralButton(tr("租约 3 次", "Lease x3")) { _, _ ->
-                confirmAndSubmit(activity, first.desktop, first.item, "approve_lease", tr)
+                confirmAndSubmit(activity, first.desktop, first.item, "approve_lease", tr, onScanQr)
             }
             .setNegativeButton(tr("拒绝", "Deny")) { _, _ ->
-                submitDecision(activity, first.desktop, first.item, "deny", tr)
+                submitDecision(activity, first.desktop, first.item, "deny", tr, onScanQr)
             }
             .show()
     }
@@ -391,7 +428,8 @@ object LanApproverDialog {
         desktop: PairedDesktop,
         item: JSONObject,
         decision: String,
-        tr: (String, String) -> String
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
     ) {
         val bm = BiometricManager.from(activity)
         val canAuth = bm.canAuthenticate(
@@ -399,7 +437,7 @@ object LanApproverDialog {
                 BiometricManager.Authenticators.DEVICE_CREDENTIAL
         ) == BiometricManager.BIOMETRIC_SUCCESS
         if (!canAuth) {
-            submitDecision(activity, desktop, item, decision, tr)
+            submitDecision(activity, desktop, item, decision, tr, onScanQr)
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)
@@ -408,7 +446,7 @@ object LanApproverDialog {
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    submitDecision(activity, desktop, item, decision, tr)
+                    submitDecision(activity, desktop, item, decision, tr, onScanQr)
                 }
             }
         )
@@ -427,7 +465,8 @@ object LanApproverDialog {
         desktop: PairedDesktop,
         item: JSONObject,
         decision: String,
-        tr: (String, String) -> String
+        tr: (String, String) -> String,
+        onScanQr: (() -> Unit)?
     ) {
         ioExecutor.execute {
             try {
@@ -475,7 +514,7 @@ object LanApproverDialog {
                 }
                 httpRequest("POST", "${desktop.url}/lan/v1/approvals/$reqId/decide", emptyMap(), body.toString())
                 activity.runOnUiThread {
-                    showPendingDialog(activity, loadDesktops(activity), tr)
+                    showPendingDialog(activity, loadDesktops(activity), tr, onScanQr)
                 }
             } catch (err: Exception) {
                 activity.runOnUiThread {

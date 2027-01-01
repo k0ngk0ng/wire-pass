@@ -408,6 +408,14 @@ test('sidebar generator switches right pane while password fields keep modal', (
   assert.ok(appSrc.includes('openPasswordGenerator({'));
 });
 
+test('sidebar separates approvals and biometrics into dedicated pages', () => {
+  const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes("| 'approvals'"));
+  assert.ok(appSrc.includes("nav === 'approvals'"));
+  assert.ok(appSrc.includes("setNav('approvals')"));
+  assert.ok(appSrc.includes("nav === 'biometrics'"));
+});
+
 test('desktop LAN approver updates state immediately and mobile supports direct IP + code pairing', () => {
   const appSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'App.tsx'), 'utf8');
   const authSrc = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'AuthorizationCenter.tsx'), 'utf8');
@@ -421,6 +429,7 @@ test('desktop LAN approver updates state immediately and mobile supports direct 
   );
   assert.ok(iosPlist.includes('NSLocalNetworkUsageDescription'));
   assert.ok(iosPlist.includes('NSAllowsLocalNetworking'));
+  assert.ok(iosPlist.includes('NSCameraUsageDescription'));
 
   const iosSwift = fs.readFileSync(
     path.join(repoRoot, 'apps', 'mobile', 'ios', 'Sources', 'SyncSettingsView.swift'),
@@ -428,6 +437,51 @@ test('desktop LAN approver updates state immediately and mobile supports direct 
   );
   assert.ok(iosSwift.includes('hostInput'));
   assert.ok(iosSwift.includes('pairCodeInput'));
+  assert.ok(iosSwift.includes('QrScannerSheet'));
+  assert.ok(iosSwift.includes('AVCaptureMetadataOutput'));
+
+  const androidGradle = fs.readFileSync(
+    path.join(repoRoot, 'apps', 'mobile', 'android', 'app', 'build.gradle.kts'),
+    'utf8'
+  );
+  assert.ok(androidGradle.includes('syncImplementation'));
+  assert.ok(androidGradle.includes('com.journeyapps:zxing-android-embedded:'));
+  assert.ok(
+    fs.existsSync(
+      path.join(
+        repoRoot,
+        'apps',
+        'mobile',
+        'android',
+        'app',
+        'src',
+        'sync',
+        'java',
+        'com',
+        'k0ngk0ng',
+        'wirepass',
+        'QrScannerHelper.kt'
+      )
+    )
+  );
+  assert.ok(
+    fs.existsSync(
+      path.join(
+        repoRoot,
+        'apps',
+        'mobile',
+        'android',
+        'app',
+        'src',
+        'offline',
+        'java',
+        'com',
+        'k0ngk0ng',
+        'wirepass',
+        'QrScannerHelper.kt'
+      )
+    )
+  );
 
   const androidKt = fs.readFileSync(
     path.join(
@@ -448,4 +502,5 @@ test('desktop LAN approver updates state immediately and mobile supports direct 
   );
   assert.ok(androidKt.includes('normalizeLanBaseUrl'));
   assert.ok(androidKt.includes('47892'));
+  assert.ok(androidKt.includes('onQrScanned'));
 });

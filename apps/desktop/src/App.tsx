@@ -100,6 +100,7 @@ type NavView =
   | 'ai'
   | 'trash'
   | 'generator'
+  | 'approvals'
   | 'biometrics'
   | 'audit'
   | 'settings'
@@ -1683,7 +1684,7 @@ function AppContent({
     };
     const onApprovalRequested = () => {
       setShowWizard(false);
-      setNav('biometrics');
+      setNav('approvals');
       void refresh();
     };
     const runIfEntryReady = (action: EntryShortcutAction) => () => {
@@ -3279,14 +3280,23 @@ function AppContent({
             </button>
             <button
               type="button"
+              className={`nav-item ${nav === 'approvals' ? 'active' : ''}`}
+              onClick={() => setNav('approvals')}
+            >
+              <ShieldIcon size={15} />
+              <span className="nav-label">{t('授权审批', 'Approvals')}</span>
+              <span className="nav-count">
+                {pendingApprovals.length > 0 ? pendingApprovals.length : leases.length}
+              </span>
+            </button>
+            <button
+              type="button"
               className={`nav-item ${nav === 'biometrics' ? 'active' : ''}`}
               onClick={() => setNav('biometrics')}
             >
               <FingerprintIcon size={15} />
-              <span className="nav-label">{t('授权与设备', 'Auth & Bio')}</span>
-              <span className="nav-count">
-                {pendingApprovals.length > 0 ? pendingApprovals.length : bioDevices.length}
-              </span>
+              <span className="nav-label">{t('生物识别', 'Biometrics')}</span>
+              <span className="nav-count">{bioDevices.length}</span>
             </button>
             <button
               type="button"
@@ -3588,9 +3598,28 @@ function AppContent({
           </section>
         )}
 
+        {nav === 'approvals' && (
+          <AuthorizationCenter
+            client={client}
+            daemonUrl={daemonUrl}
+            locale={locale}
+            pending={pendingApprovals}
+            leases={leases}
+            history={approvalHistory}
+            lanStatus={lanApproverStatus}
+            onLanStatusChange={setLanApproverStatus}
+            onRefresh={refresh}
+            onCopy={handleCopy}
+            onNotify={notify}
+          />
+        )}
+
         {nav === 'biometrics' && (
-          <section className="page-grid" aria-label={t('指纹设备与 AI 租约', 'Biometric devices and AI leases')}>
-            <div className="page-col">
+          <section
+            className="page-single"
+            aria-label={t('生物识别与指纹设备', 'Biometric and fingerprint devices')}
+          >
+            <div className="bio-page-stack">
               <div className="panel">
                 <div className="section-head">
                   <div className="title-with-icon">
@@ -3668,22 +3697,6 @@ function AppContent({
                 )}
               </div>
 
-              <AuthorizationCenter
-                client={client}
-                daemonUrl={daemonUrl}
-                locale={locale}
-                pending={pendingApprovals}
-                leases={leases}
-                history={approvalHistory}
-                lanStatus={lanApproverStatus}
-                onLanStatusChange={setLanApproverStatus}
-                onRefresh={refresh}
-                onCopy={handleCopy}
-                onNotify={notify}
-              />
-            </div>
-
-            <div className="page-col">
               <div className="panel">
                 <div className="section-head">
                   <div className="title-with-icon">

@@ -2226,6 +2226,13 @@ select.input {
   gap: 16px;
 }
 
+.bio-page-stack {
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 .pwgen-page-head {
   margin-bottom: 0;
 }
